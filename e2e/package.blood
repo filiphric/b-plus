@@ -1,0 +1,8 @@
+Package {
+    name: "e2e"
+    deps: [
+        Dep { name: "bplus", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "recorder", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "trace" }
+    ]
+}

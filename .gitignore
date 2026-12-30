@@ -1,0 +1,6 @@
+/.blood/
+/bin/
+/dist/
+.b-plus-cli/
+.b-plus-ui/
+/.local/

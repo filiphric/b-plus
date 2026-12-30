@@ -1,0 +1,327 @@
+namespace viewer
+
+/// The window without a screen.
+priv struct Glass { scene: ui.Scene<Msg>, shell: ui.FakeShell }
+
+priv fn paint(s: State, mut v: ui.View<Msg>) { draw(mut v, s) }
+
+priv fn handle(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    cmds
+}
+
+priv fn glass(s: State, w: f32 = 1440.0, h: f32 = 900.0) -> Glass {
+    let g = Glass { scene: ui.Scene.open<Msg>(4096, w, h), shell: ui.FakeShell {} }
+    g.scene.prefer(.Instant)
+    g.refresh(s)
+    g
+}
+
+priv fn Glass.refresh(mut g: Glass, s: State) {
+    g.scene.invalidate()
+    let _ = g.scene.step_with(s, mut g.shell, ui.OutlineText {}, paint)
+}
+
+/// The element at a path of keys. `test#1` is the second one of its kind.
+priv fn at(path: str) -> ui.Id {
+    let id = ui.Id.root()
+    for part in path.split("/") {
+        let bits = part.split("#")
+        id = id.child(bits[0])
+        if bits.len() > 1 { id = id.index(std.text.parse_u64(bits[1]) ?? 0) }
+    }
+    id
+}
+
+priv fn Glass.has(g: Glass, path: str) -> bool { g.scene.rect_of(at(path)) is .Some(_) }
+
+/// The middle of an element. The test fails when it is not there.
+priv fn Glass.middle(g: Glass, path: str) -> (f32, f32) {
+    let .Some(r) = g.scene.rect_of(at(path)) else {
+        assert path == "on screen"
+        return (0.0, 0.0)
+    }
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+priv fn Glass.input(mut g: Glass, mut s: State, input: ui.Input) {
+    g.scene.input_with(mut s, input, paint, handle)
+    g.refresh(s)
+}
+
+priv fn Glass.point(mut g: Glass, mut s: State, path: str) {
+    let (x, y) = g.middle(path)
+    g.input(mut s, .Move { x, y })
+}
+
+priv fn Glass.click(mut g: Glass, mut s: State, path: str) {
+    g.point(mut s, path)
+    let (x, y) = g.middle(path)
+    g.input(mut s, .Down { x, y })
+    g.input(mut s, .Up { x, y })
+}
+
+priv fn Glass.press(mut g: Glass, mut s: State, key: ui.KeyIn) { g.input(mut s, .Key { key }) }
+
+const TESTS: str = "root/window/body/side/list/tests"
+const STAGE: str = "root/window/body/stage"
+const STEPS: str = "root/window/body/steps"
+const BAND: str = "root/window/band/plate"
+
+test "clicking a step pins it and the caption lets it go" {
+    let s = demo()
+    send(mut s, .Choose(.Case { ix: 0 }))
+    let g = glass(s)
+    let row = "$STEPS/room/list/step#2"
+    g.point(mut s, row)
+    assert (s.focus(), s.pinned) == (.Some(2), .None)
+    g.click(mut s, row)
+    assert s.pinned == .Some(2)
+    // The pin stays when the pointer leaves.
+    g.point(mut s, "$STAGE/address")
+    assert s.focus() == .Some(2)
+    g.click(mut s, "$STAGE/caption/sides/words/before")
+    assert (s.pinned, s.before) == (.Some(2), true)
+    g.click(mut s, "$STAGE/caption/steps/next")
+    assert s.pinned == .Some(3)
+    // A check has nothing to switch between.
+    assert !g.has("$STAGE/caption/sides")
+    g.click(mut s, "$STAGE/caption/steps/close")
+    assert s.pinned is .None
+    assert !g.has("$STAGE/caption/steps/close")
+}
+
+test "a test opens by a click and runs by its button" {
+    let s = demo()
+    let g = glass(s)
+    g.click(mut s, "$TESTS/test#0")
+    assert s.chosen == .Some(.Case { ix: 0 })
+    assert !g.has("$TESTS/test#2/run")
+    g.point(mut s, "$TESTS/test#2")
+    g.click(mut s, "$TESTS/test#2/run")
+    assert s.asks == [.Start(Scope { suites: ["cards"], title: "deletes a card" })]
+    assert s.chosen == .Some(.Case { ix: 0 })
+    s.asks.clear()
+    g.point(mut s, "$TESTS/suite#1")
+    g.click(mut s, "$TESTS/suite#1/run")
+    assert s.asks == [.Start(Scope { suites: ["cards"] })]
+    s.asks.clear()
+    g.click(mut s, "$STEPS/head/run")
+    assert s.asks == [.Start(Scope { suites: ["boards"], title: "creates a board" })]
+}
+
+test "one button runs everything and stops it" {
+    let s = demo()
+    let g = glass(s)
+    g.click(mut s, "root/window/body/side/who/run")
+    assert s.asks == [.Start(Scope {})]
+    s.asks.clear()
+    s.live = .Running
+    g.refresh(s)
+    g.click(mut s, "root/window/body/side/who/run")
+    assert s.asks == [.Stop]
+    s.asks.clear()
+    // It does nothing more until the browser is gone.
+    s.live = .Stopping
+    g.refresh(s)
+    g.click(mut s, "root/window/body/side/who/run")
+    assert s.asks.is_empty()
+}
+
+test "keys work on the run and leave the filter alone" {
+    let s = demo()
+    let g = glass(s)
+    g.press(mut s, .Down)
+    assert s.pinned == .Some(4)
+    g.press(mut s, .Left)
+    assert s.before
+    assert g.has("$STAGE/lists")
+    g.press(mut s, .Char { ch: 'd' })
+    assert !g.has("$STAGE/lists")
+    g.press(mut s, .Char { ch: 'f' })
+    assert !g.has(TESTS)
+    g.press(mut s, .Char { ch: 'r' })
+    assert s.asks.len() == 1
+    s.asks.clear()
+    // The filter brings the list back and takes what is typed.
+    g.press(mut s, .Char { ch: '/' })
+    assert g.has("$TESTS/test#2")
+    g.press(mut s, .Char { ch: 'r' })
+    assert s.asks.is_empty()
+    assert s.filter == .Some("r")
+    g.press(mut s, .Backspace)
+    g.input(mut s, .Commit { text: "delete" })
+    assert s.filter == .Some("delete")
+    assert g.has("$TESTS/test#0")
+    assert !g.has("$TESTS/test#1")
+    g.press(mut s, .Escape)
+    assert s.filter is .None
+    g.press(mut s, .Char { ch: 'r' })
+    assert s.asks.len() == 1
+}
+
+test "the pulse shows a step under the pointer and pins it by a click" {
+    let s = demo()
+    let g = glass(s)
+    let .Some(r) = g.scene.rect_of(at("$BAND/pulse")) else { fail std.NotFound {} }
+    let p = pulse(s, r.w)
+    let (.Some(a), .Some(b)) = (p.x_of(0, 0.5), p.x_of(2, 0.8)) else { fail std.NotFound {} }
+    let y = r.y + 40.0
+    g.input(mut s, .Move { x: r.x + b, y })
+    assert (s.focus(), s.pinned) == (.Some(2), .None)
+    g.point(mut s, "$STAGE/address")
+    assert s.focus() is .None
+    // A drag takes the head along.
+    g.input(mut s, .Move { x: r.x + a, y })
+    g.input(mut s, .Down { x: r.x + a, y })
+    assert s.pinned == .Some(0)
+    g.input(mut s, .Move { x: r.x + b, y })
+    assert (s.pinned, s.before) == (.Some(2), false)
+    g.input(mut s, .Up { x: r.x + b, y })
+    g.point(mut s, "$STAGE/address")
+    assert s.pinned == .Some(2)
+    g.click(mut s, "$BAND/play/button")
+    assert s.playing
+}
+
+test "the score goes to the next failure" {
+    let s = demo()
+    let g = glass(s)
+    send(mut s, .Choose(.Case { ix: 0 }))
+    g.click(mut s, "$BAND/result/score")
+    assert (s.case(), s.pinned) == (.Some(1), .Some(4))
+}
+
+test "a request opens below its line" {
+    let s = demo()
+    send(mut s, .Choose(.Case { ix: 0 }))
+    let g = glass(s)
+    let row = "$STAGE/lists/network/room/rows/call#0"
+    g.click(mut s, "$row/line")
+    assert s.unfolded == .Some(.Call { ix: 0 })
+    assert g.has("$row/more")
+    g.click(mut s, "$row/line")
+    assert !g.has("$row/more")
+}
+
+test "lists scroll under their fading ends" {
+    let s = long(40, 40)
+    let g = glass(s)
+    let rows: [(str, str); 2] = [(TESTS, "test#30"), ("$STEPS/room/list", "step#1590")]
+    for (list, row) in rows {
+        let (x, y) = g.middle(list)
+        let before = g.middle("$list/$row").1
+        g.input(mut s, .Wheel { x, y, dy: 200.0 })
+        assert g.middle("$list/$row").1 < before - 100.0
+    }
+}
+
+test "an earlier run cannot be opened while tests run" {
+    let s = demo()
+    s.history = [summarize("runs/1", sample())]
+    let g = glass(s)
+    g.click(mut s, "root/window/body/side/tabs/runs")
+    let row = "root/window/body/side/list/runs/run#0"
+    g.click(mut s, row)
+    assert s.asks == [.Load("runs/1")]
+    s.asks.clear()
+    s.live = .Running
+    g.refresh(s)
+    g.click(mut s, row)
+    assert s.asks.is_empty()
+}
+
+/// What the layout and contrast checkers say about a state, a line per finding.
+priv fn findings(s: State, w: f32, h: f32) -> str {
+    let g = glass(s, w, h)
+    let found = ui.lint_layout(g.scene, ui.LayoutLintConfig {})
+    ui.lint_contrast(g.scene, ui.ContrastConfig {}, mut found)
+    let out: Vec<str> = []
+    for f in found {
+        // Large figures may have less contrast than text.
+        if f.rule.slug() == "low_contrast" && f.rect.h > 40.0 && f.measured >= 3.0 { continue }
+        out.push("${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn many(word: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { out.push(word) }
+    out
+}
+
+/// A state with texts longer than any place has room for.
+priv fn wordy() -> State {
+    let suite = many("a long suite name ", 9)
+    let s = State { plan: [trace.Planned { suite: suite.clone(), title: many("title ", 40) }, trace.Planned { suite: many("nospaces", 30), title: "b" }] }
+    let shot = trace.Snapshot { file: "1.jpg", width: 1280, height: 720, url: "http://127.0.0.1:1/${many("path/", 80)}" }
+    let r = Run {}
+    r.apply(.Run { version: 1, name: many("project ", 12), started_ms: 1, browser: "chrome", browser_version: "159.1", base_url: "http://127.0.0.1:1/", width: 1280, height: 720, tests: s.plan.clone() })
+    r.apply(.TestStart { at: 1, suite: suite.clone(), title: many("title ", 40) })
+    r.apply(.StepStart { at: 2, id: 1, kind: .Action, name: "click", message: many("[data-test-id=x]>", 30), target: ".a" })
+    r.apply(.Request { at: 3, method: "GET", url: "http://127.0.0.1:1/${many("a/b?c=d&", 50)}", status: 500, kind: "fetch" })
+    r.apply(.Console { at: 3, level: "error", text: many("x is undefined ", 60) })
+    r.apply(.StepEnd { at: 4, id: 1, before: .Some(shot.clone()), after: .Some(trace.Snapshot { file: "2.jpg", ..shot.clone() }), point: .Some(trace.Point { x: 5.0, y: 5.0 }) })
+    r.apply(.StepStart { at: 5, id: 2, kind: .Assert, name: "check", message: "**${many(".selector ", 20)}** reads **${many("žluť", 60)}**", target: ".a" })
+    r.apply(.StepEnd { at: 600_000_000, id: 2, error: .Some("timeout: ${many("document.title", 40)} expected '${many("long ", 60)}', got '${many("nospaces", 40)}'"), after: .Some(shot.clone()) })
+    r.apply(.TestEnd { at: 600_000_001, error: .Some(many("no element matches ", 30)) })
+    s.show(r, "x")
+    s
+}
+
+/// The states the window can be in, besides the one it is given.
+const STATES: [str; 16] = [
+    "as it is", "a click before", "a click after", "a failure", "pointing at a step", "a request", "a message", "no list", "no lists below",
+    "a test outside the run", "filter", "no match", "running", "restarting", "problem", "shortcuts",
+]
+
+priv fn tell(mut s: State, move msg: Msg) { let _ = send(mut s, move msg) }
+
+priv fn change(mut s: State, name: str) {
+    match name {
+        "a click before" => { tell(mut s, .Pin(0)); tell(mut s, .Before(true)) },
+        "a click after" => tell(mut s, .Pin(0)),
+        "a failure" => tell(mut s, .NextFailure),
+        "pointing at a step" => tell(mut s, .Peek(1)),
+        "a request" => { tell(mut s, .Choose(.Case { ix: 0 })); tell(mut s, .Unfold(.Call { ix: 0 })) },
+        "a message" => { tell(mut s, .Choose(.Case { ix: 0 })); tell(mut s, .Unfold(.Output { ix: 0 })) },
+        "no list" => { s.panel = false },
+        "no lists below" => { s.lists = false },
+        "a test outside the run" => { s.chosen = .Some(.Planned { ix: 1 }) },
+        "filter" => { s.filter = .Some("a") },
+        "no match" => { s.filter = .Some(many("nothing ", 30)) },
+        "running" => { s.live = .Running },
+        "restarting" => { s.live = .Stopping; s.next = .Some(Scope {}) },
+        "problem" => { s.show(Run {}, ""); s.problem = many("no WebDriver at http://127.0.0.1:1 ", 20) },
+        "shortcuts" => { s.shortcuts = true },
+        _ => {},
+    }
+}
+
+/// Every finding in every state at one window size.
+priv fn survey(w: f32, h: f32) -> str {
+    let out: Vec<str> = []
+    for name in STATES {
+        for long in [false, true] {
+            let s = if long { wordy() } else { demo() }
+            s.history = [summarize("runs/1", s.run)]
+            change(mut s, name)
+            for side in [Side.Tests, Side.Runs] {
+                s.side = side
+                let found = findings(s, w, h)
+                if !found.is_empty() { out.push("$name, long $long, $side:\n$found") }
+            }
+        }
+    }
+    let empty: Vec<State> = [State {}, State { side: .Runs }, State { name: "demo", plan: demo().plan.clone() }]
+    for s in mut empty {
+        let found = findings(s, w, h)
+        if !found.is_empty() { out.push("without a run:\n$found") }
+    }
+    std.text.join(out, "\n")
+}
+
+test "everything fits and is readable in the usual size" { assert survey(1440.0, 900.0) == "" }
+
+test "everything fits and is readable in the smallest size" { assert survey(1100.0, 600.0) == "" }

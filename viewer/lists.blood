@@ -1,0 +1,122 @@
+namespace viewer
+
+/// Lines a list draws. The newest ones win.
+const MOST: u64 = 400
+
+/// The requests and the console of a test, side by side.
+priv fn lists(mut v: ui.View<Msg>, s: State, w: f32) {
+    let half = ((w - 24.0) / 2.0).floor()
+    let calls: Vec<u64> = [i for i in 0..s.run.calls.len() if belongs(s, s.run.calls[i].after)]
+    let output: Vec<u64> = [i for i in 0..s.run.output.len() if belongs(s, s.run.output[i].after)]
+    v.row("lists", ui.Box { h: .Fill, gap: 24.0 }) { mut v =>
+        v.col("network", ui.Box { w: fixed(half), h: .Fill }) { mut v =>
+            list_head(mut v, "Network", calls.len())
+            v.stack("room", ui.Box { h: .Fill }) { mut v =>
+                s.calls.list.set(v.scope_id().child("rows"))
+                v.scroll("rows", ui.Box { h: .Fill, pad: inset(0.0, 0.0, 0.0, 20.0) }) { mut v =>
+                    for i in newest(calls.len())..calls.len() { call_row(mut v, s, calls[i], half) }
+                }
+                fades(mut v, 0.0, 20.0)
+            }
+        }
+        v.col("console", ui.Box { h: .Fill }) { mut v =>
+            list_head(mut v, "Console", output.len())
+            v.stack("room", ui.Box { h: .Fill }) { mut v =>
+                s.output.list.set(v.scope_id().child("rows"))
+                v.scroll("rows", ui.Box { h: .Fill, pad: inset(0.0, 0.0, 0.0, 20.0) }) { mut v =>
+                    for i in newest(output.len())..output.len() { output_row(mut v, s, output[i], half) }
+                }
+                fades(mut v, 0.0, 20.0)
+            }
+        }
+    }
+}
+
+priv fn newest(n: u64) -> u64 { if n > MOST { n - MOST } else { 0 } }
+
+/// Whether something that came after `after` commands happened in the test the
+/// window shows.
+priv fn belongs(s: State, after: u64) -> bool {
+    let .Some(ix) = s.case() else { return false }
+    after > s.run.cases[ix].first && after <= s.run.cases[ix].first + s.run.cases[ix].commands
+}
+
+priv fn list_head(mut v: ui.View<Msg>, name: str, n: u64) {
+    let words = ink(mut v, SOFT, semibold(12.0))
+    let count = ink(mut v, QUIET, digits(12.0))
+    line(mut v, "rule", LINE)
+    v.row("head", ui.Box { h: fixed(34.0), align: .Center, gap: 7.0 }) { mut v =>
+        v.text("t", name, words)
+        v.text("n", "$n", count)
+    }
+}
+
+/// The colors of a line: those of the step in focus are light, failures red.
+priv fn shade(s: State, after: u64, failed: bool) -> (u32, u32) {
+    let here = s.focus() is .Some(ix) && ix + 1 == after
+    if failed { (if here { RED_TEXT } else { RED_SOFT }, if here { RED_TEXT } else { RED_SOFT }) } else if here { (WHITE, SOFT) } else { (QUIET, QUIET) }
+}
+
+priv fn call_row(mut v: ui.View<Msg>, s: State, ix: u64, w: f32) {
+    let c = s.run.calls[ix]
+    let failed = c.status >= 400 || !c.error.is_empty()
+    let (main, side) = shade(s, c.after, failed)
+    if s.focus() is .Some(at) && at + 1 == c.after && s.calls.row.get() == ui.Id.none() { s.calls.row.set(v.id_at("call", ix)) }
+    let font = mono(11.5)
+    let words = bright(mut v, main, font)
+    let quiet = bright(mut v, side, font)
+    let time = ink(mut v, QUIET, digits(12.0))
+    let place = s.run.short_url(c.url)
+    let open = s.unfolded == .Some(.Call { ix })
+    v.col_at("call", ix, ui.Box {}) { mut v =>
+        v.row("line", ui.Box { h: fixed(22.0), align: .Center }) { mut v =>
+            v.on_click(.Unfold(.Call { ix }))
+            v.describe(if open { ui.EXPANDED } else { 0 }, c.url)
+            v.row("status", ui.Box { w: fixed(38.0) }) { mut v => v.text("t", if c.status > 0 { "${c.status}" } else { "–" }, words) }
+            v.row("method", ui.Box { w: fixed(52.0) }) { mut v => v.text("t", c.method, quiet) }
+            v.row("place", ui.Box {}) { mut v => v.text("t", fit(mut v, place, font, w - 160.0), words) }
+            v.text("time", duration(c.duration_us), time)
+        }
+        if open {
+            let more = if c.error.is_empty() { c.url.clone() } else { "${c.url}\n${c.error}" }
+            unfolded(mut v, more, w)
+        }
+    }
+}
+
+priv fn output_row(mut v: ui.View<Msg>, s: State, ix: u64, w: f32) {
+    let o = s.run.output[ix]
+    let (main, _) = shade(s, o.after, o.level == "error")
+    if s.focus() is .Some(at) && at + 1 == o.after && s.output.row.get() == ui.Id.none() { s.output.row.set(v.id_at("output", ix)) }
+    let font = mono(11.5)
+    let words = bright(mut v, main, font)
+    let open = s.unfolded == .Some(.Output { ix })
+    v.col_at("output", ix, ui.Box {}) { mut v =>
+        v.row("line", ui.Box { h: fixed(22.0), align: .Center }) { mut v =>
+            v.on_click(.Unfold(.Output { ix }))
+            v.describe(if open { ui.EXPANDED } else { 0 }, o.level)
+            // A long message costs nothing to cut: only the start is measured.
+            v.text("t", fit(mut v, clip(inked(o.text).replace("\n", " "), 200), font, w), words)
+        }
+        if open {
+            let more = if o.source.is_empty() { o.text.clone() } else { "${o.text}\n${o.source}" }
+            unfolded(mut v, clip(inked(more), 4000), w)
+        }
+    }
+}
+
+/// Symbols such as ⚠ as letters, in the color of the line, not as pictures.
+priv fn inked(text: str) -> str { text.replace("\u{FE0F}", "\u{FE0E}") }
+
+/// Everything about a line, below it.
+priv fn unfolded(mut v: ui.View<Msg>, text: str, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PIT)), radius: 8.0 })
+    v.col("more", ui.Box { pad: inset(0.0, 2.0, 0.0, 8.0) }) { mut v =>
+        v.col("plate", ui.Box { style: st, pad: ui.Insets.xy(10.0, 8.0) }) { mut v => passage(mut v, "t", text, w - 20.0, SOFT) }
+    }
+}
+
+/// Text that lights up when the pointer is on its line.
+priv fn bright(mut v: ui.View<Msg>, hex: u32, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(hex)), hover_color: .Some(rgb(if hex == QUIET { TEXT } else { hex })), inherit_hover: true, font, transition: .Snap })
+}

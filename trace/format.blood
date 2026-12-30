@@ -1,0 +1,88 @@
+namespace trace
+
+/// Raised when a line or a header is written by a newer b-plus.
+pub const VERSION: u64 = 1
+
+/// The event log inside a trace directory. Images lie beside it.
+pub const LOG: str = "trace.jsonl"
+
+/// Holds the WebDriver session URL while a run owns a browser, so the browser
+/// of a run that was killed can still be closed.
+pub const SESSION: str = "session"
+
+@derive(std.Json, std.Show, Copy, Eq)
+pub enum Kind { Setup, Action, Assert }
+
+/// A rectangle in CSS pixels of the viewport.
+@derive(std.Json, Copy, Eq)
+pub struct Box {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub w: f64 = 0.0,
+    pub h: f64 = 0.0,
+}
+
+/// What the page looked like at one moment.
+@derive(std.Json)
+pub struct Snapshot {
+    /// Image file name inside the trace directory.
+    pub file: str,
+    /// Viewport size in CSS pixels. The image can have more pixels.
+    pub width: u64,
+    pub height: u64,
+    pub url: str = "",
+    /// Elements that match the command's selector.
+    pub boxes: Vec<Box> = [],
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct Point {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct Planned {
+    pub suite: str,
+    pub title: str,
+}
+
+/// One line of the log. `at` is microseconds since the run started.
+@derive(std.Json)
+@std.Json(tag: "type")
+pub enum Event {
+    Run {
+        version: u64,
+        name: str,
+        /// Unix time in milliseconds.
+        started_ms: u64,
+        browser: str = "",
+        browser_version: str = "",
+        base_url: str = "",
+        width: u64 = 0,
+        height: u64 = 0,
+        tests: Vec<Planned> = [],
+    }
+    TestStart { at: u64, suite: str, title: str }
+    StepStart { at: u64, id: u64, kind: Kind, name: str, message: str = "", target: str = "" }
+    StepEnd {
+        at: u64,
+        id: u64,
+        error: Option<str> = .None,
+        before: Option<Snapshot> = .None,
+        after: Option<Snapshot> = .None,
+        point: Option<Point> = .None,
+    }
+    TestEnd { at: u64, error: Option<str> = .None }
+    Console { at: u64, level: str, text: str, source: str = "" }
+    Request { at: u64, method: str, url: str, status: u64 = 0, duration_us: u64 = 0, kind: str = "", error: str = "" }
+    Page { at: u64, url: str, loaded: bool = false }
+    End { at: u64, error: Option<str> = .None }
+}
+
+/// Decode one line. Lines this version does not know are `.None`, so an older
+/// viewer can still open a newer trace.
+pub fn decode_line(line: str) -> Option<Event> {
+    if line.is_empty() { return .None }
+    try { .Some(std.json.decode<Event>(line)?) } catch { std.json.Bad { .. } => .None }
+}

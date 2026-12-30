@@ -1,0 +1,77 @@
+namespace viewer
+
+/// Follows a trace log while it grows.
+pub struct Tail {
+    pub path: str,
+    priv at: u64 = 0,
+    /// Bytes of a line whose end is not written yet.
+    priv rest: Vec<u8> = [],
+}
+
+/// Apply every complete new line. Returns how many events arrived.
+pub fn Tail.poll(mut t: Tail, mut run: Run) -> u64 needs { std.sys.Fs } {
+    let count: u64 = 0
+    try {
+        let fd = std.sys.Fs.open(t.path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let end = std.sys.Fs.size(fd)?
+        if end <= t.at { return 0 }
+        let fresh = std.sys.Fs.read_exact_at(fd, t.at, end - t.at)?
+        t.at = end
+        t.rest.append_copy(fresh)
+    } catch { std.sys.IoError { .. } => return 0 }
+    let from: u64 = 0
+    for i in 0..t.rest.len() {
+        if t.rest[i] != '\n' { continue }
+        let line = std.text.from_utf8_lossy(t.rest.view_of()[from..i])
+        from = i + 1
+        if trace.decode_line(line) is .Some(event) {
+            run.apply(event.clone())
+            count += 1
+        }
+    }
+    if from > 0 { t.rest = t.rest.view_of()[from..].to_vec() }
+    count
+}
+
+/// Read a finished trace.
+pub fn load(dir: str) -> Option<Run> needs { std.sys.Fs } {
+    let run = Run {}
+    let tail = Tail { path: std.path.join(dir, trace.LOG) }
+    if tail.poll(mut run) == 0 { return .None }
+    run.close()
+    .Some(run)
+}
+
+/// A recorded run in the list of runs.
+pub struct Past {
+    pub dir: str,
+    pub started_ms: u64,
+    pub elapsed_us: u64,
+    pub ended: bool,
+    pub totals: Totals,
+    /// Tests in the order they ran.
+    pub tests: Vec<PastTest>,
+}
+
+pub struct PastTest { pub suite: str, pub title: str, pub status: Status, pub commands: u64, pub spent_us: u64 }
+
+pub fn summarize(dir: str, run: Run) -> Past {
+    Past {
+        dir: dir.clone(), started_ms: run.started_ms, elapsed_us: run.elapsed_us, ended: run.ended, totals: run.totals(),
+        tests: [PastTest { suite: c.suite.clone(), title: c.title.clone(), status: c.status, commands: c.commands, spent_us: run.spent(c) } for c in run.cases],
+    }
+}
+
+/// Recorded runs under `root`, newest first. A run that was stopped before its
+/// first command has nothing to show.
+pub fn history(root: str) -> Vec<Past> needs { std.sys.Fs } {
+    let found: Vec<Past> = []
+    for entry in std.sys.Fs.list(root) ?? [] {
+        let dir = std.path.join(root, entry.name)
+        let .Some(run) = load(dir) else { continue }
+        if !run.commands.is_empty() { found.push(summarize(dir, run)) }
+    }
+    found.sort_by { a, b => b.started_ms.cmp(a.started_ms) }
+    found
+}

@@ -1,0 +1,57 @@
+namespace viewer
+
+// Red marks what is happening now and what broke: the running test, the play
+// head, a failure. What is chosen turns white, and the rest is gray.
+const BLACK: u32 = 0x080808
+/// The band at the bottom.
+const PIT: u32 = 0x111111
+/// Under the pointer.
+const LOW: u32 = 0x151515
+/// Chosen rows, switches and buttons.
+const RAISED: u32 = 0x1D1D1D
+const HIGH: u32 = 0x2B2B2B
+const LINE: u32 = 0x1F1F1F
+const EDGE: u32 = 0x303030
+/// Shapes only, too dark for text.
+const FAINT: u32 = 0x474747
+const QUIET: u32 = 0x8C8C8C
+const SOFT: u32 = 0xB8B8B8
+const TEXT: u32 = 0xEDEDED
+const WHITE: u32 = 0xFFFFFF
+const RED: u32 = 0xE5132B
+/// The red button under the pointer.
+const RED_HOT: u32 = 0xF52540
+/// Red letters and thin lines on black.
+const RED_TEXT: u32 = 0xFF4153
+/// Behind a failure, and quiet text on it.
+const RED_DEEP: u32 = 0x230B0F
+const RED_DEEPER: u32 = 0x2E0E13
+const RED_SOFT: u32 = 0xD8959B
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+priv fn tint(hex: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(hex, alpha) }
+
+priv fn sans(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+priv fn medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+priv fn semibold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
+priv fn bold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_BOLD) }
+priv fn mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+/// Digits of one width, for times that change or stand in a column.
+priv fn digits(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_TABULAR_MONO) }
+
+/// Text in one color.
+priv fn ink(mut v: ui.View<Msg>, hex: u32, font: ui.Font) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(hex)), font, transition: .Snap })
+}
+
+/// A plain filled area.
+priv fn fill(mut v: ui.View<Msg>, hex: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(hex)), transition: .Snap })
+}
+
+/// A rounded row that lights up under the pointer and stays lit while chosen.
+priv fn plate(mut v: ui.View<Msg>, chosen: bool, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if chosen { rgb(RAISED) } else { tint(LOW, 0.0) }), hover_bg: .Some(rgb(if chosen { RAISED } else { LOW })), radius, transition: .Snap,
+    })
+}

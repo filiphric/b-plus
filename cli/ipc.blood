@@ -1,0 +1,67 @@
+namespace bpcli
+
+/// What a daemon sends back for one command.
+@derive(std.Json)
+pub struct Response {
+    pub code: u64,
+    pub out: str,
+}
+
+/// Write one newline-terminated message.
+priv fn send_message(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { Failure } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(text)
+    tx.push_byte('\n')
+    let at: u64 = 0
+    while at < tx.len() {
+        let n = try { std.sys.Net.send_from(fd, tx, at)? } catch {
+            e => fail Failure { message: "send: $e" },
+        }
+        if n == 0 { fail Failure { message: "send: connection closed" } }
+        at += n
+    }
+}
+
+/// Read until a newline or end of stream.
+priv fn receive_message(fd: std.os.Fd, timeout_ms: u64, max: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Failure } {
+    let poller = try { std.sys.Poll.open()? } catch { e => fail Failure { message: "poll: $e" } }
+    let result = try { read_line(fd, mut poller, timeout_ms, max)? } catch {
+        Failure { message } => {
+            std.sys.Poll.close(mut poller) ?? ()
+            fail Failure { message }
+        },
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    result
+}
+
+priv fn read_line(fd: std.os.Fd, mut poller: std.sys.Poller, timeout_ms: u64, max: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Failure } {
+    let want = std.sys.Interest.of(.Readable)
+    try { std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, want)? } catch {
+        e => fail Failure { message: "poll: $e" },
+    }
+    let data = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { fail Failure { message: "timed out waiting for a reply" } }
+        try { let _ = std.sys.Poll.wait(mut poller, mut events, .Some(until - now))? } catch {
+            e => fail Failure { message: "poll: $e" },
+        }
+        if events.is_empty() { continue }
+        let n = try { std.sys.Net.recv_upto(fd, mut data, 65536)? } catch {
+            e => fail Failure { message: "receive: $e" },
+        }
+        if n == 0 { break }
+        if data.len() > max { fail Failure { message: "message too large" } }
+        let view = data.view_of()
+        if view[view.len() - 1] == '\n' { break }
+    }
+    let text = try { data.to_str()? } catch { std.Malformed { .. } => fail Failure { message: "reply is not UTF-8" } }
+    text.trim().clone()
+}

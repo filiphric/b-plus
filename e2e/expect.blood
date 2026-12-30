@@ -1,0 +1,188 @@
+namespace e2e
+
+// Assertions watch the page until they hold or time out, as Playwright's do.
+
+@derive(std.Json)
+struct Verdict { ok: bool = false, got: str = "" }
+
+/// (query, kind, want, ms) => '{"ok":...,"got":...}'
+priv fn expect_atom() -> str {
+    r#"(query, kind, want, ms) => new Promise(resolve => {
+  const norm = s => String(s ?? '').replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim();
+  const visible = el => {
+    if (!el.isConnected) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
+  };
+  const read = () => {
+    const found = Array.from(query());
+    if (kind === 'count') return [found.length === Number(want), String(found.length)];
+    if (kind === 'hidden') return found.some(visible) ? [false, 'visible'] : [true, 'hidden'];
+    if (found.length !== 1) return [false, found.length ? found.length + ' elements match' : 'no element matches'];
+    const el = found[0];
+    switch (kind) {
+      case 'visible': return visible(el) ? [true, 'visible'] : [false, 'hidden'];
+      case 'text': return [norm(el.textContent) === norm(want), norm(el.textContent)];
+      case 'contains': return [norm(el.textContent).includes(norm(want)), norm(el.textContent)];
+      case 'value': return [String(el.value) === want, String(el.value)];
+      case 'read_text': return [true, norm(el.textContent)];
+      case 'read_value': return [true, String(el.value)];
+      case 'checked': {
+        const got = String(el.checked ?? el.getAttribute('aria-checked') === 'true');
+        return [got === want, got];
+      }
+      case 'enabled': {
+        const got = String(!el.matches(':disabled') && el.getAttribute('aria-disabled') !== 'true');
+        return [got === want, got];
+      }
+    }
+    return [false, 'unknown assertion ' + kind];
+  };
+  const end = performance.now() + ms;
+  let timer, observer;
+  const check = () => {
+    let result;
+    try { result = read(); } catch (e) { result = [false, String(e.message || e)]; }
+    if (!result[0] && performance.now() < end) return false;
+    clearInterval(timer);
+    observer?.disconnect();
+    resolve(JSON.stringify({ok: result[0], got: result[1]}));
+    return true;
+  };
+  if (check()) return;
+  observer = new MutationObserver(check);
+  observer.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+  timer = setInterval(check, 16);
+})"#
+}
+
+/// Watch an element until the assertion holds or `ms` pass. A page that
+/// navigates away meanwhile is watched again.
+fn settle(mut c: bplus.Client, query: bplus.Query, kind: str, want: str, ms: u64) -> Verdict
+    needs { Test } fails { bplus.Error } {
+    let atom = expect_atom()
+    let function = "(kind, want, ms) => ($atom)(${query.function}, kind, want, ms)"
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let wanted = std.json.encode(want)
+    loop {
+        let now = std.sys.Clock.now()
+        let left = if now >= until { 0u64 } else { std.num.min((until - now) / 1_000_000, 10_000) }
+        let arguments = "[{\"type\":\"string\",\"value\":\"$kind\"},{\"type\":\"string\",\"value\":$wanted},{\"type\":\"number\",\"value\":$left}]"
+        let answer = try { c.call_function(function, arguments)? }
+        match move answer {
+            .Ok(remote) => {
+                let text = bplus.string_value(remote)?
+                let verdict = try { std.json.decode<Verdict>(text)? } catch {
+                    _ => fail bplus.Error { message: "unexpected answer from the page: $text" },
+                }
+                if verdict.ok || std.sys.Clock.now() >= until { return verdict }
+            },
+            .Err(failed) => {
+                if std.sys.Clock.now() >= until { fail bplus.Error { message: failed.message.clone() } }
+                std.sys.Clock.sleep(std.time.millis(20))
+            },
+        }
+    }
+}
+
+priv fn Page.expect_element(mut p: Page, name: str, target: str, kind: str, want: str, message: str)
+    needs { Test } fails { bplus.Error } {
+    let query = bplus.Query.target(target)
+    let ms = p.left()?
+    p.act(step(name, message, target, .Assert, false)) { mut c =>
+        try {
+            let verdict = settle(mut c, query, kind, want, ms)?
+            if !verdict.ok {
+                // Visibility has no wanted value. An empty text or value is one.
+                let seen = kind == "visible" || kind == "hidden"
+                let what = if seen { "element" } else if kind == "contains" { "text" } else { kind.clone() }
+                let expected = if seen { kind.clone() } else { want.clone() }
+                // The form b-plus errors take, which the test UI sets side by side.
+                fail bplus.Error { message: "timeout: $what expected '$expected', got '${verdict.got}'" }
+            }
+        }
+    }?
+}
+
+pub fn Page.expect_visible(mut p: Page, target: str) needs { Test } fails { bplus.Error } {
+    p.expect_element("expect_visible", target, "visible", "", "**${shown(target)}** is visible")?
+}
+
+/// Passes when no element matches, or every match is hidden.
+pub fn Page.expect_hidden(mut p: Page, target: str) needs { Test } fails { bplus.Error } {
+    p.expect_element("expect_hidden", target, "hidden", "", "**${shown(target)}** is hidden")?
+}
+
+/// The whole text of the element, with white space collapsed.
+pub fn Page.expect_text(mut p: Page, target: str, text: str) needs { Test } fails { bplus.Error } {
+    p.expect_element("expect_text", target, "text", text, "**${shown(target)}** reads **${shown(text)}**")?
+}
+
+pub fn Page.expect_contains(mut p: Page, target: str, text: str) needs { Test } fails { bplus.Error } {
+    p.expect_element("expect_contains", target, "contains", text, "**${shown(target)}** contains **${shown(text)}**")?
+}
+
+pub fn Page.expect_value(mut p: Page, target: str, value: str) needs { Test } fails { bplus.Error } {
+    p.expect_element("expect_value", target, "value", value, "**${shown(target)}** has the value **${shown(value)}**")?
+}
+
+pub fn Page.expect_count(mut p: Page, target: str, count: u64) needs { Test } fails { bplus.Error } {
+    let times = if count == 0 { "is gone" } else if count == 1 { "appears **once**" } else { "appears **$count** times" }
+    p.expect_element("expect_count", target, "count", "$count", "**${shown(target)}** $times")?
+}
+
+pub fn Page.expect_checked(mut p: Page, target: str, checked: bool = true) needs { Test } fails { bplus.Error } {
+    let state = if checked { "checked" } else { "not checked" }
+    p.expect_element("expect_checked", target, "checked", "$checked", "**${shown(target)}** is $state")?
+}
+
+pub fn Page.expect_enabled(mut p: Page, target: str, enabled: bool = true) needs { Test } fails { bplus.Error } {
+    let state = if enabled { "enabled" } else { "disabled" }
+    p.expect_element("expect_enabled", target, "enabled", "$enabled", "**${shown(target)}** is $state")?
+}
+
+priv fn Page.expect_page(mut p: Page, name: str, message: str, what: str, expression: str, want: str, glob: bool)
+    needs { Test } fails { bplus.Error } {
+    let ms = p.left()?
+    p.act(step(name, message, "", .Assert, false)) { mut c =>
+        try {
+            let until = std.sys.Clock.now() + ms * 1_000_000
+            let got: str = ""
+            let broke: str = ""
+            loop {
+                // A page that is navigating cannot answer yet, so errors are waited out.
+                match move try { c.evaluate_string(expression)? } {
+                    .Ok(value) => {
+                        got = value.clone()
+                        broke = ""
+                        if (glob && bplus.glob_matches(want, got)) || got == want { break }
+                    },
+                    .Err(failed) => { broke = failed.message.clone() },
+                }
+                if std.sys.Clock.now() >= until {
+                    if !broke.is_empty() { fail bplus.Error { message: "timeout: $what: $broke" } }
+                    fail bplus.Error { message: "timeout: $what expected '$want', got '$got'" }
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
+    }?
+}
+
+/// The URL of the page: a full URL, a path below base_url, or a glob such as
+/// "**/todos/*".
+pub fn Page.expect_url(mut p: Page, url: str) needs { Test } fails { bplus.Error } {
+    let want = if url.contains("*") { url.clone() } else { resolve_url(p.base_url, url)? }
+    let verb = if url.contains("*") { "matches" } else { "is" }
+    p.expect_page("expect_url", "the URL $verb **${shown(url)}**", "URL", "location.href", want, true)?
+}
+
+pub fn Page.expect_title(mut p: Page, title: str) needs { Test } fails { bplus.Error } {
+    p.expect_page("expect_title", "the title is **${shown(title)}**", "title", "document.title", title, false)?
+}
+
+/// Wait until a JavaScript expression or function comes to `want`, written as
+/// `eval` returns it: `page.expect_js("cart.items.length", "2")`.
+pub fn Page.expect_js(mut p: Page, source: str, want: str) needs { Test } fails { bplus.Error } {
+    p.expect_page("expect_js", "**${shown(source)}** is **${shown(want)}**", source, text_of(source), want, false)?
+}

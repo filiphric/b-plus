@@ -1,0 +1,409 @@
+namespace bpcli
+
+/// Everything a session daemon needs to start its browser.
+@derive(std.Json)
+pub struct Config {
+    pub session: str,
+    pub workspace: str,
+    pub browser: str,
+    pub headed: bool,
+    pub persistent: bool,
+    /// An explicit profile directory, or "" for one owned by the session.
+    pub profile: str,
+    /// Browser binary, or "" to find one.
+    pub executable: str,
+    /// Where the browser saves downloads, instead of the user's own folder.
+    pub downloads: str,
+    pub dir: str,
+    pub socket: str,
+    pub width: u64,
+    pub height: u64,
+    pub idle_timeout_ms: u64,
+}
+
+/// A running browser and the process that controls it.
+pub linear struct Browser {
+    pub name: str,
+    pub process: std.sys.IoChild,
+    pub pid: u64,
+    pub ws_url: str,
+    /// The WebDriver session URL on ChromeDriver, or "" for Firefox.
+    pub session_url: str,
+    pub profile: str,
+    pub temporary_profile: bool,
+    pub version: str,
+}
+
+fn which(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    for dir in env("PATH").split(":") {
+        if dir.is_empty() { continue }
+        let path = std.path.join(dir, name)
+        if exists(path) { return path }
+    }
+    ""
+}
+
+/// Chrome for Testing's name for this platform.
+pub fn cft_platform() -> str {
+    if std.os.target() is .MacOs {
+        if std.os.host_arch_raw() is .Some(.X86_64) { "mac-x64" } else { "mac-arm64" }
+    } else {
+        if std.os.host_arch_raw() is .Some(.Aarch64) { "linux-arm64" } else { "linux64" }
+    }
+}
+
+pub fn chrome_binary(root: str) -> str {
+    let platform = cft_platform()
+    let app = if platform.starts_with("mac") {
+        "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+    } else {
+        "chrome"
+    }
+    std.path.join(std.path.join(root, "chrome-$platform"), app)
+}
+
+pub fn driver_binary(root: str) -> str {
+    std.path.join(std.path.join(root, "chromedriver-${cft_platform()}"), "chromedriver")
+}
+
+priv fn version_number(part: str) -> u64 {
+    try { std.num.parse_u64(part)? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+priv fn newer(a: str, b: str) -> bool {
+    let x = a.split(".")
+    let y = b.split(".")
+    let n = std.num.max(x.len(), y.len())
+    for i in 0..n {
+        let p = version_number(x.get_cloned(i) ?? "0")
+        let q = version_number(y.get_cloned(i) ?? "0")
+        if p != q { return p > q }
+    }
+    false
+}
+
+/// The newest complete download made by install-browser, or "".
+pub fn installed_root() -> str needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let browsers = std.path.join(cache_root()?, "browsers")
+    let entries = try { std.sys.Fs.list(browsers)? } catch { std.sys.IoError { .. } => return "" }
+    let best = ""
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let root = std.path.join(browsers, entry.name)
+        if !exists(chrome_binary(root)) || !exists(driver_binary(root)) { continue }
+        if best.is_empty() || newer(entry.name, best) { best = entry.name.clone() }
+    }
+    if best.is_empty() { "" } else { std.path.join(browsers, best) }
+}
+
+priv fn firefox_binary(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !explicit.is_empty() { return explicit.clone() }
+    let custom = env("BPLUS_FIREFOX")
+    if !custom.is_empty() { return custom }
+    if std.os.target() is .MacOs {
+        let app = "/Applications/Firefox.app/Contents/MacOS/firefox"
+        if exists(app) { return app }
+    }
+    which("firefox")
+}
+
+fn start(program: str, args: Vec<str>, log: str) -> std.sys.IoChild
+    needs { std.sys.Process }
+    fails { Failure } {
+    let command = std.sys.command(program)
+    for a in args { std.sys.arg(mut command, a) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone(), append: false },
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    try { std.sys.spawn_io(command, options)? } catch {
+        e => fail Failure { message: "cannot start $program: $e" },
+    }
+}
+
+/// Wait for a line containing `marker` in the log and return the text after it.
+fn wait_for_marker(mut child: std.sys.IoChild, log: str, marker: str) -> str
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { Failure } {
+    let until = std.sys.Clock.now() + 30_000_000_000
+    let exited = false
+    loop {
+        let text = std.sys.Fs.read_text(log) ?? ""
+        for line in text.lines() {
+            if line.contains(marker) {
+                let at = try { line.find(marker)? } catch { std.NotFound {} => 0 }
+                let rest: str = line[at + marker.len()..line.len()]
+                return rest.trim().clone()
+            }
+        }
+        if exited { fail Failure { message: "browser exited during startup:\n${tail(text)}${library_hint(text)}" } }
+        if std.sys.Clock.now() > until { fail Failure { message: "browser did not start:\n${tail(text)}" } }
+        // Read the log once more after an exit, so its last lines are seen.
+        let status = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+        if status is .Some(_) { exited = true } else { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+}
+
+/// What to do when a downloaded browser lacks system libraries, or "".
+fn library_hint(output: str) -> str {
+    if !output.contains("error while loading shared libraries") { return "" }
+    "\nChrome needs system libraries that are not installed. `ldd` on the program lists them;\non Debian, `apt-get install chromium` brings all of them."
+}
+
+/// A port nothing is listening on. ChromeDriver asked to choose one itself says
+/// port 0 where there is no IPv6, as in many containers, so it is given one.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { Failure } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "no free port: ${io_reason(kind)}" },
+    }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    std.sys.Net.close_quiet(move listener)
+    if port == 0 { fail Failure { message: "no free port for ChromeDriver" } }
+    port
+}
+
+/// Start ChromeDriver and wait until it serves. Returns it and its URL.
+fn start_chromedriver(driver: str, log: str) -> (std.sys.IoChild, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Failure } {
+    let port = free_port()?
+    let child = start(driver, ["--port=$port"], log)?
+    try { let _ = wait_for_marker(mut child, log, "started successfully on port ")? } catch {
+        Failure { message } => {
+            child.abort()
+            fail Failure { message }
+        },
+    }
+    (move child, "http://127.0.0.1:$port")
+}
+
+/// True for the root user, whom Chrome's sandbox refuses.
+priv fn is_root() -> bool needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? return false
+    for line in status.lines() {
+        // Uid: real, effective, saved, filesystem.
+        if line.starts_with("Uid:") { return line.split("\t").get_cloned(2) == .Some("0") }
+    }
+    false
+}
+
+fn tail(text: str) -> str {
+    let lines = text.lines()
+    let from = if lines.len() > 8 { lines.len() - 8 } else { 0 }
+    let out: Vec<str> = []
+    for i in from..lines.len() { out.push(lines[i].clone()) }
+    std.text.join(out, "\n")
+}
+
+priv fn webdriver(method: str, url: str, body: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Failure } {
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.LiteralLookup, http.ClientFetch(config) } {
+        let response = try {
+            if method == "DELETE" {
+                http.Client.delete(url)?
+            } else {
+                http.Client.post(url, .Json { data: body.clone() })?
+            }
+        } catch {
+            e => fail Failure { message: "ChromeDriver: $e" },
+        }
+        let text = response.text() ?? ""
+        if !response.is_ok() {
+            let why = try { std.json.Cursor.new(text).field("value")?.field("message")?.as_str()? } catch {
+                std.json.Bad { .. } => text.clone(),
+            }
+            fail Failure { message: "ChromeDriver: $why" }
+        }
+        text
+    }
+}
+
+priv fn not_installed() -> str {
+    "ChromeDriver not found. Run `b-plus install-browser` or set BPLUS_CHROMEDRIVER."
+}
+
+/// ChromeDriver and the Chrome it should start: BPLUS_CHROMEDRIVER and
+/// BPLUS_CHROME, else the newest download, else `chromedriver` on PATH. The
+/// driver is "" when none is installed, the browser "" to let it pick one.
+pub fn browser_binaries() -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let driver = env("BPLUS_CHROMEDRIVER")
+    let chrome = env("BPLUS_CHROME")
+    if driver.is_empty() {
+        let root = installed_root()?
+        if !root.is_empty() {
+            driver = driver_binary(root)
+            if chrome.is_empty() { chrome = chrome_binary(root) }
+        } else {
+            driver = which("chromedriver")
+        }
+    }
+    (driver, chrome)
+}
+
+/// Chrome's command line for automation.
+pub fn chrome_args(width: u64, height: u64, headed: bool) -> Vec<str> needs { std.sys.Fs } {
+    let args: Vec<str> = [
+        "--window-size=$width,$height",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-popup-blocking",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+    ]
+    if !headed { args.push("--headless") }
+    if !(std.os.target() is .MacOs) {
+        // Containers have a small /dev/shm.
+        args.push("--disable-dev-shm-usage")
+        if is_root() { args.push("--no-sandbox") }
+    }
+    args
+}
+
+priv fn launch_chrome(config: Config, profile: str, temporary: bool) -> Browser
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Failure } {
+    let (driver, found) = browser_binaries()?
+    if driver.is_empty() { fail Failure { message: not_installed() } }
+    let binary = if !config.executable.is_empty() { config.executable.clone() } else { found }
+
+    let log = driver_log(config.dir, config.session)
+    let (child, url) = start_chromedriver(driver, log)?
+    let pid = child.pid().to_u64()
+    let args: Vec<str> = ["--user-data-dir=$profile"]
+    for a in chrome_args(config.width, config.height, config.headed) { args.push(a.clone()) }
+    let prefs = "{\"download.default_directory\":${std.json.encode(config.downloads)},\"download.prompt_for_download\":false}"
+    let program = if binary.is_empty() { "" } else { ",\"binary\":${std.json.encode(binary)}" }
+    let options = "{\"args\":${std.json.encode(args)},\"prefs\":$prefs$program}"
+    let body = "{\"capabilities\":{\"alwaysMatch\":{\"browserName\":\"chrome\",\"webSocketUrl\":true,\"unhandledPromptBehavior\":\"ignore\",\"goog:chromeOptions\":$options}}}"
+    let endpoint = "$url/session"
+    let reply = try { webdriver("POST", endpoint, body)? } catch {
+        Failure { message } => {
+            child.abort()
+            fail Failure { message }
+        },
+    }
+    let parsed = try { parse_session(reply)? } catch {
+        std.json.Bad { .. } => {
+            child.abort()
+            fail Failure { message: "ChromeDriver returned an unexpected session reply" }
+        },
+    }
+    Browser {
+        name: "chrome",
+        process: move child,
+        pid,
+        ws_url: parsed.ws_url,
+        session_url: "$endpoint/${parsed.id}",
+        profile: profile.clone(),
+        temporary_profile: temporary,
+        version: parsed.version,
+    }
+}
+
+priv struct NewSession {
+    id: str,
+    ws_url: str,
+    version: str,
+}
+
+priv fn parse_session(reply: str) -> NewSession fails { std.json.Bad } {
+    let value = std.json.Cursor.new(reply).field("value")?
+    let id = value.field("sessionId")?.as_str()?
+    let capabilities = value.field("capabilities")?
+    let ws_url = capabilities.field("webSocketUrl")?.as_str()?
+    let version = capabilities.field("browserVersion")?.as_str()?
+    NewSession { id, ws_url, version }
+}
+
+/// Preferences b-plus needs, read by Firefox from its profile at startup.
+priv fn firefox_preferences(config: Config, profile: str) needs { std.sys.Fs } fails { Failure } {
+    let lines: Vec<str> = [
+        "user_pref(\"browser.download.folderList\", 2);",
+        "user_pref(\"browser.download.dir\", ${std.json.encode(config.downloads)});",
+        "user_pref(\"browser.download.useDownloadDir\", true);",
+    ]
+    let path = std.path.join(profile, "user.js")
+    try { std.sys.Fs.write(path, std.bytes.of_str(std.text.join(lines, "\n")))? } catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot write $path" },
+    }
+}
+
+priv fn launch_firefox(config: Config, profile: str, temporary: bool) -> Browser
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { Failure } {
+    let binary = firefox_binary(config.executable)
+    if binary.is_empty() {
+        fail Failure { message: "Firefox not found. Set BPLUS_FIREFOX to its binary." }
+    }
+    firefox_preferences(config, profile)?
+    let args: Vec<str> = ["--remote-debugging-port=0", "--profile", profile.clone(), "--no-remote"]
+    args.push("--window-size=${config.width},${config.height}")
+    if !config.headed { args.push("--headless") }
+    let log = driver_log(config.dir, config.session)
+    let child = start(binary, args, log)?
+    let pid = child.pid().to_u64()
+    let url = try { wait_for_marker(mut child, log, "WebDriver BiDi listening on ")? } catch {
+        Failure { message } => {
+            child.abort()
+            fail Failure { message }
+        },
+    }
+    Browser {
+        name: "firefox",
+        process: move child,
+        pid,
+        ws_url: "$url/session",
+        session_url: "",
+        profile: profile.clone(),
+        temporary_profile: temporary,
+        version: "",
+    }
+}
+
+/// Start the configured browser. Temporary profiles are removed on quit.
+pub fn launch(config: Config) -> Browser
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Failure } {
+    let temporary = config.profile.is_empty() && !config.persistent
+    let profile = if !config.profile.is_empty() {
+        config.profile.clone()
+    } else {
+        let kind = if config.persistent { "profiles" } else { "tmp" }
+        let base = std.path.join(cache_root()?, kind)
+        std.path.join(base, "${config.browser}-${config.workspace}-${config.session}")
+    }
+    if temporary { std.sys.Fs.remove_tree(profile) ?? () }
+    try { std.sys.Fs.make_dir_all(profile)? } catch {
+        e => fail Failure { message: "cannot create profile $profile: $e" },
+    }
+    if config.browser == "firefox" { return launch_firefox(config, profile, temporary)? }
+    launch_chrome(config, profile, temporary)?
+}
+
+/// Close the WebDriver session, stop the process group and clean up.
+pub fn quit(move browser: Browser)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let Browser { name: _, process, pid: _, ws_url: _, session_url, profile, temporary_profile, version: _ } = move browser
+    if !session_url.is_empty() {
+        let _ = webdriver("DELETE", session_url, "") ?? ""
+    } else {
+        // Firefox was asked to close over BiDi; give it a moment to exit.
+        let until = std.sys.Clock.now() + 3_000_000_000
+        while std.sys.Clock.now() < until {
+            let status = try { process.try_wait()? } catch { std.sys.IoError { .. } => .None }
+            if status is .Some(_) { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    process.abort()
+    if temporary_profile { std.sys.Fs.remove_tree(profile) ?? () }
+}

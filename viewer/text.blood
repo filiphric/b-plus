@@ -1,0 +1,201 @@
+namespace viewer
+
+/// How a part of a step reads: what is done, a name or value from the test, or
+/// the words in between.
+@derive(Copy, Eq, std.Show)
+pub enum Voice { Verb, Code, Plain }
+
+@derive(Eq, std.Show)
+pub struct Span { pub text: str, pub voice: Voice }
+
+/// A command in words. Checks have no verb, their mark says what they are.
+pub fn wording(c: Command) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let check = c.kind is .Assert
+    if !check || c.message.is_empty() { out.push(Span { text: verb(c.name), voice: .Verb }) }
+    let name = false
+    for part in c.message.split("**") {
+        let text = part.trim()
+        if !text.is_empty() { out.push(Span { text: text.clone(), voice: if name || !check { .Code } else { .Plain } }) }
+        name = !name
+    }
+    out
+}
+
+/// A command's name as a person reads it: "set_content" is "Set content".
+priv fn verb(name: str) -> str { capital(name.replace("_", " ")) }
+
+priv fn capital(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() { out.push_char(if out.is_empty() { std.text.upper_char(c) } else { c }) }
+    out
+}
+
+priv fn lower(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() { out.push_char(std.text.lower_char(c)) }
+    out
+}
+
+/// An error that compares two values.
+@derive(Eq, std.Show)
+pub struct Verdict { pub reason: str, pub want: str, pub got: str }
+
+/// Take `timeout: count expected '3', got '2'` apart.
+pub fn verdict(error: str) -> Option<Verdict> {
+    let (first, second) = (" expected '", "', got '")
+    if !error.ends_with("'") { return .None }
+    let mid = std.text.rfind(error, second) ?? return .None
+    let at = std.text.rfind(error[0..mid], first) ?? return .None
+    let from = mid + second.len()
+    if from > error.len() - 1 { return .None }
+    .Some(Verdict { reason: error[0..at].clone(), want: error[at + first.len()..mid].clone(), got: error[from..error.len() - 1].clone() })
+}
+
+/// Split text into lines of at most `columns` characters. Longer words are cut.
+pub fn wrap(text: str, columns: u64) -> Vec<str> {
+    let room = if columns < 8 { 8 } else { columns }
+    let lines: Vec<str> = []
+    for paragraph in text.split("\n") {
+        let line: str = ""
+        let used: u64 = 0
+        for word in paragraph.split(" ") {
+            let rest = word.clone()
+            let size = std.text.grapheme_count(rest)
+            if used > 0 && used + 1 + size > room {
+                lines.push(std.mem.take(mut line))
+                used = 0
+            } else if used > 0 {
+                line.push(" ")
+                used += 1
+            }
+            while size > room {
+                let cut = cut_at(rest, room)
+                lines.push(rest[0..cut].clone())
+                rest = rest[cut..].clone()
+                size = std.text.grapheme_count(rest)
+            }
+            line.push(rest)
+            used += size
+        }
+        lines.push(move line)
+    }
+    lines
+}
+
+/// Byte offset of the character at `count`.
+priv fn cut_at(text: str, count: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..count { if at < text.len() { at = std.text.next_grapheme(text, at) } }
+    at
+}
+
+/// How many characters fit into a width, `tail` included.
+priv fn fitting(mut v: ui.View<Msg>, text: str, tail: str, font: ui.Font, width: f32) -> u64 {
+    let low: u64 = 0
+    let high = std.text.grapheme_count(text)
+    while low < high {
+        let mid = (low + high + 1) / 2
+        let cut = cut_at(text, mid)
+        if v.measure_text("${text[0..cut]}$tail", font) <= width { low = mid } else { high = mid - 1 }
+    }
+    low
+}
+
+/// Shorten a line of text to a width.
+priv fn fit(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> str {
+    if v.measure_text(text, font) <= width { return text.clone() }
+    let cut = cut_at(text, fitting(mut v, text, "…", font, width))
+    "${text[0..cut]}…"
+}
+
+/// Shorten text to a number of characters.
+pub fn clip(text: str, columns: u64) -> str {
+    if std.text.grapheme_count(text) <= columns { return text.clone() }
+    if columns == 0 { return "" }
+    let cut = cut_at(text, columns - 1)
+    "${text[0..cut]}…"
+}
+
+/// Points between two parts of a step.
+const SPAN_GAP: f32 = 6.0
+
+priv fn voice_font(voice: Voice) -> ui.Font {
+    match voice { .Verb => medium(13.0), .Code => mono(12.0), .Plain => sans(13.0) }
+}
+
+/// Break the parts of a step into lines of a width.
+priv fn flow(mut v: ui.View<Msg>, spans: Vec<Span>, width: f32) -> Vec<Vec<Span>> {
+    let lines: Vec<Vec<Span>> = []
+    let line: Vec<Span> = []
+    let used: f32 = 0.0
+    for s in spans {
+        let font = voice_font(s.voice)
+        let gap = if line.is_empty() { 0.0 } else { SPAN_GAP }
+        let whole = v.measure_text(s.text, font)
+        if used + gap + whole <= width {
+            line.push(s.clone())
+            used += gap + whole
+            continue
+        }
+        let space = v.measure_text(" ", font)
+        // The next word starts a part of its own.
+        let fresh = true
+        for word in s.text.split(" ") {
+            let rest = word.clone()
+            while !rest.is_empty() {
+                let size = v.measure_text(rest, font)
+                let lead = if line.is_empty() { 0.0 } else if fresh { SPAN_GAP } else { space }
+                if used + lead + size <= width {
+                    if fresh || line.is_empty() { line.push(Span { text: std.mem.take(mut rest), voice: s.voice }) }
+                    else { let last = line.len() - 1; line[last].text.push(" $rest"); rest = "" }
+                    used += lead + size
+                    fresh = false
+                } else if !line.is_empty() {
+                    lines.push(std.mem.take(mut line))
+                    used = 0.0
+                    fresh = true
+                } else {
+                    let some = fitting(mut v, rest, "", font, width)
+                    let cut = cut_at(rest, if some == 0 { 1 } else { some })
+                    lines.push([Span { text: rest[0..cut].clone(), voice: s.voice }])
+                    rest = rest[cut..].clone()
+                }
+            }
+        }
+    }
+    if !line.is_empty() { lines.push(move line) }
+    lines
+}
+
+/// Break a text into lines of a width.
+priv fn flow_text(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line: str = ""
+    for word in text.split(" ") {
+        let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+        if line.is_empty() || v.measure_text(longer, font) <= width { line = longer; continue }
+        lines.push(fit(mut v, line, font, width))
+        line = word.clone()
+    }
+    lines.push(fit(mut v, line, font, width))
+    lines
+}
+
+/// 42ms, 1.4s, 2m 5s.
+pub fn duration(us: u64) -> str {
+    let ms = us / 1000
+    if ms < 1000 { return "${ms}ms" }
+    if ms < 60_000 { return "${ms / 1000}.${(ms % 1000) / 100}s" }
+    "${ms / 60_000}m ${(ms / 1000) % 60}s"
+}
+
+/// just now, 5 minutes ago, 3 days ago.
+pub fn ago(now_ms: u64, then_ms: u64) -> str {
+    let s = if now_ms > then_ms { (now_ms - then_ms) / 1000 } else { 0 }
+    if s < 45 { return "just now" }
+    let (n, unit) = if s < 3600 { ((s + 30) / 60, "minute") } else if s < 86_400 { ((s + 1800) / 3600, "hour") } else { ((s + 43_200) / 86_400, "day") }
+    if n == 1 { "1 $unit ago" } else { "$n ${unit}s ago" }
+}
+
+pub fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }

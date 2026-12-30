@@ -1,0 +1,545 @@
+namespace bpcli
+
+// `b-plus test`: build the project's tests, start the web server and the
+// browser driver, run the suites in parallel and sum up. Also `test --ui`,
+// which hands the same build to the test runner window, and `show-trace`.
+
+priv const BUILD: [str; 5] = ["build", "runner.main", "-o", ".b-plus/bin/tests", "--dev"]
+
+/// The Blood compiler: $BLOOD, then PATH, then where its installer puts it.
+pub fn blood_binary() -> str needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let custom = env("BLOOD")
+    if !custom.is_empty() { return custom }
+    let found = which("blood")
+    if !found.is_empty() { return found }
+    let usual = std.path.join(env("HOME"), ".blood/bin/blood")
+    if exists(usual) { return usual }
+    fail Failure { message: "Blood is not installed. Install it with:\n\n  curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=$TOOLCHAIN sh" }
+}
+
+/// Run blood in a project. The output of a failed command, else None.
+priv fn blood_output(root: str, args: Vec<str>) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let command = std.sys.command(blood_binary()?)
+    if std.sys.Stdio.is_tty(2) {
+        std.sys.arg(mut command, "--color")
+        std.sys.arg(mut command, "always")
+    }
+    for a in args { std.sys.arg(mut command, a) }
+    command.cwd = root.clone()
+    try {
+        let _ = std.sys.Process.run(command)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot run blood: ${io_reason(kind)}" },
+        std.sys.Nonzero { output } => .Some("${output.stdout}${output.stderr}"),
+    }
+}
+
+/// Run blood in a project. What it printed is shown only when it fails.
+pub fn run_blood(root: str, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure } {
+    let failed = blood_output(root, args)?
+    // A fresh machine has a checked out package.lock but not yet its packages.
+    if failed is .Some(output) && output.contains("blood pkg fetch") {
+        if blood_output(root, ["pkg", "fetch"])? is .None { failed = blood_output(root, args)? }
+    }
+    if failed is .Some(output) {
+        std.sys.Stdio.eprintln(output)
+        let what = if args.get_cloned(0) == .Some("build") { "the tests did not compile" } else { "blood ${std.text.join(args, " ")} failed in $root" }
+        fail Failure { message: what }
+    }
+}
+
+priv fn lock_and_build(root: str, relock: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure } {
+    if relock { run_blood(root, ["pkg", "lock"])? }
+    let args: Vec<str> = []
+    for a in BUILD { args.push(a.clone()) }
+    run_blood(root, args)?
+}
+
+/// Generate the runner and compile the tests. Returns the program.
+priv fn build_tests(root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure } {
+    let (suites, relock) = prepare_project(framework_root()?, root)?
+    if suites == 0 {
+        fail Failure { message: "no tests in $root/tests. A test file declares\n\n  pub fn name(mut t: e2e.Suite) needs { e2e.Test }" }
+    }
+    lock_and_build(root, relock)?
+    std.path.join(root, ".b-plus/bin/tests")
+}
+
+@derive(std.Json)
+priv struct Listing { name: str, tests: Vec<Planned> }
+
+@derive(std.Json)
+priv struct Planned { suite: str, title: str }
+
+/// Which tests the arguments choose, as the runner's options. A filter also
+/// chooses the suites of the test files whose path contains it.
+priv fn selection(inv: Invocation, root: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<str> = []
+    let suites = if inv.args.is_empty() { Vec<SuiteFn>.new() } else { discover(root)? }
+    for text in inv.args {
+        out.push("--filter")
+        out.push(text.clone())
+        for suite in suites {
+            let typed = shown_path(inv.cwd, suite.file)
+            let short = shown_path(root, suite.file)
+            if short.contains(text) || (typed != suite.file && typed.contains(text)) {
+                out.push("--filter")
+                out.push("${suite.name} > ")
+            }
+        }
+    }
+    for text in inv.all("grep") {
+        out.push("--grep")
+        out.push(text.clone())
+    }
+    out
+}
+
+priv fn list_tests(runner: str, chosen: Vec<str>) -> Listing needs { std.sys.Process } fails { Failure } {
+    let args: Vec<str> = ["--list"]
+    for a in chosen { args.push(a.clone()) }
+    let listed = run_tool(runner, args)?
+    try { std.json.decode<Listing>(listed)? } catch {
+        std.json.Bad { .. } => fail Failure { message: "the tests did not list themselves: $listed" },
+    }
+}
+
+/// How many different suites the tests belong to.
+priv fn suite_count(tests: Vec<Planned>) -> u64 {
+    let seen: Vec<str> = []
+    for t in tests {
+        if !seen.contains(t.suite) { seen.push(t.suite.clone()) }
+    }
+    seen.len()
+}
+
+priv fn plural(n: u64, word: str) -> str {
+    if n == 1 { "$n $word" } else { "$n ${word}s" }
+}
+
+priv fn cores() -> u64 needs { std.sys.Process } {
+    let answer = try { run_tool("getconf", ["_NPROCESSORS_ONLN"])? } catch { Failure { .. } => return 2 }
+    try { std.num.parse_u64(answer.trim())? } catch {
+        std.Malformed { .. } => 2,
+        std.Overflow { .. } => 2,
+    }
+}
+
+/// Command line options over what b-plus.toml says.
+priv fn apply_options(mut s: Settings, inv: Invocation) needs { std.sys.Env } fails { Failure } {
+    if inv.value("workers") is .Some(n) { s.workers = std.num.max(1, count_number(n)?) }
+    if inv.value("timeout") is .Some(n) { s.timeout_s = std.num.max(1, count_number(n)?) }
+    if inv.value("action-timeout") is .Some(n) { s.action_timeout_s = std.num.max(1, count_number(n)?) }
+    if inv.flag("headed") { s.headed = true }
+    let from_env = env("B_PLUS_BASE_URL")
+    if inv.value("base-url") is .Some(url) { s.base_url = url.clone() } else if !from_env.is_empty() { s.base_url = from_env }
+    if s.base_url.is_empty() { s.base_url = s.server_url.clone() }
+}
+
+/// ChromeDriver and the Chrome it starts, downloading them the first time.
+priv fn ensure_browser() -> (str, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let (driver, chrome) = browser_binaries()?
+    if !driver.is_empty() { return (driver, chrome) }
+    say("Chrome for Testing is not installed yet. Downloading it once.")
+    let _ = install_browser()?
+    browser_binaries()?
+}
+
+/// The capabilities of a new browser session, as ChromeDriver reads them.
+priv fn capabilities(chrome: str, s: Settings) -> str needs { std.sys.Fs } {
+    let args = chrome_args(s.width, s.height, s.headed)
+    let program = if chrome.is_empty() { "" } else { ",\"binary\":${std.json.encode(chrome)}" }
+    let options = "{\"args\":${std.json.encode(args)}$program}"
+    "{\"capabilities\":{\"alwaysMatch\":{\"browserName\":\"chrome\",\"webSocketUrl\":true,\"unhandledPromptBehavior\":\"ignore\",\"goog:chromeOptions\":$options}}}"
+}
+
+priv fn interrupted(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    try { std.sys.Signals.try_recv(watcher)? is .Some(_) } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn stop(move process: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move process {
+        .Some(child) => child.abort(),
+        .None => {},
+    }
+}
+
+priv fn server_answers(url: str) -> bool needs { std.sys.Process } {
+    // Any response counts, so a self-signed certificate or a 404 is fine.
+    try {
+        let _ = run_tool("curl", ["-s", "-k", "-o", "/dev/null", "--max-time", "2", url.clone()])?
+        true
+    } catch { Failure { .. } => false }
+}
+
+/// Start the web server of b-plus.toml and wait until it answers. None when
+/// there is none to start, or one is running already.
+priv fn start_server(s: Settings, root: str, log: str, watcher: std.sys.SignalWatcher) -> Option<std.sys.IoChild>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { Failure } {
+    if s.server_command.is_empty() { return .None }
+    if server_answers(s.server_url) {
+        say("Using the server already running at ${s.server_url}")
+        return .None
+    }
+    let command = std.sys.command("sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, s.server_command)
+    command.cwd = if s.server_cwd.is_empty() { root.clone() } else { resolve_path(root, s.server_cwd) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone(), append: false },
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    say("Starting the web server: ${s.server_command}")
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot start the web server: ${io_reason(kind)}" },
+    }
+    let until = std.sys.Clock.now() + s.server_timeout_s * 1_000_000_000
+    let why = ""
+    loop {
+        if server_answers(s.server_url) { return .Some(move child) }
+        let status = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+        if status is .Some(_) { why = "the web server stopped" }
+        else if std.sys.Clock.now() > until { why = "no answer from ${s.server_url} after ${s.server_timeout_s}s" }
+        else if interrupted(watcher) { why = "interrupted" }
+        if !why.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    child.abort()
+    let output = std.sys.Fs.read_text(log) ?? ""
+    fail Failure { message: "$why\n${tail(output)}" }
+}
+
+/// Everything one run of the tests needs.
+priv struct Plan {
+    runner: str,
+    name: str,
+    /// The project's test-results, as the user would type it.
+    output: str,
+    /// .b-plus/ of the project, for logs and reports.
+    work: str,
+    chosen: Vec<str>,
+    total: u64,
+    suites: u64,
+}
+
+/// The options every run of the compiled tests gets.
+priv fn session_args(plan: Plan, s: Settings, driver: str) -> Vec<str> {
+    let out: Vec<str> = [
+        "--driver", driver.clone(),
+        "--caps", std.path.join(plan.work, "caps.json"),
+        "--name", plan.name.clone(),
+        "--output", plan.output.clone(),
+        "--timeout", "${s.timeout_s * 1000}",
+        "--action-timeout", "${s.action_timeout_s * 1000}",
+        "--viewport", "${s.width}x${s.height}",
+    ]
+    if !s.base_url.is_empty() {
+        out.push("--app")
+        out.push(s.base_url.clone())
+    }
+    out
+}
+
+priv fn wait_or_stop(move worker: std.sys.IoChild, watcher: std.sys.SignalWatcher) -> Option<std.sys.Exit>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    loop {
+        if interrupted(watcher) {
+            worker.abort()
+            return .None
+        }
+        let status = try { worker.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if status is .Some(_) { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    try { .Some(worker.wait()?) } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+}
+
+/// Start a program that shares this terminal.
+priv fn spawn_inherit(command: std.sys.Command, what: str) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot $what: ${io_reason(kind)}" },
+    }
+}
+
+priv fn spawn_worker(plan: Plan, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
+    let command = std.sys.command(plan.runner)
+    for a in args { std.sys.arg(mut command, a) }
+    spawn_inherit(command, "run the tests")?
+}
+
+@derive(Copy)
+priv enum Ending { Finished, Crashed, Interrupted }
+
+/// Run the tests in `workers` processes at once, each taking whole suites.
+priv fn run_workers(plan: Plan, s: Settings, driver: str, workers: u64, trace_dir: str, watcher: std.sys.SignalWatcher) -> Ending
+    needs { std.sys.Process, std.sys.Clock, std.sys.Signals }
+    fails { Failure } {
+    let running: Vec<std.sys.IoChild> = []
+    let problem = ""
+    for i in 0..workers {
+        let args = session_args(plan, s, driver)
+        if trace_dir.is_empty() { args.push("--run") } else {
+            args.push("--trace")
+            args.push(trace_dir.clone())
+        }
+        args.push("--report")
+        args.push(std.path.join(plan.work, "report-$i.json"))
+        if workers > 1 {
+            args.push("--shard")
+            args.push("$i/$workers")
+        }
+        for a in plan.chosen { args.push(a.clone()) }
+        match move try { spawn_worker(plan, args)? } {
+            .Ok(child) => running.push(move child),
+            .Err(failed) => {
+                problem = failed.message.clone()
+                break
+            },
+        }
+    }
+    let healthy = true
+    let stopped = !problem.is_empty()
+    for worker in move running {
+        if stopped {
+            worker.abort()
+            continue
+        }
+        match wait_or_stop(move worker, watcher) {
+            .None => { stopped = true },
+            .Some(exit) => {
+                if !(exit is .Code { code: 0 } | .Code { code: 1 }) { healthy = false }
+            },
+        }
+    }
+    if !problem.is_empty() { fail Failure { message: move problem } }
+    // Ctrl+C reaches the workers too, so one may have ended before we looked.
+    if stopped || interrupted(watcher) { Ending.Interrupted } else if healthy { Ending.Finished } else { Ending.Crashed }
+}
+
+@derive(std.Json)
+priv struct WorkerReport { results: Vec<WorkerResult> = [] }
+
+@derive(std.Json)
+priv struct WorkerResult { suite: str, title: str, status: str }
+
+priv fn paint(text: str, code: str, color: bool) -> str {
+    if !color { return text.clone() }
+    let esc = std.text.from_scalar(27)
+    "$esc[${code}m$text$esc[0m"
+}
+
+priv fn seconds(ms: u64) -> str {
+    if ms < 1000 { "${ms}ms" } else { "${ms / 1000}.${ms % 1000 / 100}s" }
+}
+
+/// Add up the workers' reports. Returns whether every test passed or was skipped.
+priv fn summarize(plan: Plan, workers: u64, ms: u64, cut_short: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let color = std.sys.Stdio.is_tty(1) && env("NO_COLOR").is_empty()
+    let failed: Vec<str> = []
+    let passed: u64 = 0
+    let skipped: u64 = 0
+    for i in 0..workers {
+        let text = std.sys.Fs.read_text(std.path.join(plan.work, "report-$i.json")) ?? ""
+        let report = try { std.json.decode<WorkerReport>(text)? } catch { std.json.Bad { .. } => continue }
+        for r in report.results {
+            match r.status {
+                "passed" => passed += 1,
+                "skipped" => skipped += 1,
+                _ => failed.push("${r.suite} › ${r.title}"),
+            }
+        }
+    }
+    let missing = plan.total - std.num.min(plan.total, passed + skipped + failed.len())
+    let out = "\n"
+    if !failed.is_empty() {
+        out.push("  ${paint("${failed.len()} failed", "31", color)}\n")
+        for name in failed { out.push("    $name\n") }
+    }
+    let unfinished = if cut_short { "interrupted" } else { "did not run" }
+    if missing > 0 { out.push("  ${paint("$missing $unfinished", "31", color)}\n") }
+    if skipped > 0 { out.push("  ${paint("$skipped skipped", "33", color)}\n") }
+    out.push("  ${paint("$passed passed", "32", color)} (${seconds(ms)})")
+    say(out)
+    failed.is_empty() && missing == 0
+}
+
+/// The test runner window that came with this b-plus, or "".
+pub fn viewer_binary() -> str needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let path = std.path.join(program_dir()?, "b-plus-ui")
+    if exists(path) { path } else { "" }
+}
+
+priv fn require_viewer() -> str needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let viewer = viewer_binary()?
+    if viewer.is_empty() {
+        let why = if std.os.target() is .MacOs { "was not installed with this b-plus" } else { "runs on macOS only" }
+        fail Failure { message: "the test runner window (b-plus-ui) $why" }
+    }
+    viewer
+}
+
+/// A word for `sh`, quoted.
+priv fn quoted_word(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// The script the window runs instead of the test program: it compiles the
+/// tests first, so a run picks up what was edited, then becomes them.
+pub fn ui_script(program: str, root: str) -> str {
+    let runner = std.path.join(root, ".b-plus/bin/tests")
+    let build = "${quoted_word(program)} __ui-build ${quoted_word(root)} >&2 || exit 1"
+    "#!/bin/sh\n# Written by `b-plus test --ui`. Closing a run needs no rebuild.\ncase \" $$* \" in\n*\" --quit \"*) ;;\n*) $build ;;\nesac\nexec ${quoted_word(runner)} \"$$@\"\n"
+}
+
+/// Open the test runner window on this project until it is closed.
+priv fn run_ui(plan: Plan, s: Settings, driver: str, root: str, watcher: std.sys.SignalWatcher) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { Failure } {
+    let viewer = require_viewer()?
+    let program = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot find the b-plus binary: ${io_reason(kind)}" },
+    }
+    let script = std.path.join(plan.work, "ui-runner.sh")
+    let _ = write_text(script, ui_script(program, root))?
+    let command = std.sys.command(viewer)
+    for a in ["--runs", std.path.join(plan.work, "runs"), "--", "/bin/sh", script.clone()] { std.sys.arg(mut command, a) }
+    for a in session_args(plan, s, driver) { std.sys.arg(mut command, a) }
+    for a in plan.chosen { std.sys.arg(mut command, a) }
+    let child = spawn_inherit(command, "open the window")?
+    say("The test runner window is open. Close it, or press Ctrl+C, to stop.")
+    match wait_or_stop(move child, watcher) {
+        .Some(.Code { code: 0 }) => 0,
+        .None => 0,
+        _ => 1,
+    }
+}
+
+/// Remove the screenshots and recording of the previous run.
+priv fn clear_results(dir: str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if entry.name.ends_with(".png") { std.sys.Fs.remove(std.path.join(dir, entry.name)) ?? () }
+    }
+    std.sys.Fs.remove_tree(std.path.join(dir, "trace")) ?? ()
+}
+
+/// Run the tests with a browser and web server around them.
+priv fn run_in_browser(plan: Plan, s: Settings, root: str, inv: Invocation, watcher: std.sys.SignalWatcher) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { Failure } {
+    let (driver, chrome) = ensure_browser()?
+    let results = std.path.join(root, "test-results")
+    make_dirs(results)?
+    clear_results(results)
+    let _ = write_text(std.path.join(plan.work, "caps.json"), capabilities(chrome, s))?
+
+    let server = start_server(s, root, std.path.join(results, "web-server.log"), watcher)?
+    defer stop(move server)
+    let (driver_process, url) = start_chromedriver(driver, std.path.join(plan.work, "chromedriver.log"))?
+    defer driver_process.abort()
+
+    if inv.flag("ui") { return run_ui(plan, s, url, root, watcher)? }
+
+    let tracing = inv.flag("trace")
+    let wanted = if s.workers > 0 { s.workers } else { std.num.max(1, cores() / 2) }
+    // A recording is one timeline, so it runs one test at a time.
+    let workers = if tracing { 1 } else { std.num.max(1, std.num.min(wanted, plan.suites)) }
+    for i in 0..workers { std.sys.Fs.remove(std.path.join(plan.work, "report-$i.json")) ?? () }
+    say("Running ${plural(plan.total, "test")} using ${plural(workers, "worker")}\n")
+    let began = std.sys.Clock.now()
+    let trace_dir = if tracing { std.path.join(plan.output, "trace") } else { "" }
+    let ending = run_workers(plan, s, url, workers, trace_dir, watcher)?
+    let passed = summarize(plan, workers, (std.sys.Clock.now() - began) / 1_000_000, ending is .Interrupted)
+    if tracing { say("\n  Recording: b-plus show-trace $trace_dir") }
+    match ending {
+        .Interrupted => 130,
+        .Finished => if passed { 0 } else { 1 },
+        .Crashed => 1,
+    }
+}
+
+pub fn run_tests(inv: Invocation) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+    fails { Failure } {
+    if inv.flag("ui") { let _ = require_viewer()? }
+    let project = find_project(inv.cwd, inv.value("config") ?? "")?
+    let settings = project.settings.clone()
+    apply_options(mut settings, inv)?
+    let root = project.root.clone()
+    let runner = build_tests(root)?
+    let chosen = selection(inv, root)?
+    let listing = list_tests(runner, chosen)?
+    let total = listing.tests.len()
+    if inv.flag("list") {
+        for t in listing.tests { say("  ${t.suite} › ${t.title}") }
+        say("Total: ${plural(total, "test")} in ${plural(suite_count(listing.tests), "suite")}")
+        return if total == 0 { 1 } else { 0 }
+    }
+    if total == 0 && !inv.flag("ui") { fail Failure { message: "no tests match" } }
+    let plan = Plan {
+        runner,
+        name: project_name(root),
+        output: shown_path(inv.cwd, std.path.join(root, "test-results")),
+        work: std.path.join(root, ".b-plus"),
+        chosen: move chosen,
+        total,
+        suites: suite_count(listing.tests),
+    }
+    let watcher = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot watch for signals: ${io_reason(kind)}" },
+    }
+    let outcome: Result<u8, Failure> = try { run_in_browser(plan, settings, root, inv, watcher)? }
+    std.sys.Signals.close(move watcher) ?? ()
+    match move outcome {
+        .Ok(code) => code,
+        .Err(failed) => fail Failure { message: failed.message.clone() },
+    }
+}
+
+/// What the window's script runs before the tests: compile them.
+pub fn ui_build(root: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try { let _ = build_tests(root)? } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        },
+    }
+    0
+}
+
+/// `show-trace [dir]`: open a recording made with `test --trace`.
+pub fn show_trace(inv: Invocation) -> u8
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Failure } {
+    let viewer = require_viewer()?
+    let dir = if inv.args.is_empty() {
+        let project = find_project(inv.cwd, inv.value("config") ?? "")?
+        std.path.join(project.root, "test-results/trace")
+    } else {
+        resolve_path(inv.cwd, inv.arg(0))
+    }
+    if !exists(dir) { fail Failure { message: "no recording at $dir. Make one with `b-plus test --trace`." } }
+    let command = std.sys.command(viewer)
+    std.sys.arg(mut command, dir)
+    let child = spawn_inherit(command, "open the window")?
+    let exit = try { child.wait()? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    if exit is .Code { code: 0 } { 0 } else { 1 }
+}

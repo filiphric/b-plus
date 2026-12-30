@@ -1,0 +1,246 @@
+namespace bpcli
+
+// Network log, request details and routes.
+
+priv fn header_value(headers: Vec<(str, str)>, name: str) -> str {
+    for h in headers {
+        if std.text.ascii_lower_str(h.0) == name { return h.1.clone() }
+    }
+    ""
+}
+
+/// Page resources that usually aren't interesting: shown with --static.
+priv fn is_static(e: Exchange) -> bool {
+    if !e.failed.is_empty() || e.status >= 400 { return false }
+    let destination = e.destination.clone()
+    if destination.is_empty() {
+        destination = header_value(e.request_headers, "sec-fetch-dest")
+        if destination == "empty" { destination = "" }
+    }
+    for kind in ["image", "style", "script", "font", "audio", "video", "manifest", "track"] {
+        if destination == kind { return true }
+    }
+    false
+}
+
+priv fn outcome(e: Exchange) -> str {
+    if !e.failed.is_empty() { return " => [FAILED] ${e.failed}" }
+    if !e.done { return " (pending)" }
+    " => [${e.status}] ${e.status_text}"
+}
+
+priv fn request_line(index: u64, e: Exchange) -> str {
+    "$index. [${e.method}] ${e.url}${outcome(e)}"
+}
+
+priv fn header_lines(headers: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for h in headers { out.push("${h.0}: ${h.1}") }
+    std.text.join(out, "\n")
+}
+
+priv fn request_index(s: Session, text: str) -> u64 fails { Failure } {
+    let n = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => fail Failure { message: "expected a request number from the requests list" },
+        std.Overflow { .. } => fail Failure { message: "request number out of range" },
+    }
+    if n == 0 || n > s.exchanges.len() { fail Failure { message: "there is no request $text" } }
+    n - 1
+}
+
+/// The bytes of a request or response body from the data collector.
+priv fn body_bytes(mut page: bplus.Client, id: str, kind: str) -> Vec<u8> needs { Driving } fails { Failure } {
+    let raw = try { page.command("network.getData", "{\"dataType\":\"$kind\",\"request\":${std.json.encode(id)}}")? } catch {
+        bplus.Error { message } => fail Failure { message: "the $kind body is not available ($message)" },
+    }
+    let (encoding, value) = try { body_value(raw)? } catch {
+        std.json.Bad { .. } => fail Failure { message: "invalid body reply" },
+    }
+    if encoding != "base64" { return std.bytes.of_str(value) }
+    try { std.enc.base64_decode_vec(std.bytes.of_str(value), .Standard)? } catch {
+        std.Malformed { .. } => fail Failure { message: "invalid body encoding" },
+    }
+}
+
+priv fn body_value(raw: str) -> (str, str) fails { std.json.Bad } {
+    let bytes = std.json.Cursor.new(raw).field("result")?.field("bytes")?
+    (bytes.field("type")?.as_str()?, bytes.field("value")?.as_str()?)
+}
+
+priv fn show_body(mut page: bplus.Client, e: Exchange, kind: str, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { Failure } {
+    let data = body_bytes(mut page, e.id, kind)?
+    if inv.value("filename") is .Some(_) {
+        let path = output_path(inv, "$kind-body", "bin")?
+        let size = data.len()
+        write_file(path, data)?
+        r.answer("- [${kind} body, $size bytes](${shown_path(inv.cwd, path)})")
+        return
+    }
+    let size = data.len()
+    let text = try { std.text.from_utf8(data)? } catch { std.Malformed { .. } => "(binary, $size bytes; save it with --filename)" }
+    r.answer(text)
+}
+
+pub fn requests_command(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    catch_up(mut page, mut s)?
+    if inv.command == "requests" {
+        let filter = inv.value("filter") ?? ""
+        let lines: Vec<str> = []
+        let hidden: u64 = 0
+        for i in 0..s.exchanges.len() {
+            let e: view Exchange = s.exchanges[i]
+            // Firefox reports inline data: URLs as requests.
+            if e.url.starts_with("data:") { continue }
+            if !filter.is_empty() && !e.url.contains(filter) && !bplus.glob_matches(filter, e.url) { continue }
+            if !inv.flag("static") && is_static(e) {
+                hidden += 1
+                continue
+            }
+            lines.push(request_line(i + 1, e))
+        }
+        if lines.is_empty() { lines.push("No requests.") }
+        if hidden > 0 {
+            let noun = if hidden == 1 { "request" } else { "requests" }
+            lines.push("\nNote: $hidden static $noun not shown, run with --static option to see it.")
+        }
+        r.answer(std.text.join(lines, "\n"))
+        return
+    }
+    let i = request_index(s, inv.arg(0))?
+    let e = s.exchanges[i].clone()
+    if inv.command == "request-headers" {
+        r.answer(header_lines(e.request_headers))
+    } else if inv.command == "response-headers" {
+        r.answer(header_lines(e.response_headers))
+    } else if inv.command == "request-body" {
+        show_body(mut page, e, "request", inv, mut r)?
+    } else if inv.command == "response-body" {
+        show_body(mut page, e, "response", inv, mut r)?
+    } else {
+        let parts: Vec<str> = []
+        parts.push(request_line(i + 1, e))
+        if !e.mime.is_empty() { parts.push("Content-Type: ${e.mime}") }
+        parts.push("\nRequest headers:\n${header_lines(e.request_headers)}")
+        if e.done && e.failed.is_empty() { parts.push("\nResponse headers:\n${header_lines(e.response_headers)}") }
+        r.answer(std.text.join(parts, "\n"))
+    }
+}
+
+priv fn header_pair(text: str) -> (str, str) fails { Failure } {
+    let parts = std.text.splitn(text, ":", 2)
+    if parts.len() < 2 { fail Failure { message: "headers look like \"Name: value\", not \"$text\"" } }
+    (parts[0].trim().clone(), parts[1].trim().clone())
+}
+
+priv fn add_route(mut page: bplus.Client, inv: Invocation, mut r: Report) needs { Driving } fails { bplus.Error, Failure } {
+    let pattern = inv.arg(0)
+    let headers: Vec<(str, str)> = []
+    let shown_headers: Vec<str> = []
+    for h in inv.all("header") {
+        let pair = header_pair(h)?
+        shown_headers.push("(${quoted(pair.0)}, ${quoted(pair.1)})")
+        headers.push(move pair)
+    }
+    let removed: Vec<str> = []
+    let shown_removed: Vec<str> = []
+    for list in inv.all("remove-header") {
+        for name in list.split(",") {
+            removed.push(name.trim().clone())
+            shown_removed.push(quoted(name.trim()))
+        }
+    }
+    let status: u64 = 200
+    if inv.value("status") is .Some(text) {
+        status = try { std.num.parse_u64(text)? } catch {
+            std.Malformed { .. } => fail Failure { message: "--status takes a number" },
+            std.Overflow { .. } => fail Failure { message: "--status is out of range" },
+        }
+    }
+    let body = inv.value("body") ?? ""
+    let content_type = inv.value("content-type") ?? ""
+    let abort = inv.flag("abort")
+    let fulfill = !abort && (inv.value("status") is .Some(_) || inv.value("body") is .Some(_) || inv.value("content-type") is .Some(_))
+    let fields: Vec<str> = []
+    fields.push("pattern: ${quoted(pattern)}")
+    if abort { fields.push("abort: true") }
+    if fulfill {
+        fields.push("fulfill: true")
+        fields.push("status: $status")
+        fields.push("body: ${quoted(body)}")
+        if !content_type.is_empty() { fields.push("content_type: ${quoted(content_type)}") }
+    }
+    fields.push("headers: [${std.text.join(shown_headers, ", ")}]")
+    fields.push("remove_headers: [${std.text.join(shown_removed, ", ")}]")
+    let plain = shown_headers.is_empty() && shown_removed.is_empty()
+    if plain && abort {
+        r.ran("page.abort_requests(${quoted(pattern)})?")
+    } else if plain && fulfill {
+        r.ran("page.route(${quoted(pattern)}, ${quoted(body)}, $status, ${quoted(content_type)})?")
+    } else {
+        r.ran("page.bidi.route(bplus.Route { ${std.text.join(fields, ", ")} })?")
+    }
+    page.route(bplus.Route {
+        pattern, status, body, content_type, headers, remove_headers: removed, fulfill, abort,
+    })?
+    r.answer("Route added for ${std.json.encode(inv.arg(0))}")
+}
+
+priv fn route_line(index: u64, route: bplus.Route) -> str {
+    let details: Vec<str> = []
+    if route.abort { details.push("abort") }
+    if route.fulfill {
+        details.push("status=${route.status}")
+        if !route.body.is_empty() { details.push("body=${route.body}") }
+        if !route.content_type.is_empty() { details.push("content-type=${route.content_type}") }
+    }
+    for h in route.headers { details.push("header=${h.0}: ${h.1}") }
+    for name in route.remove_headers { details.push("remove-header=$name") }
+    details.push("hits=${route.hits}")
+    "$index. ${route.pattern} (${std.text.join(details, ", ")})"
+}
+
+/// Offline emulation, falling back to aborting every request.
+priv fn set_offline(mut page: bplus.Client, offline: bool) needs { Driving } fails { bplus.Error } {
+    let conditions = if offline { "{\"type\":\"offline\"}" } else { "null" }
+    let emulated = try {
+        let _ = page.command("emulation.setNetworkConditions", "{\"networkConditions\":$conditions,\"userContexts\":[\"default\"]}")?
+        true
+    } catch {
+        bplus.Error { .. } => false,
+    }
+    // Braces keep this pattern distinct from a user's "**" route.
+    let everything = "{**}"
+    if offline && !emulated {
+        page.route(bplus.Route { pattern: everything, abort: true, headers: [], remove_headers: [] })?
+    } else if !offline {
+        let _ = page.unroute(everything)?
+    }
+}
+
+pub fn route_command(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    if inv.command == "route" {
+        add_route(mut page, inv, mut r)?
+    } else if inv.command == "route-list" {
+        let lines: Vec<str> = []
+        let routes = page.routes()
+        for i in 0..routes.len() { lines.push(route_line(i + 1, routes[i])) }
+        r.answer(if lines.is_empty() { "No active routes." } else { std.text.join(lines, "\n") })
+    } else if inv.command == "unroute" {
+        let pattern = inv.arg(0)
+        let removed = page.unroute(pattern)?
+        let noun = if removed == 1 { "route" } else { "routes" }
+        r.answer("Removed $removed $noun.")
+    } else {
+        let state = inv.arg(0)
+        if state != "offline" && state != "online" { fail Failure { message: "network-state-set takes online or offline" } }
+        set_offline(mut page, state == "offline")?
+        s.offline = state == "offline"
+        r.answer("The browser is now $state.")
+    }
+}

@@ -1,0 +1,64 @@
+namespace e2e
+
+priv fn args(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in line.split(" ") { out.push(part.clone()) }
+    out
+}
+
+test "the runner reads its options" {
+    let .Some(o) = parse(args("--driver http://127.0.0.1:1 --run --shard 1/3 --viewport 390x844 --filter a --grep b"))
+    else { assert false; return }
+    assert o.command is .Run
+    assert o.shard == 1 && o.shards == 3
+    assert o.width == 390 && o.height == 844
+    assert o.filters == ["a"]
+    assert o.grep == ["b"]
+    assert parse(args("--shard 3/3")) is .None
+    assert parse(args("--unknown x")) is .None
+}
+
+test "any filter and every grep choose a test" {
+    assert matches("todos > adds one", [], [])
+    assert matches("todos > adds one", ["login", "TODOS"], [])
+    assert !matches("todos > adds one", ["login"], [])
+    assert matches("todos > adds one", [], ["todos › adds"])
+    assert !matches("todos > adds one", ["todos"], ["removes"])
+}
+
+priv fn entry(suite: str, title: str, flag: Flag, group: u64) -> Entry {
+    Entry { suite: suite.clone(), title: title.clone(), flag, group }
+}
+
+priv fn chosen(entries: Vec<Entry>, o: Options) -> Vec<u64> { select(entries, o) }
+
+test "workers share the chosen suites between them" {
+    let entries: Vec<Entry> = [
+        entry("a", "1", .Normal, 1), entry("b", "2", .Normal, 2),
+        entry("b", "3", .Normal, 2), entry("c", "4", .Normal, 3),
+    ]
+    // The second suite is filtered out, so the two others go to two workers.
+    let first = Options { filters: ["a >", "c >"], shards: 2, shard: 0 }
+    let second = Options { filters: ["a >", "c >"], shards: 2, shard: 1 }
+    assert chosen(entries, first) == [0]
+    assert chosen(entries, second) == [3]
+}
+
+test "only narrows the run and keeps suites together" {
+    let entries: Vec<Entry> = [
+        entry("a", "1", .Normal, 1), entry("a", "2", .Only, 1), entry("b", "3", .Only, 2),
+    ]
+    assert chosen(entries, Options {}) == [1, 2]
+}
+
+test "relative URLs start at base_url" {
+    assert resolve_url("http://localhost:3000", "/login")? == "http://localhost:3000/login"
+    assert resolve_url("http://localhost:3000/app/", "items")? == "http://localhost:3000/app/items"
+    assert resolve_url("http://localhost:3000/app", "/")? == "http://localhost:3000/"
+    assert resolve_url("", "https://example.com/x")? == "https://example.com/x"
+    let refused = try {
+        let _ = resolve_url("", "/login")?
+        false
+    } catch { bplus.Error { .. } => true }
+    assert refused
+}

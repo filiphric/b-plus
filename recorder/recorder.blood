@@ -1,0 +1,201 @@
+namespace recorder
+
+/// How one command reads in the log.
+pub struct Step {
+    pub name: str,
+    pub message: str = "",
+    /// CSS selector the command works on. The viewer highlights its matches.
+    pub target: str = "",
+    /// For targets that are not CSS: a JavaScript function returning the
+    /// matches, used instead of `target` to find them.
+    pub query: str = "",
+    pub kind: trace.Kind = .Action,
+    /// The command presses the target. The viewer marks the spot.
+    pub pointer: bool = false,
+}
+
+pub struct Info {
+    pub name: str,
+    pub browser: str = "",
+    pub browser_version: str = "",
+    pub base_url: str = "",
+    pub tests: Vec<trace.Planned> = [],
+}
+
+/// Writes a trace directory: an event log plus pictures of the page around
+/// each command. Commands sent without a recorder cost nothing extra.
+///
+/// The recorder takes every BiDi event the client buffers, so a test that
+/// reads events itself needs its own client.
+pub struct Recorder {
+    priv dir: str,
+    /// JSON-encoded browsing context.
+    priv context: str,
+    priv base_url: str,
+    priv start_ns: u64,
+    priv started_ms: u64,
+    priv steps: u64 = 0,
+    priv images: u64 = 0,
+    priv last_data: str = "",
+    priv last_file: str = "",
+    priv url: str = "",
+}
+
+/// Start a trace in `dir`, which must not hold one yet. The client needs a
+/// selected context.
+pub fn Recorder.open(mut page: bplus.Client, dir: str, move info: Info) -> Recorder
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { bplus.Error } {
+    let context = current_context(mut page)?
+    let _ = page.subscribe([
+        "log.entryAdded", "network.responseCompleted", "network.fetchError",
+        "browsingContext.load", "browsingContext.navigationStarted",
+        "browsingContext.historyUpdated", "browsingContext.fragmentNavigated",
+    ])?
+    let r = Recorder {
+        dir: dir.clone(),
+        context: move context,
+        base_url: info.base_url.clone(),
+        start_ns: std.sys.Clock.now(),
+        started_ms: std.time.wall_ns().to_u64() / 1_000_000,
+    }
+    let view = observe(mut page, r.context, "\"\"", 0, false)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let fd = std.sys.Fs.open(std.path.join(dir, trace.LOG), .CreateNew)?
+        std.sys.Fs.close_quiet(move fd)
+    } catch {
+        std.sys.IoError { path, .. } => fail bplus.Error { message: "trace: cannot create $path" },
+    }
+    write(r, trace.Event.Run {
+        version: trace.VERSION,
+        name: move info.name,
+        started_ms: r.started_ms,
+        browser: move info.browser,
+        browser_version: move info.browser_version,
+        base_url: move info.base_url,
+        width: view.w,
+        height: view.h,
+        tests: move info.tests,
+    })?
+    r
+}
+
+pub fn Recorder.start_test(mut r: Recorder, mut page: bplus.Client, suite: str, title: str)
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { bplus.Error } {
+    drain(mut r, mut page)?
+    // A test may run in a tab of its own.
+    r.context = std.json.encode(page.context()?)
+    write(r, trace.Event.TestStart { at: now(r), suite: suite.clone(), title: title.clone() })?
+}
+
+pub fn Recorder.end_test(mut r: Recorder, mut page: bplus.Client, error: Option<str> = .None)
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { bplus.Error } {
+    drain(mut r, mut page)?
+    write(r, trace.Event.TestEnd { at: now(r), error: error.clone() })?
+}
+
+/// Close the log. A trace without this line reads as interrupted.
+pub fn Recorder.finish(mut r: Recorder, error: Option<str> = .None)
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { bplus.Error } {
+    write(r, trace.Event.End { at: now(r), error: error.clone() })?
+}
+
+/// Run one command and record it: `rec.step(mut page, s) { mut p => try p.click(css) }`.
+/// A failure is recorded and raised again.
+pub fn Recorder.step(mut r: Recorder, mut page: bplus.Client, s: Step, body: (mut bplus.Client) -> Result<(), bplus.Error>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { bplus.Error } {
+    r.steps += 1
+    let id = r.steps
+    write(r, trace.Event.StepStart {
+        at: now(r), id, kind: s.kind, name: s.name.clone(), message: s.message.clone(), target: s.target.clone(),
+    })?
+    let before: Option<trace.Snapshot> = .None
+    let point: Option<trace.Point> = .None
+    if s.kind is .Action {
+        // The command waits for its target too. Waiting here first puts the
+        // target in the picture; the command still does its own checks.
+        let view = observe(mut page, r.context, find(s), 1000, s.pointer)
+        if s.pointer { point = view.point }
+        before = snapshot(mut r, mut page, move view, true)?
+    }
+    let outcome = body(mut page)
+    let error: Option<str> = if outcome is .Err(e) { .Some(e.message.clone()) } else { .None }
+    // Input can take a moment to show, and hover styles change no DOM. Only an
+    // assertion, which sends no input, can share the previous picture.
+    let view = observe(mut page, r.context, find(s), 0, false)
+    let after = snapshot(mut r, mut page, move view, s.kind is .Assert)?
+    drain(mut r, mut page)?
+    write(r, trace.Event.StepEnd { at: now(r), id, error, before, after, point })?
+    outcome?
+}
+
+/// The argument that tells the page how to find a step's elements: a selector
+/// string or a function.
+priv fn find(s: Step) -> str {
+    if s.query.is_empty() { std.json.encode(s.target) } else { s.query.clone() }
+}
+
+priv fn now(r: Recorder) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - r.start_ns) / 1000
+}
+
+priv fn write(r: Recorder, event: trace.Event) needs { std.sys.Fs } fails { bplus.Error } {
+    let line = std.json.encode(event)
+    line.push("\n")
+    try {
+        let fd = std.sys.Fs.open(std.path.join(r.dir, trace.LOG), .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+    } catch {
+        std.sys.IoError { path, .. } => fail bplus.Error { message: "trace: cannot write $path" },
+    }
+}
+
+priv fn drain(mut r: Recorder, mut page: bplus.Client) needs { std.sys.Fs } fails { bplus.Error } {
+    for raw in page.take_events() {
+        if translate(raw, r.started_ms, mut r.url) is .Some(event) { write(r, event)? }
+    }
+}
+
+/// Save what the page looks like. With `reuse`, a page that has not changed
+/// since the last picture shares it. Pages that cannot be captured right now,
+/// such as one that is being replaced, have no picture.
+priv fn snapshot(mut r: Recorder, mut page: bplus.Client, move view: View, reuse: bool) -> Option<trace.Snapshot>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { bplus.Error } {
+    if reuse && view.still && !r.last_file.is_empty() { return .Some(picture(r, move view)) }
+    let context = r.context.clone()
+    let params = "{\"context\":$context,\"origin\":\"viewport\",\"format\":{\"type\":\"image/jpeg\",\"quality\":0.8}}"
+    let data = try {
+        let raw = page.command("browsingContext.captureScreenshot", params)?
+        std.json.Cursor.new(raw).field("result")?.field("data")?.as_str()?
+    } catch {
+        bplus.Error { .. } | std.json.Bad { .. } => {
+            r.last_file = ""
+            r.last_data = ""
+            return .None
+        },
+    }
+    if data != r.last_data {
+        r.images += 1
+        let file = "${r.images}.jpg"
+        try {
+            std.sys.Fs.write(std.path.join(r.dir, file), std.enc.base64_decode_vec(data, .Standard)?)?
+        } catch {
+            std.sys.IoError { path, .. } => fail bplus.Error { message: "trace: cannot write $path" },
+            std.Malformed { .. } => return .None,
+        }
+        r.last_data = move data
+        r.last_file = move file
+    }
+    .Some(picture(r, move view))
+}
+
+priv fn picture(r: Recorder, move view: View) -> trace.Snapshot {
+    trace.Snapshot { file: r.last_file.clone(), width: view.w, height: view.h, url: move view.url, boxes: move view.boxes }
+}

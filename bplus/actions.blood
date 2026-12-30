@@ -1,0 +1,522 @@
+namespace bplus
+
+/// What wait_for requires of the single match.
+@derive(Copy)
+pub enum Ready {
+    Attached,
+    Visible,
+    /// Visible, enabled and accepting text.
+    Editable,
+    /// Visible and enabled.
+    Enabled,
+    /// Visible, stable and hit by a pointer at its center.
+    Pointer,
+}
+
+priv fn ready_name(state: Ready) -> str {
+    match state {
+        .Attached => "attached",
+        .Visible => "visible",
+        .Editable => "editable",
+        .Enabled => "enabled",
+        .Pointer => "pointer",
+    }
+}
+
+priv fn ready_atom() -> str {
+    let helpers = checks()
+    """
+    (target, ms, state) => new Promise((resolve, reject) => {
+      const query = typeof target === 'function' ? target : () => document.querySelectorAll(target);
+      $helpers
+      const deadline = performance.now() + ms;
+      let prior, box;
+      function again(reason) {
+        if (performance.now() >= deadline) return resolve('timeout: ' + reason);
+        setTimeout(check, 16);
+      }
+      function check() {
+        try {
+          const nodes = query();
+          if (nodes.length > 1) return resolve('multiple elements (' + nodes.length + ')');
+          const el = nodes[0];
+          if (!el) return again('not attached');
+          if (state === 'attached') return resolve(el);
+          const r = el.getBoundingClientRect();
+          if (!visible(el, r)) return again('not visible');
+          if ((state === 'editable' || state === 'enabled') && disabled(el)) return again('disabled');
+          if (state === 'editable' && !editable(el) &&
+              !el.matches('input[type=color],input[type=range]')) return again('not editable');
+          if (state === 'pointer') {
+            const {hit, inside} = center(el, r);
+            if (!hit || !within(el, hit)) {
+              el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+              return again(inside ? 'intercepted by ' + (hit?.tagName || 'another element') : 'outside viewport');
+            }
+            if (prior !== el || !same(box, r)) {
+              prior = el;
+              box = r;
+              return again('not stable');
+            }
+          }
+          resolve(el);
+        } catch (e) {
+          reject(e);
+        }
+      }
+      check();
+    })
+    """
+}
+
+priv fn remote_result(raw: str) -> str fails { Error } {
+    try {
+        let reply = std.json.Cursor.new(raw).field("result")?
+        if reply.field("type")?.as_str()? == "exception" {
+            let why = reply.field("exceptionDetails")?.field("text")?.as_str()?
+            fail Error { message: why }
+        }
+        std.text.from_utf8_slice(reply.field("result")?.raw()?)?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "invalid script reply" },
+        std.Malformed { .. } => fail Error { message: "invalid script reply" },
+        _ => ?,
+    }
+}
+
+/// Call `function` in the current context with BiDi LocalValue `arguments`
+/// (a JSON array). Runs in the b-plus sandbox, or the page's realm when
+/// `sandbox_name` is empty. Returns the result's RemoteValue as JSON.
+pub fn Client.call_function(mut c: Client, function: str, arguments: str = "[]", sandbox_name: str = "b-plus") -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let declaration = std.json.encode(function)
+    let realm = if sandbox_name.is_empty() { "" } else { ",\"sandbox\":${std.json.encode(sandbox_name)}" }
+    let params = "{\"functionDeclaration\":$declaration,\"target\":{\"context\":$ctx$realm},\"arguments\":$arguments,\"awaitPromise\":true}"
+    let raw = c.command("script.callFunction", params)?
+    remote_result(raw)?
+}
+
+/// The text of a string RemoteValue.
+pub fn string_value(remote: str) -> str fails { Error } {
+    let value = std.json.Cursor.new(remote)
+    try {
+        if value.field("type")?.as_str()? != "string" { fail Error { message: "expected a string result" } }
+        value.field("value")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "invalid remote value" },
+        _ => ?,
+    }
+}
+
+/// The sharedId of a node RemoteValue, if it is one.
+pub fn node_value(remote: str) -> Option<str> {
+    let value = std.json.Cursor.new(remote)
+    try {
+        if value.field("type")?.as_str()? != "node" { return .None }
+        .Some(value.field("sharedId")?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Wait until `query` matches exactly one element in `state`; returns its sharedId.
+pub fn Client.wait_for(mut c: Client, query: Query, state: Ready = .Visible, timeout_ms: u64 = 5000) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let atom = ready_atom()
+    let name = ready_name(state)
+    let function = "(ms, state) => ($atom)(${query.function}, ms, state)"
+    let arguments = "[{\"type\":\"number\",\"value\":$timeout_ms},{\"type\":\"string\",\"value\":\"$name\"}]"
+    let result = c.call_function(function, arguments)?
+    if node_value(result) is .Some(id) { return id }
+    let why = string_value(result)?
+    fail Error { message: "$why for ${query.label}" }
+}
+
+priv fn call_on(mut c: Client, node: str, function: str, value: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let id = std.json.encode(node)
+    let arg = std.json.encode(value)
+    let result = c.call_function(function, "[{\"sharedId\":$id},{\"type\":\"string\",\"value\":$arg}]")?
+    string_value(result)?
+}
+
+priv fn element_origin(node: str) -> str {
+    let id = std.json.encode(node)
+    "{\"type\":\"element\",\"element\":{\"sharedId\":$id}}"
+}
+
+priv fn pointer_actions(mut c: Client, actions: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let params = """
+        {"context":$ctx,"actions":[{"type":"pointer","id":"mouse","actions":[$actions]}]}
+        """
+    let _ = c.command("input.performActions", params)?
+}
+
+// click_with's delivery for buttons, counts and modifiers beyond click_node.
+priv fn press_node(mut c: Client, shared_id: str, press: Press)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    if press.button == 0 && press.count == 1 && press.modifiers.is_empty() {
+        c.click_node(shared_id)?
+        return
+    }
+    let downs: Vec<str> = []
+    let ups: Vec<str> = []
+    for key in press.modifiers {
+        downs.push(key_event("keyDown", key))
+        ups.push(key_event("keyUp", key))
+    }
+    if !downs.is_empty() { send_keys(mut c, std.text.join(downs, ","))? }
+    let button = press.button
+    let actions: Vec<str> = []
+    actions.push("{\"type\":\"pointerMove\",\"x\":0,\"y\":0,\"duration\":0,\"origin\":${element_origin(shared_id)}}")
+    for _ in 0..press.count {
+        actions.push("{\"type\":\"pointerDown\",\"button\":$button},{\"type\":\"pointerUp\",\"button\":$button}")
+    }
+    pointer_actions(mut c, std.text.join(actions, ","))?
+    if !ups.is_empty() && !c.prompt_open() { send_keys(mut c, std.text.join(ups, ","))? }
+}
+
+priv fn key_event(kind: str, value: str) -> str {
+    let key = std.json.encode(value)
+    "{\"type\":\"$kind\",\"value\":$key}"
+}
+
+/// The WebDriver value of a key name such as "Enter", "ArrowDown" or "a".
+pub fn key_value(name: str) -> str fails { Error } {
+    let code: u32 = match name {
+        "Cancel" => 0xE001,
+        "Help" => 0xE002,
+        "Backspace" => 0xE003,
+        "Tab" => 0xE004,
+        "Clear" => 0xE005,
+        "Return" => 0xE006,
+        "Enter" => 0xE007,
+        "Shift" => 0xE008,
+        "Control" => 0xE009,
+        "Alt" => 0xE00A,
+        "Pause" => 0xE00B,
+        "Escape" => 0xE00C,
+        "Space" => 0x20,
+        "PageUp" => 0xE00E,
+        "PageDown" => 0xE00F,
+        "End" => 0xE010,
+        "Home" => 0xE011,
+        "ArrowLeft" => 0xE012,
+        "ArrowUp" => 0xE013,
+        "ArrowRight" => 0xE014,
+        "ArrowDown" => 0xE015,
+        "Insert" => 0xE016,
+        "Delete" => 0xE017,
+        "F1" => 0xE031,
+        "F2" => 0xE032,
+        "F3" => 0xE033,
+        "F4" => 0xE034,
+        "F5" => 0xE035,
+        "F6" => 0xE036,
+        "F7" => 0xE037,
+        "F8" => 0xE038,
+        "F9" => 0xE039,
+        "F10" => 0xE03A,
+        "F11" => 0xE03B,
+        "F12" => 0xE03C,
+        "Meta" => 0xE03D,
+        "ControlOrMeta" => if std.os.target() is .MacOs { 0xE03D } else { 0xE009 },
+        _ => 0,
+    }
+    if code != 0 { return std.text.from_scalar(code) }
+    let count: u64 = 0
+    for _ in name.chars() { count += 1 }
+    if count != 1 { fail Error { message: "unknown key \"$name\"" } }
+    name.clone()
+}
+
+/// The keys of a chord such as "Control+Shift+K", in press order.
+pub fn chord_values(combo: str) -> Vec<str> fails { Error } {
+    if combo == "+" { return ["+"] }
+    let plus = combo.ends_with("++")
+    let chord: str = if plus { combo[0..combo.len() - 2].clone() } else { combo.clone() }
+    let names = chord.split("+")
+    if plus { names.push("+") }
+    let values: Vec<str> = []
+    for name in names { values.push(key_value(name)?) }
+    values
+}
+
+/// Press a key or a chord, releasing in reverse order.
+pub fn Client.press(mut c: Client, combo: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let values = chord_values(combo)?
+    let actions: Vec<str> = []
+    for value in values { actions.push(key_event("keyDown", value)) }
+    for i in 0..values.len() { actions.push(key_event("keyUp", values[values.len() - 1 - i])) }
+    send_keys(mut c, std.text.join(actions, ","))?
+}
+
+pub fn Client.key_down(mut c: Client, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let value = key_value(name)?
+    send_keys(mut c, key_event("keyDown", value))?
+}
+
+pub fn Client.key_up(mut c: Client, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let value = key_value(name)?
+    send_keys(mut c, key_event("keyUp", value))?
+}
+
+/// Move the mouse to viewport coordinates.
+pub fn Client.mouse_move(mut c: Client, x: i64, y: i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    pointer_actions(mut c, "{\"type\":\"pointerMove\",\"x\":$x,\"y\":$y,\"duration\":0}")?
+}
+
+pub fn Client.mouse_down(mut c: Client, button: u64 = 0)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    pointer_actions(mut c, "{\"type\":\"pointerDown\",\"button\":$button}")?
+}
+
+pub fn Client.mouse_up(mut c: Client, button: u64 = 0)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    pointer_actions(mut c, "{\"type\":\"pointerUp\",\"button\":$button}")?
+}
+
+/// Scroll by (dx, dy) with the wheel at viewport coordinates (x, y).
+pub fn Client.mouse_wheel(mut c: Client, dx: i64, dy: i64, x: i64 = 0, y: i64 = 0)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let params = """
+        {"context":$ctx,"actions":[{"type":"wheel","id":"wheel","actions":[{"type":"scroll","x":$x,"y":$y,"deltaX":$dx,"deltaY":$dy}]}]}
+        """
+    let _ = c.command("input.performActions", params)?
+}
+
+/// Replace a field's value with `text`, typing it like a user. Date, color and
+/// range inputs get their value set directly.
+pub fn Client.fill(mut c: Client, css: str, text: str, submit: bool = false)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    c.fill_with(Query.css(css), text, submit)?
+}
+
+pub fn Client.fill_with(mut c: Client, query: Query, text: str, submit: bool = false, timeout_ms: u64 = 5000)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let node = c.wait_for(query, .Editable, timeout_ms)?
+    let state = call_on(mut c, node, """
+        (el, value) => {
+          if (el.matches('input[type=color],input[type=date],input[type=datetime-local],input[type=month],input[type=range],input[type=time],input[type=week]')) {
+            el.focus();
+            el.value = value;
+            if (el.value !== value) return 'malformed value';
+            el.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            return 'done';
+          }
+          el.focus();
+          if (el.isContentEditable) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            getSelection().removeAllRanges();
+            getSelection().addRange(range);
+          } else {
+            el.select();
+          }
+          let active = document.activeElement;
+          while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+          return active === el || el.contains(active) ? 'type' : 'lost focus';
+        }
+        """, text)?
+    if state == "type" {
+        if text.is_empty() { c.press("Backspace")? } else { c.keys(text, false)? }
+    } else if state != "done" {
+        fail Error { message: "$state for ${query.label}" }
+    }
+    if submit { c.press("Enter")? }
+}
+
+/// Move the pointer over an element.
+pub fn Client.hover(mut c: Client, css: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    c.hover_with(Query.css(css))?
+}
+
+pub fn Client.hover_with(mut c: Client, query: Query, timeout_ms: u64 = 5000)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let node = c.wait_for(query, .Pointer, timeout_ms)?
+    pointer_actions(mut c, "{\"type\":\"pointerMove\",\"x\":0,\"y\":0,\"duration\":0,\"origin\":${element_origin(node)}}")?
+}
+
+/// Drag one element onto another with the primary button.
+pub fn Client.drag(mut c: Client, from: str, to: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    c.drag_with(Query.css(from), Query.css(to))?
+}
+
+pub fn Client.drag_with(mut c: Client, from: Query, to: Query)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let source = element_origin(c.wait_for(from, .Pointer)?)
+    let dest = element_origin(c.wait_for(to, .Visible)?)
+    pointer_actions(mut c, """
+        {"type":"pointerMove","x":0,"y":0,"duration":0,"origin":$source},
+        {"type":"pointerDown","button":0},
+        {"type":"pointerMove","x":6,"y":6,"duration":50,"origin":$source},
+        {"type":"pointerMove","x":0,"y":0,"duration":100,"origin":$dest},
+        {"type":"pointerUp","button":0}
+        """)?
+}
+
+/// Select options by value or label in a <select>.
+pub fn Client.select_option(mut c: Client, css: str, values: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    c.select_option_with(Query.css(css), values)?
+}
+
+pub fn Client.select_option_with(mut c: Client, query: Query, values: Vec<str>, timeout_ms: u64 = 5000)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let node = c.wait_for(query, .Enabled, timeout_ms)?
+    let state = call_on(mut c, node, """
+        (el, values) => {
+          if (el.nodeName === 'LABEL' && el.control) el = el.control;
+          if (el.nodeName !== 'SELECT') return 'not a select element';
+          const options = [...el.options];
+          const chosen = [];
+          for (const value of JSON.parse(values)) {
+            const option = options.find(o => o.value === value) ||
+              options.find(o => o.label === value || o.textContent.trim() === value);
+            if (!option) return 'no option ' + JSON.stringify(value);
+            chosen.push(option);
+          }
+          if (!el.multiple && chosen.length > 1) return 'this select takes one value';
+          for (const option of options) option.selected = chosen.includes(option);
+          el.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+          el.dispatchEvent(new Event('change', {bubbles: true}));
+          return 'ok';
+        }
+        """, std.json.encode(values))?
+    if state != "ok" { fail Error { message: "$state for ${query.label}" } }
+}
+
+/// Check or uncheck a checkbox, radio button or switch by clicking it.
+pub fn Client.set_checked(mut c: Client, css: str, checked: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    c.set_checked_with(Query.css(css), checked)?
+}
+
+pub fn Client.set_checked_with(mut c: Client, query: Query, checked: bool, timeout_ms: u64 = 5000)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let node = c.wait_for(query, .Attached, timeout_ms)?
+    let want = if checked { "on" } else { "off" }
+    let state = checked_state(mut c, node)?
+    if state == want { return }
+    if state != "on" && state != "off" { fail Error { message: "$state for ${query.label}" } }
+    c.click_with(query, Press { timeout_ms })?
+    if c.prompt_open() { return }
+    if checked_state(mut c, node)? != want {
+        fail Error { message: "clicking did not turn ${query.label} $want" }
+    }
+}
+
+priv fn checked_state(mut c: Client, node: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    call_on(mut c, node, """
+        el => {
+          if (el.nodeName === 'LABEL' && el.control) el = el.control;
+          if (el.matches('input[type=checkbox],input[type=radio]')) return el.checked ? 'on' : 'off';
+          const roles = ['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio'];
+          if (roles.includes(el.getAttribute('role'))) {
+            return el.getAttribute('aria-checked') === 'true' ? 'on' : 'off';
+          }
+          return 'not a checkbox or radio';
+        }
+        """, "")?
+}
+
+/// Set the files of an <input type=file> found by sharedId.
+pub fn Client.set_files(mut c: Client, node: str, files: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let list = std.json.encode(files)
+    let id = std.json.encode(node)
+    let _ = c.command("input.setFiles", "{\"context\":$ctx,\"element\":{\"sharedId\":$id},\"files\":$list}")?
+}
+
+priv fn result_data(raw: str) -> str fails { Error } {
+    try { std.json.Cursor.new(raw).field("result")?.field("data")?.as_str()? } catch {
+        std.json.Bad { .. } => fail Error { message: "missing data in reply" },
+    }
+}
+
+/// A base64 PNG of the viewport, the whole document, or one element by sharedId.
+pub fn Client.screenshot(mut c: Client, full_page: bool = false, element: str = "", format: str = "image/png") -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let origin = if full_page || !element.is_empty() { "document" } else { "viewport" }
+    let clip = if element.is_empty() { "" } else {
+        ",\"clip\":{\"type\":\"element\",\"element\":{\"sharedId\":${std.json.encode(element)}}}"
+    }
+    let kind = std.json.encode(format)
+    let raw = c.command("browsingContext.captureScreenshot",
+        "{\"context\":$ctx,\"origin\":\"$origin\",\"format\":{\"type\":$kind}$clip}")?
+    result_data(raw)?
+}
+
+/// A base64 PDF of the current page.
+pub fn Client.print_pdf(mut c: Client) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let raw = c.command("browsingContext.print", "{\"context\":$ctx,\"background\":true}")?
+    result_data(raw)?
+}
+
+/// Accept or dismiss the open dialog; `text` answers a prompt().
+pub fn Client.handle_prompt(mut c: Client, accept: bool, text: str = "", context: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = if context.is_empty() { target(c)? } else { std.json.encode(context) }
+    let extra = if text.is_empty() { "" } else { ",\"userText\":${std.json.encode(text)}" }
+    let _ = c.command("browsingContext.handleUserPrompt", "{\"context\":$ctx,\"accept\":$accept$extra}")?
+    c.prompt = false
+}
+
+pub fn Client.set_viewport(mut c: Client, width: u64, height: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let _ = c.command("browsingContext.setViewport",
+        "{\"context\":$ctx,\"viewport\":{\"width\":$width,\"height\":$height}}")?
+}
+
+/// Move through history: -1 is back, 1 is forward. Does not wait for the load.
+pub fn Client.traverse(mut c: Client, delta: i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let _ = c.command("browsingContext.traverseHistory", "{\"context\":$ctx,\"delta\":$delta}")?
+}

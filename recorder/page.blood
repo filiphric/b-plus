@@ -1,0 +1,93 @@
+namespace recorder
+
+/// What the page says about itself around a picture.
+@derive(std.Json)
+priv struct View {
+    w: u64 = 0,
+    h: u64 = 0,
+    url: str = "",
+    boxes: Vec<trace.Box> = [],
+    point: Option<trace.Point> = .None,
+    /// Nothing visible changed since the previous look at this document.
+    still: bool = false,
+}
+
+// Reads layout and leaves a change flag in the recorder's own sandbox. With
+// `scroll` it brings an off-screen target into view with the same call a
+// checked click makes.
+priv fn view_atom() -> str {
+    """
+    (find, ms, scroll) => new Promise(resolve => {
+      const end = performance.now() + ms;
+      const size = r => r.width > 0 && r.height > 0;
+      let flag = globalThis.__bplusSeen;
+      // Moving content and content that paints without DOM changes never
+      // counts as still.
+      const still = () => !!flag && !flag.changed &&
+        !document.getAnimations().some(a => a.pending || a.playState === 'running') &&
+        !document.querySelector('canvas,video,iframe,embed,object');
+      function watch() {
+        if (flag) { flag.changed = false; return; }
+        flag = globalThis.__bplusSeen = {changed: false};
+        const mark = () => { flag.changed = true; };
+        new MutationObserver(mark).observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
+        for (const name of ['input','change','scroll','focusin','focusout','resize','load','transitionend','animationend']) {
+          addEventListener(name, mark, {capture: true, passive: true});
+        }
+      }
+      function report(all) {
+        const rects = all.slice(0, 40).map(el => el.getBoundingClientRect()).filter(size);
+        let point = null;
+        const r = all.length === 1 && all[0].getClientRects()[0];
+        if (r) {
+          const left = Math.max(0, r.left), right = Math.min(innerWidth, r.right);
+          const top = Math.max(0, r.top), bottom = Math.min(innerHeight, r.bottom);
+          if (right > left && bottom > top) point = {x: (left + right) / 2, y: (top + bottom) / 2};
+        }
+        const same = still();
+        watch();
+        resolve(JSON.stringify({w: innerWidth, h: innerHeight, url: location.href, point, still: same,
+          boxes: rects.map(r => ({x: r.left, y: r.top, w: r.width, h: r.height}))}));
+      }
+      function check() {
+        let all = [];
+        try { all = typeof find === 'function' ? Array.from(find()) : find ? [...document.querySelectorAll(find)] : []; } catch {}
+        if (find && !all.some(el => size(el.getBoundingClientRect())) && performance.now() < end) {
+          return requestAnimationFrame(check);
+        }
+        if (scroll && all.length === 1) {
+          const r = all[0].getBoundingClientRect();
+          const inside = r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight;
+          if (!inside) all[0].scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+        }
+        report(all);
+      }
+      check();
+    })
+    """
+}
+
+priv fn current_context(mut page: bplus.Client) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bplus.Error } {
+    let raw = page.command("browsingContext.getTree", r#"{"maxDepth":0}"#)?
+    try {
+        std.json.encode(std.json.Cursor.new(raw).field("result")?.field("contexts")?.index(0)?.field("context")?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => fail bplus.Error { message: "trace: no top-level browser context" },
+    }
+}
+
+/// Look at the page in a sandbox, waiting up to `ms` for the elements `find`
+/// names, a JSON string with a selector or a JavaScript function. A document
+/// that is going away answers with an empty view.
+priv fn observe(mut page: bplus.Client, context: str, find: str, ms: u64, scroll: bool) -> View
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let expression = std.json.encode("(${view_atom()})($find,$ms,$scroll)")
+    let params = "{\"target\":{\"context\":$context,\"sandbox\":\"b-plus-trace\"},\"expression\":$expression,\"awaitPromise\":true}"
+    try {
+        let raw = page.command("script.evaluate", params)?
+        let text = std.json.Cursor.new(raw).field("result")?.field("result")?.field("value")?.as_str()?
+        std.json.decode<View>(text)?
+    } catch { bplus.Error { .. } | std.json.Bad { .. } => View {} }
+}

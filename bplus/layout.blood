@@ -1,0 +1,122 @@
+namespace bplus
+
+// Use identical state, geometry and hit testing in the sampler and at delivery.
+priv fn checks() -> str {
+    """
+      function disabled(el) {
+        if (el.matches(':disabled') || el.closest('[inert]')) return true;
+        return el.closest('[aria-disabled]')?.getAttribute('aria-disabled')?.toLowerCase() === 'true';
+      }
+      function visible(el, r) {
+        return el.isConnected && r.width > 0 && r.height > 0 &&
+          getComputedStyle(el).visibility === 'visible';
+      }
+      function same(a, b) {
+        return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+      }
+      function editable(el) {
+        return el.isContentEditable ||
+          (el.matches('input,textarea') && !el.readOnly &&
+           !el.matches('input[type=button],input[type=checkbox],input[type=radio],input[type=submit],input[type=reset],input[type=file],input[type=image],input[type=color],input[type=range]') &&
+           el.getAttribute('aria-readonly') !== 'true');
+      }
+      function center(el, r) {
+        const rect = el.getClientRects()[0] || r;
+        const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+        const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+        const inside = right > left && bottom > top;
+        const hit = inside && deepest(Math.floor((left+right)/2), Math.floor((top+bottom)/2));
+        return {left,right,top,bottom,inside,hit};
+      }
+      // Hit testing and containment look through open shadow roots.
+      function deepest(x, y) {
+        let hit = document.elementFromPoint(x, y);
+        while (hit?.shadowRoot) {
+          const inner = hit.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === hit) break;
+          hit = inner;
+        }
+        return hit;
+      }
+      function within(el, node) {
+        for (let n = node; n; n = n.parentNode || n.host) if (n === el) return true;
+        return false;
+      }
+    """
+}
+
+// Optional for a client with a known set of locators. A short burst after
+// mutations records two consecutive frames, then stops. Large collections
+// and older frames fall back to normal on-demand checks.
+pub fn frames_atom() -> str {
+    let helpers = checks()
+    """
+    css => {
+      $helpers
+      let budget = 0, previous;
+      function sample(stamp) {
+        const nodes = new WeakMap();
+        const matches = document.querySelectorAll(css);
+        if (matches.length <= 64) {
+          for (const el of matches) {
+            const box = el.getBoundingClientRect();
+            if (!visible(el, box) || disabled(el)) continue;
+            const {hit} = center(el, box);
+            if (!hit || !within(el, hit)) continue;
+            const last = previous?.get(el);
+            nodes.set(el, {box, editable:editable(el), editableBefore:last?.editable,
+              stable:!!last && same(last.box, box)});
+          }
+        }
+        globalThis.__bplusFrames = {nodes, stamp};
+        previous = nodes;
+        if (--budget > 0) requestAnimationFrame(sample);
+        else previous = null;
+      }
+      function wake() {
+        if (!budget) requestAnimationFrame(sample);
+        budget = 3;
+      }
+      new MutationObserver(wake).observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
+      wake();
+    }
+    """
+}
+
+/// Start collecting recent animation frames for a bounded set of CSS targets
+/// in future documents in this context. Returns the preload script ID.
+pub fn Client.watch(mut c: Client, css: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let selector = std.json.encode(css)
+    let atom = frames_atom()
+    let script = std.json.encode("() => ($atom)($selector)")
+    let raw = c.command("script.addPreloadScript", """
+        {"functionDeclaration":$script,"contexts":[$ctx],"sandbox":"b-plus"}
+        """)?
+    try { std.json.Cursor.new(raw).field("result")?.field("script")?.as_str()? } catch {
+        std.json.Bad { .. } => fail Error { message: "missing sampler script ID" },
+    }
+}
+
+/// Remove the sampler from future documents. The current one expires on navigation.
+pub fn Client.unwatch(mut c: Client, id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let script = std.json.encode(id)
+    let _ = c.command("script.removePreloadScript", """
+        {"script":$script}
+        """)?
+}
+
+/// Install the sampler once in the current document when a driver cannot
+/// preload scripts. The browser removes it along with the document.
+pub fn Client.watch_document(mut c: Client, css: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let selector = std.json.encode(css)
+    let atom = frames_atom()
+    let started = sandbox(mut c, "(($atom)($selector),'watching')")?
+    if started != "watching" { fail Error { message: "sampler did not start" } }
+}

@@ -1,0 +1,32 @@
+namespace bplus
+
+test "a zero-length frame window still selects a distinct timing policy" {
+    assert window_arg(.TwoFrames) == "null"
+    assert window_arg(.FrameWindow { min_ms: 0 }) == "0"
+    assert window_arg(.FrameWindow { min_ms: 17 }) == "17"
+}
+
+test "key input is escaped per scalar, with optional Enter" {
+    let data = key_actions("a\"é", true)
+    let raw = "[$data]"
+    let items = std.json.Cursor.new(raw)
+    assert items.index(2)?.field("value")?.as_str()? == "\""
+    assert items.index(4)?.field("value")?.as_str()? == "é"
+    assert items.index(7)?.field("type")?.as_str()? == "keyUp"
+    assert key_actions("", false) == ""
+}
+
+test "locators distinguish missing, unique and ambiguous nodes" {
+    assert node_id(r#"{"result":{"nodes":[]}}"#, "x")? is .None
+    let raw = r#"{"result":{"nodes":[{"sharedId":"abc"}]}}"#
+    assert node_id(raw, "x")? == .Some("abc")
+    let many = r#"{"result":{"nodes":[{"sharedId":"abc"},{"sharedId":"def"}]}}"#
+    let rejected = try {
+        let _ = node_id(many, "x")?
+        false
+    } catch {
+        Error { .. } => true,
+        _ => ?,
+    }
+    assert rejected
+}

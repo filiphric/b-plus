@@ -1,0 +1,93 @@
+namespace recorder
+
+@derive(std.Json)
+priv struct Envelope { method: str = "", params: Params }
+
+@derive(std.Json)
+priv struct Params {
+    timestamp: u64 = 0,
+    url: Option<str> = .None,
+    level: str = "",
+    text: Option<str> = .None,
+    @std.Json(rename: "stackTrace") stack: Option<Stack> = .None,
+    request: Option<Request> = .None,
+    response: Option<Response> = .None,
+    @std.Json(rename: "errorText") error: str = "",
+}
+
+@derive(std.Json)
+priv struct Stack { @std.Json(rename: "callFrames") frames: Vec<Frame> = [] }
+
+@derive(std.Json)
+priv struct Frame { url: str = "", @std.Json(rename: "lineNumber") line: u64 = 0 }
+
+@derive(std.Json)
+priv struct Request {
+    method: str = "",
+    url: str = "",
+    destination: Option<str> = .None,
+    @std.Json(rename: "initiatorType") initiator: Option<str> = .None,
+    /// Chromium names the kind of resource directly.
+    @std.Json(rename: "goog:resourceType") resource: Option<str> = .None,
+    timings: Timings = Timings {},
+}
+
+@derive(std.Json, Copy)
+priv struct Timings {
+    @std.Json(rename: "requestTime") start: f64 = 0.0,
+    @std.Json(rename: "responseEnd") end: f64 = 0.0,
+}
+
+@derive(std.Json, Copy)
+priv struct Response { status: u64 = 0 }
+
+priv fn kind_of(q: Request) -> str {
+    match q.resource {
+        .Some("Document") => return "document",
+        .Some("XHR") => return "xhr",
+        .Some("Fetch") => return "fetch",
+        .Some(name) => return name.clone(),
+        .None => {},
+    }
+    if q.initiator is .Some("xmlhttprequest") { return "xhr" }
+    if q.initiator is .Some("fetch") { return "fetch" }
+    q.destination.clone() ?? ""
+}
+
+/// One BiDi event as a trace line. Successful scripts, styles and images are
+/// left out: a dev server sends hundreds of them per page.
+priv fn translate(raw: str, started_ms: u64, mut last_url: str) -> Option<trace.Event> {
+    let e = try { std.json.decode<Envelope>(raw)? } catch { std.json.Bad { .. } => return .None }
+    let p = e.params
+    let at = if p.timestamp > started_ms { (p.timestamp - started_ms) * 1000 } else { 0 }
+    match e.method {
+        "log.entryAdded" => {
+            let source: str = ""
+            if p.stack is .Some(s) && !s.frames.is_empty() {
+                let f = s.frames[0]
+                source = "${f.url}:${f.line + 1}"
+            }
+            .Some(trace.Event.Console { at, level: p.level.clone(), text: p.text.clone() ?? "", source })
+        },
+        "network.responseCompleted" | "network.fetchError" => {
+            let .Some(q) = p.request else { return .None }
+            let status = if p.response is .Some(a) { a.status } else { 0 }
+            let kind = kind_of(q)
+            let failed = status >= 400 || !p.error.is_empty()
+            if !failed && !(kind == "document" || kind == "xhr" || kind == "fetch") { return .None }
+            let spent = if q.timings.end > q.timings.start { q.timings.end - q.timings.start } else { 0.0 }
+            .Some(trace.Event.Request {
+                at, method: q.method.clone(), url: q.url.clone(), status,
+                duration_us: (spent * 1000.0).to_u64(), kind, error: p.error.clone(),
+            })
+        },
+        "browsingContext.load" => .Some(trace.Event.Page { at, url: p.url.clone() ?? "", loaded: true }),
+        "browsingContext.navigationStarted" | "browsingContext.historyUpdated" | "browsingContext.fragmentNavigated" => {
+            let url = p.url.clone() ?? ""
+            if url.is_empty() || url == last_url { return .None }
+            last_url = url.clone()
+            .Some(trace.Event.Page { at, url })
+        },
+        _ => .None,
+    }
+}

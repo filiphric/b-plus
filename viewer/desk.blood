@@ -1,0 +1,158 @@
+namespace viewer
+
+const WINDOW: u8 = 0
+/// Recorded runs kept in the runs directory.
+const KEEP: u64 = 10
+
+/// What the window holds outside its state: the test process, its trace and
+/// where new runs go. `turn` runs once per frame, `close` once at the end.
+/// `work` is the part of a turn that needs no window.
+pub struct Desk {
+    runner: Vec<str>,
+    runs: str,
+    child: Option<std.sys.IoChild> = .None,
+    tail: Tail = Tail { path: "" },
+    hovered: u64 = 0,
+    /// A command was chosen last turn, and is laid out now.
+    settle: bool = false,
+}
+
+pub fn Desk.turn(mut d: Desk, mut r: ui.app.Runner<u8, Msg>, mut s: State)
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dirty = d.work(mut s)
+    if s.quitting && !s.busy() { r.request_quit(); return }
+    // Every hover starts with the picture before the command.
+    if s.hover.get() != d.hovered {
+        d.hovered = s.hover.get()
+        s.beat = 0
+        dirty = true
+    }
+    if s.scene() is .Some(x) {
+        let path = std.path.join(s.dir, x.shot.file)
+        r.with_window(WINDOW) { mut w => if s.gallery.show(mut w, path) { dirty = true } }
+    }
+    let settled = std.mem.replace(mut d.settle, std.mem.replace(mut s.reveal, false))
+    if (settled || s.live is .Running) && keep_in_sight(mut r, s, settled) { dirty = true }
+    if d.settle { r.wake_now() }
+    if dirty { r.invalidate_all() }
+}
+
+/// Do what the state asks for and read what the runner wrote. True when
+/// anything changed.
+pub fn Desk.work(mut d: Desk, mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dirty = false
+    s.now_ms = wall_ms()
+    for ask in move std.mem.take(mut s.asks) {
+        dirty = true
+        match move ask {
+            .Start(scope) => d.launch(mut s, scope),
+            .Stop => { s.live = .Stopping },
+            .Load(dir) => { if load(dir) is .Some(run) { s.open_saved(run.clone(), dir) } },
+        }
+    }
+    if s.busy() && d.follow(mut s) { dirty = true }
+    if !s.busy() && !s.quitting && move std.mem.replace(mut s.next, .None) is .Some(scope) {
+        dirty = true
+        s.scope = scope.clone()
+        d.launch(mut s, scope)
+    }
+    dirty
+}
+
+/// Stop a test that still runs and let its browser go.
+pub fn Desk.close(move d: Desk, dir: str) needs { std.sys.Process } {
+    let Desk { runner, child, .. } = move d
+    if move child is .Some(c) {
+        c.abort()
+        release_browser(runner, dir)
+    }
+}
+
+priv fn Desk.launch(mut d: Desk, mut s: State, scope: Scope)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    prune(d.runs)
+    let dir = std.path.join(d.runs, "${wall_ms()}")
+    let cases = [Case { suite: t.suite.clone(), title: t.title.clone() } for t in s.plan if scope.covers(t)]
+    s.show(Run { name: s.run.name.clone(), started_ms: wall_ms(), cases }, dir)
+    d.tail = Tail { path: std.path.join(dir, trace.LOG) }
+    match move try start(d.runner, dir, scope) {
+        .Ok(c) => {
+            s.live = .Starting
+            d.hold(move c)
+        },
+        .Err(e) => { s.problem = "Cannot start ${d.runner[0]}: ${e.kind}" },
+    }
+}
+
+/// Keep a process, and end the one that was there.
+priv fn Desk.hold(mut d: Desk, move c: std.sys.IoChild) needs { std.sys.Process } {
+    if move std.mem.replace(mut d.child, .Some(c)) is .Some(old) { old.abort() }
+}
+
+/// Read what the runner recorded since the last turn. True when anything changed.
+priv fn Desk.follow(mut d: Desk, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let fresh = d.tail.poll(mut s.run) > 0
+    if fresh && s.live is .Starting { s.live = .Running }
+    let owns_browser = std.sys.Fs.exists(std.path.join(s.dir, trace.SESSION)) ?? false
+    // Before the session exists there is no way to close its browser, so wait.
+    let stop = s.live is .Stopping && owns_browser
+    if move std.mem.replace(mut d.child, .None) is .Some(c) {
+        let exit = c.try_wait() ?? .Some(.Unknown)
+        if exit is .None && !stop { d.hold(move c); return fresh }
+        c.abort()
+    }
+    d.tail.poll(mut s.run)
+    if std.sys.Fs.exists(std.path.join(s.dir, trace.SESSION)) ?? false { release_browser(d.runner, s.dir) }
+    s.run.close()
+    s.settle()
+    if !s.run.commands.is_empty() { s.history.insert(0, summarize(s.dir, s.run)) ?? {} }
+    else if !stop { s.problem = last_words(s.dir) }
+    true
+}
+
+/// Make room for one more run. Only directories this program made are removed:
+/// their names are times and they hold what a runner printed.
+priv fn prune(runs: str) needs { std.sys.Fs } {
+    let ours: Vec<u64> = []
+    for entry in std.sys.Fs.list(runs) ?? [] {
+        let made = std.text.parse_u64(entry.name) ?? continue
+        if std.sys.Fs.exists(std.path.join(std.path.join(runs, entry.name), RUNNER_LOG)) ?? false { ours.push(made) }
+    }
+    ours.sort_by { a, b => b.cmp(a) }
+    for i in 0..ours.len() { if i + 1 >= KEEP { std.sys.Fs.remove_tree(std.path.join(runs, "${ours[i]}")) ?? {} } }
+}
+
+/// Scroll the lists to what is running, or to what was chosen without pointing
+/// at it. True when one moved.
+priv fn keep_in_sight(mut r: ui.app.Runner<u8, Msg>, s: State, chosen: bool) -> bool {
+    let .Some(ix) = r.find_slot(WINDOW) else { return false }
+    let .Some(slot) = r.take_slot(ix) else { return false }
+    let moved = follow_row(mut slot.session.scene, s.steps, 48.0, chosen)
+    if follow_row(mut slot.session.scene, s.tests, 34.0, chosen) { moved = true }
+    if follow_row(mut slot.session.scene, s.calls, 20.0, chosen) { moved = true }
+    if follow_row(mut slot.session.scene, s.output, 20.0, chosen) { moved = true }
+    r.restore_slot(ix, move slot)
+    moved
+}
+
+priv fn follow_row(mut scene: ui.Scene<Msg>, at: Sight, room: f32, chosen: bool) -> bool {
+    let by = distance(scene.rect_of(at.list.get()), scene.rect_of(at.row.get()), room, chosen)
+    by != 0.0 && scroll_list(mut scene, at.list.get(), by)
+}
+
+/// How far a list has to scroll to show a row with some room around it. The room
+/// keeps it out of the fading ends.
+priv fn distance(list: Option<ui.Rect>, row: Option<ui.Rect>, room: f32, chosen: bool) -> f32 {
+    let (.Some(a), .Some(p)) = (list, row) else { return 0.0 }
+    let below = p.y + p.h + room - (a.y + a.h)
+    let above = a.y + room - p.y
+    // Someone who scrolled away to read is left alone.
+    if !chosen && (below > a.h / 2.0 || above > 0.0) { return 0.0 }
+    if below > 0.0 { below } else if above > 0.0 { 0.0 - above } else { 0.0 }
+}
+
+priv fn scroll_list(mut scene: ui.Scene<Msg>, list: ui.Id, by: f32) -> bool {
+    let .Some(a) = scene.rect_of(list) else { return false }
+    let .Some(range) = scene.scroll_range(a.x + a.w / 2.0, a.y + a.h / 2.0) else { return false }
+    scene.eph.scroll_by(list, by, range.most, scene.now_ns)
+}

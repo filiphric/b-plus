@@ -1,0 +1,210 @@
+namespace bpcli
+
+priv fn argv(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in line.split(" ") { out.push(part.clone()) }
+    out
+}
+
+test "commands, arguments and options come apart in any order" {
+    let inv = parse(argv("-s=shop click e5 right --modifiers Shift,Alt --raw"))?
+    assert inv.command == "click"
+    assert inv.session == "shop"
+    assert inv.arg(0) == "e5"
+    assert inv.arg(1) == "right"
+    assert inv.arg(2) == ""
+    assert inv.value("modifiers") == .Some("Shift,Alt")
+    assert inv.raw
+    assert !inv.json
+}
+
+test "boolean flags take no value and can be switched off" {
+    let inv = parse(argv("open --headed --persistent=false http://localhost:3000"))?
+    assert inv.flag("headed")
+    assert !inv.flag("persistent")
+    assert inv.arg(0) == "http://localhost:3000"
+}
+
+test "negative numbers and words after -- are arguments" {
+    let wheel = parse(argv("mousewheel 0 -600"))?
+    assert wheel.arg(1) == "-600"
+    let typed = parse(argv("type -- --not-an-option"))?
+    assert typed.arg(0) == "--not-an-option"
+}
+
+test "a bare --skills means the claude layout" {
+    assert parse(argv("install --skills"))?.value("skills") == .Some("claude")
+    assert parse(argv("install --skills=agents"))?.value("skills") == .Some("agents")
+}
+
+test "repeatable options keep every value" {
+    let inv = parse(argv("route **/api --header A:1 --header B:2"))?
+    assert inv.all("header").len() == 2
+}
+
+test "mistakes are refused" {
+    let unknown = try {
+        let _ = parse(argv("click e5 --nope"))?
+        ""
+    } catch { Failure { message } => message }
+    assert unknown.contains("unknown option --nope for click")
+    let missing = try {
+        validate(parse(argv("fill e5"))?)?
+        ""
+    } catch { Failure { message } => message }
+    assert missing.contains("b-plus fill <target> <text>")
+    let extra = try {
+        validate(parse(argv("reload now"))?)?
+        ""
+    } catch { Failure { message } => message }
+    assert extra.contains("too many arguments")
+}
+
+test "every command in help is one the parser knows" {
+    let help = help_text()
+    for c in commands() {
+        assert find_command(c.name) is .Some(_)
+        assert help.contains(c.name)
+    }
+}
+
+test "targets are told apart by their shape" {
+    assert bplus.parse_target("e5").kind is .Ref
+    assert bplus.parse_target("f2e13").frame == 2
+    assert bplus.parse_target("getByRole('button', { name: 'Go' })").kind is .Locator
+    assert bplus.parse_target("//ul/li[2]").kind is .Xpath
+    assert bplus.parse_target("text=Save").spec == "Save"
+    assert bplus.parse_target("main .card").kind is .Css
+    // Element names that look a little like refs stay CSS.
+    assert bplus.parse_target("em").kind is .Css
+    assert bplus.parse_target("e5 a").kind is .Css
+}
+
+test "printed code keeps a typed target and gives a ref a selector" {
+    let locator = "getByRole('button', { name: 'Sign in' })"
+    let typed = Resolved { query: bplus.Query { function: "", label: locator.clone() }, context: "", selector: "button" }
+    assert code_target(typed) == quoted(locator)
+    let by_ref = Resolved { query: bplus.Query { function: "", label: "e5" }, context: "", selector: "#email" }
+    assert code_target(by_ref) == "\"#email\""
+}
+
+test "generated code escapes dollars and quotes" {
+    // The input holds one `$`; the Blood literal it generates needs two.
+    assert quoted("a \"b\" $$c") == "\"a \\\"b\\\" $$$$c\""
+}
+
+test "a changed line is reported with the lines around it" {
+    let before = "- main [ref=e1]:\n  - heading \"A\" [ref=e2]\n  - button \"B\" [ref=e3]"
+    let after = "- main [ref=e1]:\n  - heading \"C\" [ref=e4]\n  - button \"B\" [ref=e3]"
+    let diff = std.text.join(diff_snapshots(before, after), "\n")
+    assert diff.contains("-  - heading \"A\" [ref=e2]")
+    assert diff.contains("+  - heading \"C\" [ref=e4]")
+    assert diff.contains(" - main [ref=e1]:")
+    assert diff_snapshots(before, before).len() == 0
+}
+
+test "find shows each match under its ancestors" {
+    let yaml = "- main:\n  - list:\n    - listitem: one\n    - listitem: two\n- footer"
+    let excerpt = std.text.join(excerpt_matches(yaml, [3]), "\n")
+    assert excerpt.contains("- main:")
+    assert excerpt.contains("listitem: two")
+    assert !excerpt.contains("- footer")
+}
+
+priv fn session() -> Session {
+    let config = Config {
+        session: "t", workspace: "global", browser: "chrome", headed: false, persistent: false, profile: "",
+        executable: "", downloads: "", dir: "", socket: "", width: 1, height: 1, idle_timeout_ms: 0,
+    }
+    Session { config, browser: "chrome", loading: [] }
+}
+
+priv fn event(method: str, params: str) -> str {
+    "{\"type\":\"event\",\"method\":\"$method\",\"params\":$params}"
+}
+
+test "browser events build up the session" {
+    let s = session()
+    s.apply(event("browsingContext.contextCreated", r#"{"context":"A","parent":null}"#))
+    s.apply(event("browsingContext.contextCreated", r#"{"context":"frame","parent":"A"}"#))
+    assert s.tabs.len() == 1
+    s.current = "A"
+    s.apply(event("browsingContext.navigationStarted", r#"{"context":"A"}"#))
+    assert s.loading.contains("A")
+    s.apply(event("browsingContext.load", r#"{"context":"A"}"#))
+    assert !s.loading.contains("A")
+    assert s.navigations == 1
+    s.apply(event("log.entryAdded", r#"{"type":"console","level":"warn","method":"warn","text":"careful"}"#))
+    let (errors, warnings) = s.console_counts()
+    assert errors == 0
+    assert warnings == 1
+    s.apply(event("browsingContext.userPromptOpened", r#"{"context":"A","type":"confirm","message":"Sure?"}"#))
+    assert s.dialog is .Some(_)
+    s.apply(event("browsingContext.userPromptClosed", r#"{"context":"A"}"#))
+    assert s.dialog is .None
+    s.apply(event("browsingContext.contextDestroyed", r#"{"context":"A"}"#))
+    assert s.tabs.len() == 0
+    assert s.current == ""
+    assert s.bad_events == 0
+}
+
+test "a request is followed from sending to its response" {
+    let s = session()
+    let request = r#"{"context":"A","redirectCount":0,"request":{"request":"7","method":"POST","url":"http://x/api","headers":[{"name":"A","value":{"type":"string","value":"1"}}]}"#
+    s.apply(event("network.beforeRequestSent", "$request}"))
+    assert s.exchanges.len() == 1
+    assert !s.exchanges[0].done
+    s.apply(event("network.responseCompleted", "$request,\"response\":{\"status\":201,\"statusText\":\"Created\",\"headers\":[]}}"))
+    assert s.exchanges[0].status == 201
+    assert s.exchanges[0].done
+    s.reset_activity()
+    assert s.exchanges.len() == 0
+}
+
+test "long socket paths move to a short directory" {
+    assert socket_path("/tmp/b", "s") == "/tmp/b/s.sock"
+    let deep = "/a/very/long/directory/name/that/goes/on/and/on/until/unix/sockets/give/up/on/paths/like/this/one"
+    assert socket_path(deep, "s").starts_with("/tmp/b-plus-")
+    assert socket_path(deep, "s").len() <= 100
+    assert socket_path(deep, "s") != socket_path(deep, "t")
+}
+
+test "session names cannot escape their directory" {
+    assert valid_session("default")
+    assert valid_session("e2e-2.a_b")
+    assert !valid_session("")
+    assert !valid_session("..")
+    assert !valid_session("a/b")
+    assert !valid_session("a b")
+}
+
+test "forced cleanup only matches a browser's profile argument" {
+    assert profile_pattern("chrome", "/tmp/a.b") == r#"--user-data-dir=/tmp/a\.b( |$)"#
+    assert profile_pattern("firefox", "/p (1)") == r#"--profile /p \(1\)( |$)"#
+}
+
+test "output modes" {
+    let r = Report {}
+    r.answer("42")
+    r.ran("page.reload()?")
+    let inv = bare("eval", "t", "")
+    assert r.render(inv).starts_with("### Result\n42")
+    inv.raw = true
+    assert r.render(inv) == "42"
+    inv.json = true
+    assert std.json.Cursor.new(r.render(inv)).field("result")?.as_str()? == "42"
+}
+
+test "viewports accept x or a comma" {
+    let (w, h) = viewport("390x844")?
+    assert w == 390 && h == 844
+    let (x, y) = viewport("800,600")?
+    assert x == 800 && y == 600
+}
+
+test "bare addresses get a scheme" {
+    assert normalize_url("example.com") == "https://example.com"
+    assert normalize_url("localhost:3000/a") == "http://localhost:3000/a"
+    assert normalize_url("about:blank") == "about:blank"
+    assert normalize_url("http://x") == "http://x"
+}

@@ -1,0 +1,101 @@
+namespace bplus
+
+// Firefox's httpd.js adds Content-Length: 0 to a 101 response. Blood 0.0.22
+// rejects all 1xx framing. On that specific failure, retry the loopback upgrade
+// and omit only this one empty length. Keep WsClient's normal handshake checks.
+priv fn firefox_socket(url: str) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let (fd, peer) = dial(url)?
+    upgrade_firefox(move fd, move peer)?
+}
+
+/// Connect to a loopback endpoint and prepare the upgrade request.
+priv fn dial(url: str) -> (std.os.Fd, http.WsClient)
+    needs { std.sys.Net, std.sys.Random }
+    fails { Error } {
+    let endpoint = http.ws_parse_url(url) ?? fail Error { message: "invalid WebSocket URL" }
+    if endpoint.host != "127.0.0.1" { fail Error { message: "expected a local endpoint" } }
+    let bytes = std.sys.Random.bytes(16) ?? fail Error { message: "cannot generate a WebSocket nonce" }
+    let nonce: [u8; 16] = [0; 16]
+    for i in 0..16 { nonce[i] = bytes[i] }
+    let host = "127.0.0.1:"
+    host.push(std.text.show(endpoint.port))
+    let peer = http.WsClient.connect(host, endpoint.target, nonce, [], .None, http.WsClientConfig {})
+        ?? fail Error { message: "invalid WebSocket request" }
+    let addr = std.sys.SocketAddr.localhost(endpoint.port)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+        ?? fail Error { message: "browser connection failed" }
+    (move fd, move peer)
+}
+
+priv fn upgrade_firefox(move fd: std.os.Fd, move peer: http.WsClient) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let sock = http.Socket.from_fd(move fd) ?? fail Error { message: "socket setup failed" }
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    try { firefox_upgrade(mut sock, mut peer, deadline)? } catch {
+        Error { message } => {
+            http.Socket.close(move sock)
+            fail Error { message }
+        },
+    }
+    try { http.WsConn.from_socket(move sock, move peer, deadline)? } catch {
+        e => fail Error { message: "Firefox handshake: $e" },
+    }
+}
+
+// The event loop waits on the raw socket, so register it before the WebSocket
+// takes ownership. Closing a descriptor also removes its registration.
+priv fn polled_socket(url: str, mut poller: std.sys.Poller, token: u64) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let (fd, peer) = dial(url)?
+    let watched = watch_fd(mut poller, move fd, token)?
+    let sock = http.Socket.from_fd(move watched) ?? fail Error { message: "socket setup failed" }
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    try { http.WsConn.from_socket(move sock, move peer, deadline)? } catch {
+        http.WsConnError.Protocol(.BadUpgrade { status: 0, .. }) => {
+            let (retry, again) = dial(url)?
+            let fresh = watch_fd(mut poller, move retry, token)?
+            upgrade_firefox(move fresh, move again)?
+        },
+        e => fail Error { message: "WebSocket connect: $e" },
+    }
+}
+
+priv fn watch_fd(mut poller: std.sys.Poller, move fd: std.os.Fd, token: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll }
+    fails { Error } {
+    let want = std.sys.Interest.of(.Readable)
+    try { std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, want)? } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error { message: "poll registration: $e" }
+        },
+    }
+    fd
+}
+
+priv fn firefox_upgrade(mut sock: http.Socket, mut peer: http.WsClient, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let size = peer.tx_view().len()
+    sock.write_all(peer.tx_view(), deadline) ?? fail Error { message: "upgrade write failed" }
+    peer.consume_tx(size)
+    let head = ""
+    // Stop immediately after the compatibility header. The rest of the response
+    // remains in the buffered socket for WsConn.from_socket to finish parsing.
+    while head.len() < 8192 {
+        let line = sock.read_line_str(8192, deadline) ?? fail Error { message: "upgrade read failed" }
+        let .Some(value) = line else { break }
+        if value.is_empty() { break }
+        if value == "Content-Length: 0" && head.starts_with("HTTP/1.1 101 ") {
+            let events: Vec<http.WsEvent> = []
+            peer.receive(head, mut events) ?? fail Error { message: "invalid upgrade headers" }
+            return
+        }
+        head.push(value)
+        head.push("\r\n")
+    }
+    fail Error { message: "unexpected Firefox upgrade response" }
+}

@@ -1,0 +1,416 @@
+namespace bpcli
+
+// The side of `b-plus` that runs in the user's shell. It starts and stops
+// session daemons and forwards page commands to them.
+
+priv const REPLY_LIMIT: u64 = 67108864
+priv const REPLY_TIMEOUT_MS: u64 = 180000
+
+fn say(text: str) needs { std.sys.Stdio } {
+    // A closed pipe (`| head`) is not an error worth reporting.
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? ()
+}
+
+/// Send one command over an open connection and wait for the answer.
+priv fn exchange(move fd: std.os.Fd, inv: Invocation) -> Response
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Failure } {
+    let text = try {
+        send_message(fd, std.json.encode(inv))?
+        receive_message(fd, REPLY_TIMEOUT_MS, REPLY_LIMIT)?
+    } catch {
+        Failure { message } => {
+            std.sys.Net.close_quiet(move fd)
+            fail Failure { message }
+        },
+    }
+    std.sys.Net.close_quiet(move fd)
+    if text.is_empty() { fail Failure { message: "the session closed the connection without replying" } }
+    try { std.json.decode<Response>(text)? } catch {
+        std.json.Bad { .. } => fail Failure { message: "invalid reply from the session" },
+    }
+}
+
+/// Send one command to a running daemon. None if nothing is listening.
+priv fn call(socket: str, inv: Invocation) -> Option<Response>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Failure } {
+    let attempt: Option<std.os.Fd> = try { .Some(std.sys.Unix.connect(socket)?) } catch { std.sys.IoError { .. } => .None }
+    match move attempt {
+        .Some(fd) => {
+            if !same_user(fd) {
+                std.sys.Net.close_quiet(move fd)
+                fail Failure { message: "$socket belongs to another user" }
+            }
+            .Some(exchange(move fd, inv)?)
+        },
+        .None => .None,
+    }
+}
+
+priv fn listening(socket: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let attempt: Option<std.os.Fd> = try { .Some(std.sys.Unix.connect(socket)?) } catch { std.sys.IoError { .. } => .None }
+    match move attempt {
+        .Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn bare(command: str, session: str, cwd: str) -> Invocation {
+    Invocation {
+        command: command.clone(), args: [], options: [], session: session.clone(), cwd: cwd.clone(),
+        raw: false, json: false, help: false,
+    }
+}
+
+priv fn workspace_key(cwd: str) -> str needs { std.sys.Fs } {
+    let root = workspace_root(cwd)
+    if root.is_empty() { "global" } else { hash_hex(root) }
+}
+
+fn viewport(text: str) -> (u64, u64) fails { Failure } {
+    let parts = text.replace("x", ",").split(",")
+    if parts.len() != 2 { fail Failure { message: "--viewport looks like 1280x720, not $text" } }
+    (count_number(parts[0])?, count_number(parts[1])?)
+}
+
+priv fn session_config(inv: Invocation, session: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let dir = daemon_dir(inv.cwd)?
+    let requested = inv.value("browser") ?? env("B_PLUS_CLI_BROWSER")
+    let browser = match requested {
+        "" | "chrome" | "chromium" => "chrome",
+        "firefox" => "firefox",
+        _ => fail Failure { message: "unsupported browser $requested: use chrome or firefox" },
+    }
+    let profile = if inv.value("profile") is .Some(path) { resolve_path(inv.cwd, path) } else { "" }
+    let headed = inv.flag("headed")
+    let (width, height) = viewport(inv.value("viewport") ?? "1280x720")?
+    // A headless browser nobody is using goes away after an hour.
+    let idle: u64 = if headed { 0 } else { 3600000 }
+    if inv.value("idle-timeout") is .Some(seconds) { idle = count_number(seconds)? * 1000 }
+    let persistent = inv.flag("persistent") || !profile.is_empty()
+    Config {
+        session: session.clone(), workspace: workspace_key(inv.cwd), browser, headed, persistent, profile,
+        executable: inv.value("executable") ?? "",
+        downloads: std.path.join(std.path.join(inv.cwd, ".b-plus-cli"), "downloads"),
+        dir: dir.clone(), socket: socket_path(dir, session),
+        width, height, idle_timeout_ms: idle,
+    }
+}
+
+priv fn spawn_daemon(config: Config) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
+    let program = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot find the b-plus binary: ${io_reason(kind)}" },
+    }
+    let command = std.sys.command(program)
+    std.sys.arg(mut command, "__daemon")
+    std.sys.arg(mut command, std.json.encode(config))
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: session_log(config.dir, config.session), append: false },
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot start the session: ${io_reason(kind)}" },
+    }
+}
+
+priv fn log_tail(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    tail(text)
+}
+
+/// Connect to a daemon that was just started, once it is listening.
+priv fn connect_new(mut child: std.sys.IoChild, config: Config) -> std.os.Fd
+    needs { std.sys.Unix, std.sys.Fs, std.sys.Clock }
+    fails { Failure } {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    let exited = false
+    loop {
+        let attempt: Option<std.os.Fd> = try { .Some(std.sys.Unix.connect(config.socket)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match move attempt {
+            .Some(fd) => return move fd,
+            .None => (),
+        }
+        if exited || std.sys.Clock.now() > until {
+            fail Failure { message: "the session did not start:\n${log_tail(session_log(config.dir, config.session))}" }
+        }
+        let status = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+        if status is .Some(_) { exited = true } else { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+/// Let the daemon outlive this process.
+priv fn release(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move child.detach() {
+        std.Result.Ok { value: _ } => (),
+        std.Result.Err { error } => {
+            let std.sys.IoDetachError { child: stuck, error: _ } = move error
+            stuck.abort()
+        },
+    }
+}
+
+priv fn open_session(inv: Invocation, session: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { Failure } {
+    let config = session_config(inv, session)?
+    // Download the browser here, where the progress shows, not in the daemon.
+    if config.browser == "chrome" && config.executable.is_empty() && browser_binaries()?.0.is_empty() {
+        say("Chrome for Testing is not installed yet. Downloading it once.")
+        let _ = install_browser()?
+    }
+    try { std.sys.Fs.make_dir_all(config.dir)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot create ${config.dir}: ${io_reason(kind)}" },
+    }
+    // Opening an open session restarts it.
+    let _ = call(config.socket, bare("close", session, inv.cwd))?
+    std.sys.Fs.remove(config.socket) ?? ()
+    let child = spawn_daemon(config)?
+    let response = try { exchange(connect_new(mut child, config)?, inv)? } catch {
+        Failure { message } => {
+            child.abort()
+            fail Failure { message }
+        },
+    }
+    release(move child)
+    say(response.out)
+    if response.code == 0 { 0 } else { 1 }
+}
+
+priv fn forward(inv: Invocation, session: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { Failure } {
+    let socket = socket_path(daemon_dir(inv.cwd)?, session)
+    match call(socket, inv)? {
+        .Some(response) => {
+            say(response.out)
+            if response.code == 0 { 0 } else { 1 }
+        },
+        .None => {
+            let option = if session == "default" { "" } else { " -s=$session" }
+            say("The browser '$session' is not open, please run open first\n\n  b-plus$option open [params]")
+            1
+        },
+    }
+}
+
+priv fn close_session(inv: Invocation, session: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { Failure } {
+    let socket = socket_path(daemon_dir(inv.cwd)?, session)
+    match call(socket, bare("close", session, inv.cwd))? {
+        .Some(response) => say(response.out),
+        .None => say("Browser '$session' is not open."),
+    }
+    0
+}
+
+/// Describe the running sessions recorded in `dir`, forgetting dead ones.
+priv fn describe_sessions(dir: str) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let lines: Vec<str> = []
+    for info in read_sessions(dir) {
+        if !listening(info.socket) {
+            std.sys.Fs.remove(session_file(dir, info.name)) ?? ()
+            continue
+        }
+        let data = if info.persistent { info.profile.clone() } else { "<in-memory>" }
+        lines.push("- ${info.name}:")
+        lines.push("  - status: open")
+        lines.push("  - browser-type: ${info.browser}")
+        lines.push("  - user-data-dir: $data")
+        lines.push("  - headed: ${info.headed}")
+    }
+    lines
+}
+
+priv fn list_sessions(inv: Invocation) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio }
+    fails { Failure } {
+    let out: Vec<str> = ["### Browsers"]
+    if inv.flag("all") {
+        for dir in daemon_dirs()? {
+            let workspace = ""
+            for info in read_sessions(dir) { workspace = info.workspace.clone() }
+            let lines = describe_sessions(dir)
+            if lines.is_empty() { continue }
+            out.push(if workspace.is_empty() { "/ (no workspace)" } else { "/ $workspace" })
+            for line in lines { out.push(line.clone()) }
+        }
+    } else {
+        for line in describe_sessions(daemon_dir(inv.cwd)?) { out.push(line.clone()) }
+    }
+    if out.len() == 1 { out.push("  (no browsers)") }
+    say(std.text.join(out, "\n"))
+    0
+}
+
+priv fn close_all(inv: Invocation) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { Failure } {
+    let dir = daemon_dir(inv.cwd)?
+    for info in read_sessions(dir) {
+        match call(info.socket, bare("close", info.name, inv.cwd))? {
+            .Some(response) => say(response.out),
+            .None => { std.sys.Fs.remove(session_file(dir, info.name)) ?? () },
+        }
+    }
+    0
+}
+
+priv fn command_line(pid: u64) -> str needs { std.sys.Process } {
+    if pid == 0 { return "" }
+    let command = std.sys.command("ps")
+    for a in ["-p", "$pid", "-o", "command="] { std.sys.arg(mut command, a) }
+    // ps fails when there is no such process.
+    let found: Option<std.sys.Output> = try { .Some(std.sys.Process.run(command)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+    if found is .Some(output) { output.stdout.clone() } else { "" }
+}
+
+priv fn signal(pid: u64, number: i32) needs { std.sys.Process, std.sys.Stdio } {
+    try { std.sys.Process.kill(pid, number)? } catch { e => std.sys.Stdio.eprintln("cannot signal process $pid: $e") }
+}
+
+/// A `pkill -f` pattern matching only a browser started with this profile.
+pub fn profile_pattern(browser: str, profile: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(profile) {
+        if b == '.' || b == '[' || b == ']' || b == '(' || b == ')' || b == '{' || b == '}' || b == '*' ||
+            b == '+' || b == '?' || b == '^' || b == '$' || b == '|' || b == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    let escaped = out.to_str() ?? ""
+    let flag = if browser == "firefox" { "--profile " } else { "--user-data-dir=" }
+    "${flag}${escaped}( |$$)"
+}
+
+/// Stop a session's processes without asking the daemon nicely. Process ids
+/// are checked first: a stale file may name a reused one.
+priv fn stop_forcefully(info: SessionInfo) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let found = false
+    if command_line(info.daemon_pid).contains("__daemon") {
+        found = true
+        signal(info.daemon_pid, 15)
+        let until = std.sys.Clock.now() + 5_000_000_000
+        while std.sys.Clock.now() < until && command_line(info.daemon_pid).contains("__daemon") {
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        if command_line(info.daemon_pid).contains("__daemon") { signal(info.daemon_pid, 9) }
+    }
+    let browser = command_line(info.driver_pid)
+    if browser.contains("chromedriver") || browser.contains("firefox") {
+        found = true
+        signal(info.driver_pid, 9)
+    }
+    if !info.profile.is_empty() {
+        // The browser processes carry their profile on the command line. Match
+        // the whole argument: a bare path would also hit editors and shells.
+        let command = std.sys.command("pkill")
+        for a in ["-9", "-f", "--", profile_pattern(info.browser, info.profile)] { std.sys.arg(mut command, a) }
+        // pkill exits 1 when there was nothing left to kill.
+        let killed = try {
+            let _ = std.sys.Process.run(command)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
+        if killed { found = true }
+    }
+    found
+}
+
+priv fn kill_all() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { Failure } {
+    for dir in daemon_dirs()? {
+        for info in read_sessions(dir) {
+            if stop_forcefully(info) { say("Killed browser '${info.name}'") }
+            std.sys.Fs.remove(info.socket) ?? ()
+            std.sys.Fs.remove(session_file(dir, info.name)) ?? ()
+        }
+    }
+    0
+}
+
+priv fn delete_data(inv: Invocation, session: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { Failure } {
+    let dir = daemon_dir(inv.cwd)?
+    if call(socket_path(dir, session), bare("close", session, inv.cwd))? is .Some(response) { say(response.out) }
+    // Only profiles b-plus created are removed, never one given with --profile.
+    let profiles = std.path.join(cache_root()?, "profiles")
+    let key = workspace_key(inv.cwd)
+    for browser in ["chrome", "firefox"] {
+        std.sys.Fs.remove_tree(std.path.join(profiles, "$browser-$key-$session")) ?? ()
+    }
+    std.sys.Fs.remove(session_log(dir, session)) ?? ()
+    std.sys.Fs.remove(driver_log(dir, session)) ?? ()
+    std.sys.Fs.remove(session_file(dir, session)) ?? ()
+    say("Deleted user data for browser '$session'.")
+    0
+}
+
+priv fn client_command(argv: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { Failure } {
+    let inv = parse(argv)?
+    if inv.value("version") is .Some(_) {
+        say(VERSION)
+        return 0
+    }
+    if inv.command.is_empty() || inv.command == "help" || inv.help {
+        let topic = if inv.command == "help" { inv.arg(0) } else { inv.command.clone() }
+        say(if topic.is_empty() { help_text() } else { command_help(topic)? })
+        return 0
+    }
+    validate(inv)?
+    inv.cwd = try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot resolve the working directory: ${io_reason(kind)}" },
+    }
+    let session = if !inv.session.is_empty() { inv.session.clone() } else {
+        let from_env = env("B_PLUS_CLI_SESSION")
+        if from_env.is_empty() { "default" } else { from_env }
+    }
+    if !valid_session(session) { fail Failure { message: "session names use letters, digits, '-', '_' and '.', not \"$session\"" } }
+    inv.session = session.clone()
+    match inv.command {
+        "open" => open_session(inv, session)?,
+        "close" => close_session(inv, session)?,
+        "list" => list_sessions(inv)?,
+        "close-all" => close_all(inv)?,
+        "kill-all" => kill_all()?,
+        "delete-data" => delete_data(inv, session)?,
+        "install" => install_workspace(inv)?,
+        "install-browser" => install_browser()?,
+        "init" => init_project(inv)?,
+        "test" => run_tests(inv)?,
+        "show-trace" => show_trace(inv)?,
+        "doctor" => doctor()?,
+        _ => forward(inv, session)?,
+    }
+}
+
+/// Run one command typed by the user.
+pub fn run_client(argv: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    try { client_command(argv)? } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        },
+    }
+}

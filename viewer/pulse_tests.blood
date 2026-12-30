@@ -1,0 +1,125 @@
+namespace viewer
+
+/// A run of `tests` tests with `steps` steps each, all in one suite.
+priv fn long(tests: u64, steps: u64) -> State {
+    let s = State {}
+    let r = Run {}
+    let (at, id) = (0u64, 0u64)
+    for i in 0..tests {
+        r.apply(.TestStart { at, suite: "suite", title: "test $i" })
+        for _ in 0..steps {
+            id += 1
+            r.apply(.StepStart { at, id, kind: .Action, name: "click", message: "x" })
+            at += 1_000 * (id % 7 + 1)
+            r.apply(.StepEnd { at, id })
+        }
+        r.apply(.TestEnd { at })
+    }
+    r.apply(.End { at })
+    s.show(r, "long")
+    s
+}
+
+test "every step has a bar and tests stand apart" {
+    let p = pulse(demo(), 250.0)
+    assert p.bars.len() == 5
+    let pitch = p.bars[1].x - p.bars[0].x
+    assert (p.bars[2].x - p.bars[1].x - pitch).abs() < 0.01
+    assert p.bars[4].x - p.bars[3].x > pitch + SUITE_GAP - 0.01
+    assert p.bars[4].failed
+    assert !p.bars[2].failed
+    assert p.bars[4].peak_us == 400_000
+    assert p.bars[4].x + p.bars[4].w <= 250.0
+    assert pulse(State {}, 250.0).bars.is_empty()
+    assert pulse(demo(), 0.0).bars.is_empty()
+}
+
+test "a place on the pulse belongs to a step and back" {
+    let p = pulse(demo(), 250.0)
+    for ix in 0u64..5 {
+        let .Some(x) = p.x_of(ix, 0.5) else { fail std.NotFound {} }
+        let .Some((step, part)) = p.step_at(x) else { fail std.NotFound {} }
+        assert step == ix
+        assert (part - 0.5).abs() < 0.05
+    }
+    // Outside it is the nearest end.
+    let (.Some((first, _)), .Some((last, _))) = (p.step_at(-50.0), p.step_at(900.0)) else { fail std.NotFound {} }
+    assert (first, last) == (0, 4)
+    assert p.x_of(5, 0.0) is .None
+}
+
+test "more steps than there is room for share bars" {
+    for (tests, steps) in [(3u64, 900u64), (400, 9), (2, 40)] {
+        let s = long(tests, steps)
+        let p = pulse(s, 300.0)
+        let sum: u64 = 0
+        let end: f32 = 0.0
+        for b in p.bars {
+            sum += b.steps
+            assert b.x >= end - 0.01
+            end = b.x + b.w
+        }
+        assert sum == tests * steps
+        assert p.bars.len() <= 160
+        assert end <= 301.0
+        for ix in [0u64, sum / 3, sum - 1] {
+            let .Some(x) = p.x_of(ix, 0.5) else { fail std.NotFound {} }
+            let .Some((step, _)) = p.step_at(x) else { fail std.NotFound {} }
+            assert (if step > ix { step - ix } else { ix - step }) <= 1
+        }
+    }
+}
+
+test "tests that wait take the room they took last time" {
+    let s = demo()
+    s.history = [summarize("old", s.run)]
+    s.live = .Running
+    s.show(Run { cases: [Case { suite: "cards", title: "deletes a card" }, Case { suite: "boards", title: "creates a board" }] }, "new")
+    let p = pulse(s, 250.0)
+    // The first one failed after one step, so that says little about it.
+    let counts: [u64; 2] = [0, 0]
+    for b in p.bars { if b.case_ix is .Some(i) { counts[i] += 1 } }
+    assert counts == [4, 4]
+    assert p.bars.all({ b => b.first is .None })
+    assert p.step_at(10.0) is .None
+}
+
+priv fn names(p: Pulse) -> str {
+    let out: Vec<str> = [l.text.clone() for l in p.labels]
+    std.text.join(out, ", ")
+}
+
+test "names below the pulse are the finest that fit" {
+    assert names(pulse(demo(), 400.0)) == "Seed, Visit, Click, Check, Click"
+    assert names(pulse(demo(), 220.0)) == "boards, cards"
+    let s = long(3, 8)
+    assert names(pulse(s, 400.0)) == "test 0, test 1, test 2"
+    let p = pulse(s, 200.0)
+    assert names(p) == "suite"
+    // The name of a suite stands for all of its tests.
+    assert p.labels[0].covers(.Some(2))
+    assert !p.labels[0].covers(.Some(3))
+    assert !p.labels[0].covers(.None)
+}
+
+priv fn words(s: State) -> str { summary(s, s.run.totals()) }
+
+test "the line below the score says how the run went" {
+    let s = demo()
+    s.now_ms = 1_000
+    assert words(s) == "2 tests in 1.0s, just now"
+    s.show(sample(9), "cut")
+    s.run.close()
+    assert words(s) == "Stopped after 300ms, 2 not run"
+    s.live = .Running
+    s.now_ms = 4_500
+    assert words(s) == "0 of 2 tests, 3.5s"
+    s.live = .Starting
+    assert words(s) == "0 of 2 tests"
+    s.live = .Stopping
+    assert words(s) == "Stopping"
+    s.next = .Some(Scope {})
+    assert words(s) == "Restarting"
+    assert words(State { plan: s.plan.clone() }) == "tests in 2 suites"
+    assert words(State {}) == ""
+}

@@ -1,0 +1,199 @@
+namespace bplus
+
+/// How to answer requests whose URL matches `pattern`. Globs support `*`
+/// (within a path segment), `**` (across segments) and `{a,b}` groups.
+pub struct Route {
+    pub pattern: str,
+    pub status: u64 = 200,
+    pub body: str = "",
+    pub content_type: str = "",
+    /// Headers set on a fulfilled response, or on a request that continues.
+    pub headers: Vec<(str, str)>,
+    /// Request headers removed before the request continues.
+    pub remove_headers: Vec<str>,
+    /// Answer with the status and body instead of reaching the server.
+    pub fulfill: bool = false,
+    pub abort: bool = false,
+    pub hits: u64 = 0,
+}
+
+/// Answer matching requests from now on. Later routes take precedence.
+pub fn Client.route(mut c: Client, move r: Route)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    if c.intercept.is_empty() {
+        let _ = c.command("session.subscribe", r#"{"events":["network.beforeRequestSent"]}"#)?
+        let raw = c.command("network.addIntercept", r#"{"phases":["beforeRequestSent"]}"#)?
+        c.intercept = try { std.json.Cursor.new(raw).field("result")?.field("intercept")?.as_str()? } catch {
+            std.json.Bad { .. } => fail Error { message: "missing intercept ID" },
+        }
+    }
+    c.routes.push(move r)
+}
+
+/// Drop the routes with this pattern, or every route when it is empty.
+/// Returns how many were removed.
+pub fn Client.unroute(mut c: Client, pattern: str = "") -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let before = c.routes.len()
+    if pattern.is_empty() {
+        c.routes.clear()
+    } else {
+        c.routes.retain { r => r.pattern != pattern }
+    }
+    let removed = before - c.routes.len()
+    if c.routes.is_empty() && !c.intercept.is_empty() {
+        let id = std.json.encode(c.intercept)
+        let _ = c.command("network.removeIntercept", "{\"intercept\":$id}")?
+        c.intercept = ""
+    }
+    removed
+}
+
+pub fn Client.routes(c: Client) -> Vec<Route> { c.routes.clone() }
+
+priv struct Blocked {
+    id: str,
+    url: str,
+    headers: Vec<(str, str)>,
+}
+
+priv fn blocked_request(raw: str, intercept: str) -> Option<Blocked> fails { std.json.Bad } {
+    let params = std.json.Cursor.new(raw).field("params")?
+    if !params.field("isBlocked")?.as_bool()? { return .None }
+    let ours = false
+    let intercepts = params.field("intercepts")?
+    while intercepts.next_elem()? is .Some(item) {
+        if item.as_str()? == intercept { ours = true }
+    }
+    if !ours { return .None }
+    let request = params.field("request")?
+    let headers: Vec<(str, str)> = []
+    let list = request.field("headers")?
+    while list.next_elem()? is .Some(h) {
+        let value = h.field("value")?
+        if value.field("type")?.as_str()? == "string" {
+            headers.push((h.field("name")?.as_str()?, value.field("value")?.as_str()?))
+        }
+    }
+    let id = request.field("request")?.as_str()?
+    let url = request.field("url")?.as_str()?
+    .Some(Blocked { id, url, headers })
+}
+
+priv fn header_json(headers: Vec<(str, str)>) -> str {
+    let items: Vec<str> = []
+    for h in headers {
+        let name = std.json.encode(h.0)
+        let value = std.json.encode(h.1)
+        items.push("{\"name\":$name,\"value\":{\"type\":\"string\",\"value\":$value}}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn has_header(headers: Vec<(str, str)>, name: str) -> bool {
+    let want = std.text.ascii_lower_str(name)
+    for h in headers {
+        if std.text.ascii_lower_str(h.0) == want { return true }
+    }
+    false
+}
+
+priv fn resolve_blocked(mut c: Client, raw: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let found = try { blocked_request(raw, c.intercept)? } catch {
+        std.json.Bad { .. } => fail Error { message: "invalid network event" },
+    }
+    let .Some(req) = found else { return }
+    let id = std.json.encode(req.id)
+    let at = c.routes.len()
+    while at > 0 {
+        at -= 1
+        if !glob_matches(c.routes[at].pattern, req.url) { continue }
+        c.routes[at].hits += 1
+        if c.routes[at].abort {
+            c.post("network.failRequest", "{\"request\":$id}")?
+        } else if c.routes[at].fulfill {
+            let status = c.routes[at].status
+            let body = std.json.encode(c.routes[at].body)
+            let headers = c.routes[at].headers.clone()
+            if !has_header(headers, "content-type") {
+                let kind = if c.routes[at].content_type.is_empty() {
+                    "text/plain;charset=utf-8"
+                } else {
+                    c.routes[at].content_type.clone()
+                }
+                headers.push(("content-type", kind))
+            }
+            let list = header_json(headers)
+            c.post("network.provideResponse", """
+                {"request":$id,"statusCode":$status,"headers":$list,"body":{"type":"string","value":$body}}
+                """)?
+        } else {
+            let headers: Vec<(str, str)> = []
+            for h in req.headers {
+                let name = std.text.ascii_lower_str(h.0)
+                let dropped = c.routes[at].remove_headers.any({ r => std.text.ascii_lower_str(r) == name })
+                if !dropped && !has_header(c.routes[at].headers, name) { headers.push(h.clone()) }
+            }
+            for h in c.routes[at].headers { headers.push(h.clone()) }
+            let list = header_json(headers)
+            c.post("network.continueRequest", "{\"request\":$id,\"headers\":$list}")?
+        }
+        return
+    }
+    c.post("network.continueRequest", "{\"request\":$id}")?
+}
+
+/// `*` matches within a path segment, `**` across segments, `{a,b}` either.
+/// A pattern starting with "/" matches the end of any URL.
+pub fn glob_matches(pattern: str, url: str) -> bool {
+    let full = if pattern.starts_with("/") { "**$pattern" } else { pattern.clone() }
+    for expanded in expand_braces(full) {
+        if glob_bytes(std.bytes.of_str(expanded), std.bytes.of_str(url)) { return true }
+    }
+    false
+}
+
+priv fn expand_braces(pattern: str) -> Vec<str> {
+    let open = try { pattern.find("{")? } catch { std.NotFound {} => return [pattern.clone()] }
+    let close = try { pattern.find_from("}", open)? } catch { std.NotFound {} => return [pattern.clone()] }
+    let head: str = pattern[0..open]
+    let tail: str = pattern[close + 1..pattern.len()]
+    let out: Vec<str> = []
+    let group: str = pattern[open + 1..close].clone()
+    for choice in group.split(",") {
+        for rest in expand_braces("$head$choice$tail") { out.push(rest.clone()) }
+    }
+    out
+}
+
+/// Whether `url` matches, tracking every reachable position per pattern token.
+priv fn glob_bytes(pattern: [u8], url: [u8]) -> bool {
+    let n = url.len()
+    let reach: Vec<bool> = []
+    for i in 0..=n { reach.push(i == 0) }
+    let at = 0
+    while at < pattern.len() {
+        let c = pattern[at]
+        let next: Vec<bool> = []
+        if c == '*' {
+            let deep = at + 1 < pattern.len() && pattern[at + 1] == '*'
+            let carry = false
+            for i in 0..=n {
+                carry = carry || reach[i]
+                next.push(carry)
+                if !deep && i < n && url[i] == '/' { carry = false }
+            }
+            at += if deep { 2 } else { 1 }
+        } else {
+            next.push(false)
+            for i in 0..n { next.push(reach[i] && url[i] == c) }
+            at += 1
+        }
+        reach = move next
+    }
+    reach[n]
+}

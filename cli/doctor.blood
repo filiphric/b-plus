@@ -1,0 +1,93 @@
+namespace bpcli
+
+// `b-plus doctor`: what is installed, and what is missing.
+
+/// The first line a program prints for `args`, or why it could not.
+priv fn first_line(program: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    for a in args { std.sys.arg(mut command, a) }
+    try {
+        let output = std.sys.Process.run(command)?
+        let text = "${output.stdout}${output.stderr}"
+        let first = text.lines().get_cloned(0) ?? ""
+        .Ok(first.trim().clone())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(io_reason(kind).clone()),
+        std.sys.Nonzero { output } => .Err("${output.stderr}".trim().clone()),
+    }
+}
+
+priv fn line_for(label: str, ok: bool, detail: str) needs { std.sys.Stdio } {
+    let mark = if ok { "✓" } else { "✘" }
+    say("  $mark  ${pad(label, 14)} $detail")
+}
+
+pub fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let ok = true
+    say("b-plus $VERSION\n")
+    line_for("b-plus", true, std.path.join(program_dir()?, "b-plus"))
+
+    let framework = try { framework_root()? }
+    match move framework {
+        .Ok(dir) => line_for("framework", true, dir),
+        .Err(failed) => { ok = false; line_for("framework", false, failed.message) },
+    }
+
+    match move try { blood_binary()? } {
+        .Ok(path) => match first_line(path, ["--version"]) {
+            .Ok(version) => line_for("Blood", true, "$version at $path"),
+            .Err(why) => { ok = false; line_for("Blood", false, why) },
+        },
+        .Err(failed) => { ok = false; line_for("Blood", false, failed.message) },
+    }
+
+    match first_line("clang", ["--version"]) {
+        .Ok(version) => line_for("C compiler", true, version),
+        .Err(_) => {
+            ok = false
+            let fix = if std.os.target() is .MacOs { "xcode-select --install" } else { "install clang 16 or newer" }
+            line_for("C compiler", false, "Blood needs clang: $fix")
+        },
+    }
+
+    match first_line("git", ["--version"]) {
+        .Ok(version) => line_for("git", true, version),
+        .Err(_) => {
+            ok = false
+            line_for("git", false, "Blood fetches packages with it: install git")
+        },
+    }
+
+    let (driver, chrome) = browser_binaries()?
+    if driver.is_empty() {
+        ok = false
+        line_for("Chrome", false, "not downloaded yet: the first open or test does it, or b-plus install-browser")
+    } else {
+        match first_line(driver, ["--version"]) {
+            .Ok(version) => line_for("ChromeDriver", true, version),
+            .Err(why) => { ok = false; line_for("ChromeDriver", false, "$why${library_hint(why)}") },
+        }
+        if !chrome.is_empty() {
+            match first_line(chrome, ["--version"]) {
+                .Ok(version) => line_for("Chrome", true, "$version at $chrome"),
+                .Err(why) => { ok = false; line_for("Chrome", false, "$why${library_hint(why)}") },
+            }
+        }
+    }
+
+    for tool in ["curl", "unzip"] {
+        if which(tool).is_empty() {
+            ok = false
+            line_for(tool, false, "needed to download browsers")
+        }
+    }
+
+    let viewer = viewer_binary()?
+    if viewer.is_empty() {
+        let why = if std.os.target() is .MacOs { "not installed (b-plus test --ui)" } else { "macOS only" }
+        say("  -  ${pad("test UI", 14)} $why")
+    } else {
+        line_for("test UI", true, viewer)
+    }
+    if ok { 0 } else { 1 }
+}

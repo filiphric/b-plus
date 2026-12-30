@@ -1,0 +1,200 @@
+namespace viewer
+
+const SIDE_W: f32 = 272.0
+/// Free space above everything. macOS draws the window buttons there.
+const TOP: f32 = 44.0
+
+/// Tests or runs, on the left.
+priv fn side(mut v: ui.View<Msg>, s: State) {
+    v.col("side", ui.Box { w: fixed(SIDE_W), h: .Fill }) { mut v =>
+        v.row("top", ui.Box { h: fixed(TOP), justify: .End, pad: inset(0.0, 4.0, 12.0, 0.0) }) { mut v =>
+            round(mut v, "panel", "Hide the test list", .Panel, 24.0, false, .Panel)
+        }
+        who(mut v, s)
+        v.spacer("gap", .Fill, fixed(16.0))
+        tabs(mut v, s)
+        v.stack("list", ui.Box { h: .Fill }) { mut v =>
+            match s.side { .Tests => test_list(mut v, s), .Runs => run_list(mut v, s) }
+            fades(mut v, 6.0, 28.0)
+        }
+    }
+}
+
+priv fn browser_name(name: str) -> str {
+    match name {
+        "chrome" => "Chrome",
+        "firefox" => "Firefox",
+        "safari" | "Safari" => "Safari",
+        _ => name.clone(),
+    }
+}
+
+/// The program under test and what it runs in.
+priv fn who(mut v: ui.View<Msg>, s: State) {
+    let project = if s.run.name.is_empty() { s.name.clone() } else { s.run.name.clone() }
+    let version = s.run.browser_version.split(".")
+    let below = if !s.run.browser.is_empty() { "${browser_name(s.run.browser)} ${if version.is_empty() { "" } else { version[0] }}" }
+        else if s.plan.is_empty() { "" } else { plural(s.plan.len(), "test") }
+    let name = ink(mut v, TEXT, semibold(15.0))
+    let quiet = ink(mut v, QUIET, sans(12.0))
+    let room = SIDE_W - 68.0 - if s.plan.is_empty() { 0.0 } else { 110.0 }
+    v.row("who", ui.Box { h: fixed(34.0), align: .Center, gap: 10.0, pad: inset(16.0, 0.0, 12.0, 0.0) }) { mut v =>
+        mark(mut v, "mark", 28.0)
+        v.col("name", ui.Box {}) { mut v =>
+            v.text("t", fit(mut v, if project.is_empty() { "b-plus" } else { project }, semibold(15.0), room), name)
+            if !below.is_empty() { v.text("b", fit(mut v, below, sans(12.0), room), quiet) }
+        }
+        if !s.plan.is_empty() { run_button(mut v, s) }
+    }
+}
+
+priv fn run_button(mut v: ui.View<Msg>, s: State) {
+    let ends = s.live is .Stopping
+    let label = if ends { if s.next is .Some(_) { "Restarting" } else { "Stopping" } } else if s.busy() { "Stop" } else { "Run all" }
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(if s.busy() { RAISED } else { RED })), hover_bg: .Some(rgb(if ends { RAISED } else if s.busy() { HIGH } else { RED_HOT })),
+        corners: .Capsule, transition: .Snap,
+    })
+    let words = ink(mut v, if ends { QUIET } else if s.busy() { TEXT } else { WHITE }, semibold(13.0))
+    v.row("run", ui.Box { style: st, w: .Hug, h: fixed(30.0), align: .Center, gap: 7.0, pad: inset(12.0, 0.0, 14.0, 0.0) }) { mut v =>
+        if !ends {
+            v.on_click(if s.busy() { .Halt } else { .Launch(Scope {}) })
+            icon(mut v, "i", if s.busy() { .Stop } else { .Play }, 11.0, if s.busy() { RED } else { WHITE })
+        }
+        v.text("t", label, words)
+    }
+}
+
+priv fn tabs(mut v: ui.View<Msg>, s: State) {
+    v.row("tabs", ui.Box { h: fixed(28.0), align: .Center, gap: 18.0, pad: inset(16.0, 0.0, 12.0, 0.0) }) { mut v =>
+        s.filter_id.set(v.scope_id().child("filter"))
+        if s.filter is .Some(text) {
+            let st = v.style(ui.Style { bg: .Some(rgb(RAISED)), color: .Some(rgb(TEXT)), caret_ink: .Some(rgb(RED_TEXT)), radius: 8.0, pad: ui.Insets.xy(10.0, 0.0), font: sans(13.0) })
+            v.field("filter", "Filter tests", text, ui.FieldSpec { h: fixed(28.0), font: .Some(sans(13.0)), style: st }) { move t => .Filter(t) }
+            round(mut v, "clear", "Show all tests", .Close, 24.0, false, .CloseFilter)
+            return
+        }
+        tab(mut v, "tests", "Tests", s.side is .Tests, .Tests)
+        tab(mut v, "runs", "Runs", s.side is .Runs, .Runs)
+        v.space()
+        if s.side is .Tests { round(mut v, "find", "Filter tests", .Search, 24.0, false, .Filter("")) }
+    }
+}
+
+priv fn tab(mut v: ui.View<Msg>, key: str, label: str, on: bool, which: Side) {
+    let words = v.style(ui.Style { color: .Some(rgb(if on { TEXT } else { QUIET })), hover_color: .Some(rgb(TEXT)), font: semibold(13.0), inherit_hover: true, transition: .Snap })
+    v.row(key, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+        v.on_click(.Show(which))
+        v.describe(if on { ui.SELECTED } else { 0 }, label)
+        v.text("t", label, words)
+    }
+}
+
+priv fn hint(mut v: ui.View<Msg>, text: str) {
+    let quiet = ink(mut v, QUIET, sans(13.0))
+    v.row("hint", ui.Box { h: fixed(36.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", text, quiet) }
+}
+
+priv fn test_list(mut v: ui.View<Msg>, s: State) {
+    let rows = s.rows()
+    let here = s.choice()
+    s.tests.list.set(v.scope_id().child("tests"))
+    v.scroll("tests", ui.Box { h: .Fill, pad: inset(8.0, 2.0, 8.0, 28.0) }) { mut v =>
+        if rows.is_empty() { hint(mut v, if s.filter is .Some(_) { "No test matches." } else { "No tests." }) }
+        let last: str = ""
+        for i in 0..rows.len() {
+            let (suite, title) = s.label(rows[i])
+            if i == 0 || suite != last { suite_row(mut v, s, i, suite) }
+            test_row(mut v, s, i, Listed { choice: rows[i], suite: suite.clone(), title, chosen: here == .Some(rows[i]) })
+            last = suite
+        }
+    }
+}
+
+priv fn suite_row(mut v: ui.View<Msg>, s: State, i: u64, name: str) {
+    let words = ink(mut v, QUIET, medium(12.0))
+    let over = v.hover_within(v.id_at("suite", i))
+    let gap = if i == 0 { 0.0 } else { 8.0 }
+    v.row_at("suite", i, ui.Box { h: fixed(28.0 + gap), align: .Center, pad: inset(8.0, gap, 5.0, 0.0) }) { mut v =>
+        v.row("name", ui.Box {}) { mut v => v.text("t", fit(mut v, name, medium(12.0), SIDE_W - 60.0), words) }
+        if over && !s.busy() && s.plan.any({ t => t.suite == name }) {
+            runs(mut v, "run", "Run these tests", .Play, 22.0, false, Scope { suites: [name.clone()] })
+        }
+    }
+    // Only what takes input knows about the pointer.
+    v.on_input { move _ => .Pass }
+}
+
+priv struct Listed { choice: Choice, suite: str, title: str, chosen: bool }
+
+priv fn test_row(mut v: ui.View<Msg>, s: State, i: u64, t: Listed) {
+    let id = v.id_at("test", i)
+    let over = v.hover_within(id)
+    if t.chosen { s.tests.row.set(id) }
+    let status: Status = .Pending
+    let time: str = ""
+    if t.choice is .Case { ix } {
+        status = s.run.cases[ix].status
+        if !(status is .Pending) { time = duration(s.run.spent(s.run.cases[ix])) }
+    }
+    let st = plate(mut v, t.chosen, 8.0)
+    let words = ink(mut v, if t.chosen { WHITE } else if status is .Pending { QUIET } else { SOFT }, sans(13.0))
+    let quiet = ink(mut v, QUIET, digits(12.0))
+    let alone = over && !s.busy() && s.offers(t.suite, t.title)
+    let used = if alone { 22.0 } else { v.measure_text(time, digits(12.0)) }
+    v.row_at("test", i, ui.Box { style: st, h: fixed(30.0), align: .Center, gap: 10.0, pad: inset(8.0, 0.0, 8.0, 0.0) }) { mut v =>
+        v.on_click(.Choose(t.choice))
+        v.describe(if t.chosen { ui.SELECTED } else { 0 }, status_name(status))
+        cell(mut v, "how", status, 14.0)
+        v.row("title", ui.Box {}) { mut v => v.text("t", fit(mut v, t.title, sans(13.0), SIDE_W - 66.0 - used), words) }
+        if alone { runs(mut v, "run", "Run only this test", .Play, 22.0, false, Scope { suites: [t.suite.clone()], title: t.title.clone() }) }
+        else if !time.is_empty() { v.text("time", time, quiet) }
+    }
+}
+
+priv fn status_name(status: Status) -> str {
+    match status { .Pending => "not run", .Running => "running", .Passed => "passed", .Failed => "failed", .Stopped => "stopped" }
+}
+
+priv fn run_list(mut v: ui.View<Msg>, s: State) {
+    v.scroll("runs", ui.Box { h: .Fill, gap: 2.0, pad: inset(8.0, 6.0, 8.0, 28.0) }) { mut v =>
+        if s.history.is_empty() { hint(mut v, "No runs yet.") }
+        for i in 0..s.history.len() { run_row(mut v, s, i) }
+    }
+}
+
+priv fn run_row(mut v: ui.View<Msg>, s: State, i: u64) {
+    let p = s.history[i]
+    let open = p.dir == s.dir
+    let st = plate(mut v, open, 10.0)
+    let quiet = ink(mut v, QUIET, sans(12.0))
+    let time = ink(mut v, QUIET, digits(12.0))
+    v.col_at("run", i, ui.Box { style: st, gap: 7.0, pad: inset(10.0, 9.0, 10.0, 10.0) }) { mut v =>
+        // One run at a time: the one that runs stays open.
+        if !s.busy() { v.on_click(.OpenRun(i)) }
+        v.describe(if open { ui.SELECTED } else { 0 }, ago(s.now_ms, p.started_ms))
+        v.row("result", ui.Box { h: fixed(18.0), align: .Center }) { mut v =>
+            score(mut v, "score", p.totals, 15.0)
+            v.space()
+            v.text("when", ago(s.now_ms, p.started_ms), quiet)
+        }
+        v.row("tests", ui.Box { h: fixed(14.0), align: .Center }) { mut v =>
+            strip(mut v, p.tests, SIDE_W - 36.0 - 52.0)
+            v.space()
+            v.text("time", duration(p.elapsed_us), time)
+        }
+    }
+}
+
+/// One small bar per test.
+priv fn strip(mut v: ui.View<Msg>, tests: Vec<PastTest>, room: f32) {
+    if tests.is_empty() { return }
+    let pitch = (room / tests.len().to_f32()).min(6.0)
+    let w = if pitch > 3.0 { pitch - 2.0 } else { pitch * 0.7 }
+    v.row("strip", ui.Box { w: fixed(room), h: fixed(10.0) }) { mut v =>
+        for i in 0..tests.len() {
+            let hex = match tests[i].status { .Passed => 0x5A5A5A, .Failed => RED, _ => HIGH }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(i.to_f32() * pitch, 0.0, w, 10.0), fill: rgb(hex), radius: (w / 3.0).min(1.5) })
+        }
+    }
+}

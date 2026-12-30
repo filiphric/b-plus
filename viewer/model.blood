@@ -1,0 +1,246 @@
+namespace viewer
+
+@derive(Copy, Eq, std.Show)
+pub enum Status { Pending, Running, Passed, Failed, Stopped }
+
+pub struct Command {
+    pub case_ix: u64,
+    /// Position inside its test, from 1.
+    pub number: u64,
+    pub kind: trace.Kind,
+    pub name: str,
+    pub message: str = "",
+    pub target: str = "",
+    pub start_us: u64 = 0,
+    pub end_us: u64 = 0,
+    pub status: Status = .Running,
+    pub error: str = "",
+    pub before: Option<trace.Snapshot> = .None,
+    pub after: Option<trace.Snapshot> = .None,
+    pub point: Option<trace.Point> = .None,
+}
+
+/// Something the browser reported while a test ran: a request, a new address or
+/// an error on the console.
+pub struct Note {
+    pub what: str,
+    pub text: str,
+    /// What came of it, such as a status code.
+    pub end: str = "",
+    pub failed: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum Entry { Command { ix: u64 }, Note { ix: u64 } }
+
+pub struct Case {
+    pub suite: str,
+    pub title: str,
+    pub status: Status = .Pending,
+    pub start_us: u64 = 0,
+    pub end_us: u64 = 0,
+    pub error: str = "",
+    pub entries: Vec<Entry> = [],
+    /// Its commands are the ones from `first` on.
+    pub first: u64 = 0,
+    pub commands: u64 = 0,
+}
+
+pub struct Output {
+    pub at_us: u64,
+    /// The command that was running, counted from 1. 0 means none yet.
+    pub after: u64,
+    pub level: str,
+    pub text: str,
+    pub source: str,
+}
+
+pub struct Call {
+    pub at_us: u64,
+    pub after: u64,
+    pub method: str,
+    pub url: str,
+    pub status: u64,
+    pub duration_us: u64,
+    pub kind: str,
+    pub error: str,
+}
+
+@derive(Copy, Eq, Default, std.Show)
+pub struct Totals { pub passed: u64 = 0, pub failed: u64 = 0, pub pending: u64 = 0 }
+
+/// Everything a trace says, in the shape the window draws.
+pub struct Run {
+    pub name: str = "",
+    pub started_ms: u64 = 0,
+    pub browser: str = "",
+    pub browser_version: str = "",
+    pub base_url: str = "",
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub cases: Vec<Case> = [],
+    pub commands: Vec<Command> = [],
+    pub notes: Vec<Note> = [],
+    pub output: Vec<Output> = [],
+    pub calls: Vec<Call> = [],
+    pub elapsed_us: u64 = 0,
+    /// The recorder wrote its last line.
+    pub ended: bool = false,
+    pub error: str = "",
+    /// The test that ran last.
+    pub current: Option<u64> = .None,
+}
+
+/// A data: URL holds the page itself, so only its type is worth reading.
+priv fn data_type(url: str) -> str {
+    let out: str = ""
+    for c in url.chars() {
+        if c == ';' || c == ',' { break }
+        out.push_char(c)
+    }
+    out
+}
+
+/// A page address without the part every address of the run shares.
+pub fn Run.short_url(r: Run, url: str) -> str {
+    if url.starts_with("data:") { return data_type(url) }
+    if r.base_url.is_empty() || !url.starts_with(r.base_url) { return url.clone() }
+    "/${url[r.base_url.len()..]}"
+}
+
+pub fn Run.totals(r: Run) -> Totals {
+    let t = Totals {}
+    for c in r.cases {
+        match c.status {
+            .Passed => { t.passed += 1 },
+            .Failed => { t.failed += 1 },
+            _ => { t.pending += 1 },
+        }
+    }
+    t
+}
+
+priv fn find_case(r: Run, suite: str, title: str) -> Option<u64> {
+    for i in 0..r.cases.len() {
+        if r.cases[i].suite == suite && r.cases[i].title == title && r.cases[i].status is .Pending { return .Some(i) }
+    }
+    .None
+}
+
+priv fn note(mut r: Run, move n: Note) {
+    let .Some(at) = r.current else { return }
+    r.notes.push(n)
+    r.cases[at].entries.push(.Note(r.notes.len() - 1))
+}
+
+/// Whether the command that runs is a visit to this address. Then the address
+/// is no news.
+priv fn asked_for(r: Run, place: str) -> bool {
+    if r.commands.is_empty() { return false }
+    let c = r.commands[r.commands.len() - 1]
+    c.status is .Running && c.message == place
+}
+
+pub fn Run.apply(mut r: Run, move event: trace.Event) {
+    match move event {
+        .Run { version: _, name, started_ms, browser, browser_version, base_url, width, height, tests } => {
+            r.name = name
+            r.started_ms = started_ms
+            r.browser = browser
+            r.browser_version = browser_version
+            r.base_url = base_url
+            r.width = width
+            r.height = height
+            r.cases = [Case { suite: t.suite.clone(), title: t.title.clone() } for t in tests]
+        },
+        .TestStart { at, suite, title } => {
+            r.elapsed_us = at
+            let ix = find_case(r, suite, title) ?? r.cases.len()
+            if ix == r.cases.len() { r.cases.push(Case { suite, title }) }
+            r.cases[ix].status = .Running
+            r.cases[ix].start_us = at
+            r.cases[ix].first = r.commands.len()
+            r.current = .Some(ix)
+        },
+        .StepStart { at, id: _, kind, name, message, target } => {
+            r.elapsed_us = at
+            let .Some(ix) = r.current else { return }
+            r.cases[ix].commands += 1
+            r.commands.push(Command { case_ix: ix, number: r.cases[ix].commands, kind, name, message, target, start_us: at })
+            r.cases[ix].entries.push(.Command(r.commands.len() - 1))
+        },
+        .StepEnd { at, id, error, before, after, point } => {
+            r.elapsed_us = at
+            if id == 0 || id > r.commands.len() { return }
+            let ix = id - 1
+            r.commands[ix].end_us = at
+            r.commands[ix].before = before
+            r.commands[ix].after = after
+            r.commands[ix].point = point
+            r.commands[ix].status = if error is .Some(_) { .Failed } else { .Passed }
+            r.commands[ix].error = error ?? ""
+        },
+        .TestEnd { at, error } => {
+            r.elapsed_us = at
+            let .Some(ix) = r.current else { return }
+            r.cases[ix].end_us = at
+            r.cases[ix].status = if error is .Some(_) { .Failed } else { .Passed }
+            r.cases[ix].error = error ?? ""
+        },
+        .Console { at, level, text, source } => {
+            if level == "error" { note(mut r, Note { what: "Error", text: text.clone(), failed: true }) }
+            r.output.push(Output { at_us: at, after: r.commands.len(), level, text, source })
+        },
+        .Request { at, method, url, status, duration_us, kind, error } => {
+            // Loading the page is part of a visit.
+            let failed = status >= 400 || !error.is_empty()
+            if kind != "document" || failed {
+                let end = if status > 0 { "$status" } else { error.clone() }
+                note(mut r, Note { what: method.clone(), text: r.short_url(url), end, failed })
+            }
+            r.calls.push(Call { at_us: at, after: r.commands.len(), method, url, status, duration_us, kind, error })
+        },
+        .Page { at: _, url, loaded } => {
+            let place = r.short_url(url)
+            if !loaded && !asked_for(r, place) { note(mut r, Note { what: "Opened", text: place }) }
+        },
+        .End { at, error } => {
+            r.elapsed_us = at
+            r.ended = true
+            r.error = error ?? ""
+        },
+    }
+}
+
+/// No more events will come. Whatever was running did not finish.
+pub fn Run.close(mut r: Run) {
+    for c in mut r.commands { if c.status is .Running { c.status = .Stopped; c.end_us = r.elapsed_us } }
+    for c in mut r.cases { if c.status is .Running { c.status = .Stopped; c.end_us = r.elapsed_us } }
+}
+
+/// The last picture of the commands from `from` up to `end`.
+pub fn Run.picture(r: Run, from: u64, end: u64) -> Option<trace.Snapshot> {
+    let i = if end < r.commands.len() { end } else { r.commands.len() }
+    while i > from {
+        i -= 1
+        if r.commands[i].after is .Some(s) { return .Some(s.clone()) }
+        if r.commands[i].before is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Find a test. `hint` is where it probably is.
+pub fn Run.place(r: Run, suite: str, title: str, hint: u64) -> Option<u64> {
+    let n = r.cases.len()
+    for i in 0..n {
+        let at = (hint + i) % n
+        if r.cases[at].title == title && r.cases[at].suite == suite { return .Some(at) }
+    }
+    .None
+}
+
+/// How long a test took, or has taken so far.
+pub fn Run.spent(r: Run, c: Case) -> u64 {
+    let end = if c.status is .Running { r.elapsed_us } else { c.end_us }
+    if end > c.start_us { end - c.start_us } else { 0 }
+}

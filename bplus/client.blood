@@ -1,0 +1,256 @@
+namespace bplus
+
+@derive(std.Show)
+pub struct Error {
+    pub message: str,
+}
+
+pub struct Client {
+    priv socket: http.WsConn,
+    priv sequence: u64,
+    priv target: str = "",
+    priv events: Vec<str>,
+    priv safari_session: str,
+    /// Ids of commands whose replies nobody reads.
+    priv ignored: Set<u64>,
+    /// An alert, confirm, prompt or beforeunload dialog is showing.
+    priv prompt: bool = false,
+    priv routes: Vec<Route>,
+    priv intercept: str = "",
+    /// Timing for checked clicks. Low-level input never uses this setting.
+    pub stability: Stability = .TwoFrames,
+    /// Events kept for take_events() before a command fails.
+    pub event_limit: u64 = 1024,
+    /// Deadline for one command.
+    pub command_timeout_ms: u64 = 15000,
+}
+
+/// Attach to an existing local WebDriver session. The session owner quits the browser.
+pub fn Client.attach(url: str, safari_session: str = "") -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    if !url.starts_with("ws://127.0.0.1:") {
+        fail Error { message: "expected a loopback WebDriver WebSocket URL" }
+    }
+    if !safari_session.is_empty() {
+        let session = http.parse_url(safari_session) ?? fail Error { message: "invalid Safari session" }
+        let socket = http.ws_parse_url(url) ?? fail Error { message: "invalid Safari socket" }
+        if session.host != "127.0.0.1" || !session.target.starts_with("/session/") || session.target != socket.target {
+            fail Error { message: "Safari endpoints must share a local session ID" }
+        }
+    }
+    provide { http.LiteralLookup } {
+        let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+        let socket = try { http.WsConn.connect(url, [], .None, config)? } catch {
+            http.WsConnError.Protocol(.BadUpgrade { status: 0, .. }) => firefox_socket(url)?,
+            e => fail Error { message: "WebSocket connect: $e" },
+        }
+        Client { socket: move socket, sequence: 0, events: [], safari_session: safari_session.clone(), ignored: [], routes: [] }
+    }
+}
+
+/// Like attach, but also registers the socket with `poller` under `token`, so an
+/// event loop can wait for browser messages next to its own descriptors.
+pub fn Client.attach_polled(url: str, mut poller: std.sys.Poller, token: u64) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    if !url.starts_with("ws://127.0.0.1:") {
+        fail Error { message: "expected a loopback WebDriver WebSocket URL" }
+    }
+    let socket = polled_socket(url, mut poller, token)?
+    Client { socket: move socket, sequence: 0, events: [], safari_session: "", ignored: [], routes: [] }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    http.WsConn.close(move c.socket, http.WsClose.normal(), 200)
+}
+
+pub fn Client.commands(c: Client) -> u64 { c.sequence }
+
+pub fn Client.take_events(mut c: Client) -> Vec<str> {
+    std.mem.take(mut c.events)
+}
+
+/// Whether a user prompt is showing. Needs userPromptOpened and
+/// userPromptClosed subscriptions.
+pub fn Client.prompt_open(c: Client) -> bool { c.prompt }
+
+priv fn request(id: u64, method: str, params: str) -> str {
+    let name = std.json.encode(method)
+    "{\"id\":$id,\"method\":$name,\"params\":$params}"
+}
+
+priv fn valid_params(params: str) -> bool {
+    let input = std.json.Cursor.new(params)
+    let .Some(doc) = input.next_doc() ?? return false else { return false }
+    let kind = doc.kind() ?? return false
+    kind == .Object && input.at_end()
+}
+
+// A single in-flight command makes every other response ID a protocol error.
+// Replies to posted and abandoned commands are filtered out before this.
+priv fn classify(raw: str, expected: u64) -> bool fails { Error, std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let kind = root.field("type")?.as_str()?
+    if kind == "event" {
+        let _ = root.field("method")?.as_str()?
+        return false
+    }
+    if kind == "error" {
+        let code = root.field("error")?.as_str()?
+        let detail = root.field("message")?.as_str()?
+        fail Error { message: "$code: $detail" }
+    }
+    if kind != "success" || root.field("id")?.as_u64()? != expected {
+        fail Error { message: "unexpected reply to command $expected" }
+    }
+    let _ = root.field("result")?
+    true
+}
+
+/// The method of an event message, or "" for replies.
+priv fn event_method(raw: str) -> str {
+    let root = std.json.Cursor.new(raw)
+    let kind = root.str_or("type", "") ?? ""
+    if kind != "event" { return "" }
+    root.str_or("method", "") ?? ""
+}
+
+/// Commands that run on the page cannot finish while a user prompt is open.
+priv fn waits_on_page(method: str) -> bool {
+    method.starts_with("script.") || method.starts_with("input.") ||
+        method == "browsingContext.navigate" || method == "browsingContext.reload" ||
+        method == "browsingContext.traverseHistory" || method == "browsingContext.locateNodes" ||
+        method == "browsingContext.captureScreenshot" || method == "browsingContext.print"
+}
+
+priv fn late_reply(mut c: Client, raw: str) -> bool {
+    let id = try { std.json.Cursor.new(raw).field("id")?.as_u64()? } catch {
+        std.json.Bad { .. } => return false,
+    }
+    c.ignored.remove(id)
+}
+
+/// The next text message, or None once `until` passes.
+priv fn next_message(mut c: Client, until: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    while std.sys.Clock.now() < until {
+        let event = try { c.socket.next_event(until)? } catch {
+            http.WsConnError.Transport(.Timeout {}) => return .None,
+            e => fail Error { message: "WebSocket read: $e" },
+        }
+        let .Some(item) = event else { fail Error { message: "WebSocket EOF" } }
+        match move item {
+            .Message(.Text(raw)) => return .Some(raw),
+            .Closed(reason) => fail Error { message: "WebSocket closed: $reason" },
+            .Message(.Binary(_)) => fail Error { message: "unexpected binary frame" },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn transmit(mut c: Client, method: str, params: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    if !valid_params(params) { fail Error { message: "$method: expected one JSON parameter object" } }
+    c.sequence += 1
+    let body = request(c.sequence, method, params)
+    let until = std.sys.Clock.now() + 15_000_000_000
+    try { c.socket.send_text(body, until)? } catch {
+        e => fail Error { message: "$method write: $e" },
+    }
+    c.sequence
+}
+
+/// Keep an event for take_events(), track dialogs and answer routed requests.
+/// True when the event opened a user prompt.
+priv fn absorb(mut c: Client, move raw: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let name = event_method(raw)
+    if name == "browsingContext.userPromptOpened" { c.prompt = true }
+    if name == "browsingContext.userPromptClosed" { c.prompt = false }
+    if name == "network.beforeRequestSent" && !c.intercept.is_empty() { resolve_blocked(mut c, raw)? }
+    if c.events.len() >= c.event_limit { fail Error { message: "drain BiDi events with take_events()" } }
+    let opened = name == "browsingContext.userPromptOpened"
+    c.events.push(move raw)
+    opened
+}
+
+/// Send a BiDi command with a JSON object as params. Returns the complete success envelope.
+pub fn Client.command(mut c: Client, method: str, params: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    if c.prompt && waits_on_page(method) {
+        fail Error { message: "$method: a user prompt is open" }
+    }
+    let id = transmit(mut c, method, params)?
+    let until = std.sys.Clock.now() + c.command_timeout_ms * 1_000_000
+    loop {
+        let .Some(raw) = next_message(mut c, until)? else {
+            let _ = c.ignored.insert(id)
+            fail Error { message: "$method: command deadline exceeded" }
+        }
+        if late_reply(mut c, raw) { continue }
+        let done = try { classify(raw, id)? } catch {
+            std.json.Bad { .. } => fail Error { message: "$method: invalid response" },
+            Error { message } => fail Error { message: "$method: $message" },
+        }
+        if done { return raw }
+        let opened = absorb(mut c, move raw)?
+        if opened && waits_on_page(method) {
+            let _ = c.ignored.insert(id)
+            fail Error { message: "$method: a user prompt opened" }
+        }
+    }
+}
+
+/// Send a command without waiting for its reply.
+pub fn Client.post(mut c: Client, method: str, params: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let id = transmit(mut c, method, params)?
+    let _ = c.ignored.insert(id)
+}
+
+/// Handle messages the browser has already sent: events are kept for
+/// take_events() and routed requests are answered. Returns after `quiet_ms`
+/// without a message, or after `max` messages.
+pub fn Client.pump(mut c: Client, quiet_ms: u64 = 1, max: u64 = 2000) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let count: u64 = 0
+    while count < max {
+        let until = std.sys.Clock.now() + quiet_ms * 1_000_000
+        let .Some(raw) = next_message(mut c, until)? else { break }
+        if late_reply(mut c, raw) || event_method(raw).is_empty() { continue }
+        let _ = absorb(mut c, move raw)?
+        count += 1
+    }
+    count
+}
+
+/// Subscriptions are session-wide. Collect interleaved events with take_events().
+pub fn Client.subscribe(mut c: Client, names: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let events = std.json.encode(names)
+    let raw = c.command("session.subscribe", "{\"events\":$events}")?
+    if !c.safari_session.is_empty() { return events }
+    try { std.json.Cursor.new(raw).field("result")?.field("subscription")?.as_str()? } catch {
+        std.json.Bad { .. } => fail Error { message: "missing subscription ID" },
+    }
+}
+
+pub fn Client.unsubscribe(mut c: Client, subscription: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    if !c.safari_session.is_empty() {
+        let _ = c.command("session.unsubscribe", "{\"events\":$subscription}")?
+        return
+    }
+    let id = std.json.encode(subscription)
+    let _ = c.command("session.unsubscribe", "{\"subscriptions\":[$id]}")?
+}

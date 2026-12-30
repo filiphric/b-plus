@@ -1,0 +1,125 @@
+namespace viewer
+
+priv fn snap(n: u64) -> Option<trace.Snapshot> {
+    .Some(trace.Snapshot { file: "$n.jpg", width: 1280, height: 720, url: "http://127.0.0.1:1/board/1", boxes: [trace.Box { x: 10.0, y: 20.0, w: 100.0, h: 30.0 }] })
+}
+
+/// A test that passes and one that fails.
+priv fn events() -> Vec<trace.Event> {
+    [
+        .Run {
+            version: 1, name: "demo", started_ms: 1_000, browser: "chrome", browser_version: "159.0.1.2",
+            base_url: "http://127.0.0.1:1/", width: 1280, height: 720,
+            tests: [trace.Planned { suite: "boards", title: "creates a board" }, trace.Planned { suite: "cards", title: "deletes a card" }],
+        },
+        .TestStart { at: 100_000, suite: "boards", title: "creates a board" },
+        .StepStart { at: 100_000, id: 1, kind: .Setup, name: "seed", message: "empty" },
+        .StepEnd { at: 200_000, id: 1, after: snap(1) },
+        .StepStart { at: 200_000, id: 2, kind: .Action, name: "visit", message: "/" },
+        .Page { at: 250_000, url: "http://127.0.0.1:1/" },
+        .Page { at: 280_000, url: "http://127.0.0.1:1/", loaded: true },
+        .StepEnd { at: 300_000, id: 2, before: snap(1), after: snap(2) },
+        .StepStart { at: 300_000, id: 3, kind: .Action, name: "click", message: "add", target: ".add" },
+        .Request { at: 310_000, method: "POST", url: "http://127.0.0.1:1/api/boards", status: 201, duration_us: 3_500, kind: "xhr" },
+        .Console { at: 320_000, level: "error", text: "Boom" },
+        .StepEnd { at: 400_000, id: 3, before: snap(2), after: snap(3), point: .Some(trace.Point { x: 60.0, y: 35.0 }) },
+        .StepStart { at: 400_000, id: 4, kind: .Assert, name: "check", message: "**board** is there", target: ".board" },
+        .StepEnd { at: 450_000, id: 4, after: snap(3) },
+        .TestEnd { at: 450_000 },
+        .TestStart { at: 450_000, suite: "cards", title: "deletes a card" },
+        .StepStart { at: 500_000, id: 5, kind: .Action, name: "click", message: "gone", target: ".gone" },
+        .StepEnd { at: 900_000, id: 5, error: .Some("no element matches .gone"), before: snap(4), after: snap(4) },
+        .TestEnd { at: 900_000, error: .Some("no element matches .gone") },
+        .End { at: 1_000_000 },
+    ]
+}
+
+/// The run after its first `count` events.
+priv fn sample(count: u64 = 100) -> Run {
+    let r = Run {}
+    let n: u64 = 0
+    for e in move events() {
+        if n < count { r.apply(move e) }
+        n += 1
+    }
+    r
+}
+
+/// The steps of a test and what stands between them.
+priv fn story(r: Run, case_ix: u64) -> str {
+    let got: Vec<str> = []
+    for e in r.cases[case_ix].entries {
+        match e {
+            .Command { ix } => got.push(r.commands[ix].name.clone()),
+            .Note { ix } => got.push("${r.notes[ix].what} ${r.notes[ix].text} ${r.notes[ix].end}".trim().clone()),
+        }
+    }
+    std.text.join(got, " | ")
+}
+
+test "a trace becomes tests and commands" {
+    let r = sample()
+    assert r.ended
+    assert r.cases.len() == 2
+    assert r.commands.len() == 5
+    assert r.totals() == Totals { passed: 1, failed: 1, pending: 0 }
+    assert r.cases[1].error == "no element matches .gone"
+    // Commands are numbered inside their test.
+    assert r.commands[3].number == 4
+    assert r.commands[4].number == 1
+    assert r.commands[4].status is .Failed
+    assert r.commands[2].point is .Some(_)
+}
+
+test "a test knows its own commands, pictures and time" {
+    let r = sample()
+    assert (r.cases[0].first, r.cases[0].commands) == (0, 4)
+    assert (r.cases[1].first, r.cases[1].commands) == (4, 1)
+    let (.Some(first), .Some(second)) = (r.picture(0, 4), r.picture(4, 5)) else { fail std.NotFound {} }
+    assert (first.file, second.file) == ("3.jpg", "4.jpg")
+    assert r.picture(4, 4) is .None
+    assert r.spent(r.cases[0]) == 350_000
+    assert r.place("cards", "deletes a card", 0) == .Some(1)
+    assert r.place("cards", "creates a board", 0) is .None
+}
+
+test "what the page did stands between the commands" {
+    let r = sample()
+    // The visit asked for its address, so that is no news.
+    assert story(r, 0) == "seed | visit | click | POST /api/boards 201 | Error Boom | check"
+    // The console and network lists know which command was running.
+    assert r.calls[0].after == 3
+    assert r.output[0].after == 3
+}
+
+test "a new address and a page that is missing are worth a note" {
+    let r = sample(9)
+    r.apply(.Page { at: 310_000, url: "http://127.0.0.1:1/board/2" })
+    r.apply(.Request { at: 311_000, method: "GET", url: "http://127.0.0.1:1/board/2", status: 200, kind: "document" })
+    r.apply(.Request { at: 312_000, method: "GET", url: "http://elsewhere.test/logo", error: "net::ERR_FAILED", kind: "document" })
+    assert story(r, 0) == "seed | visit | click | Opened /board/2 | GET http://elsewhere.test/logo net::ERR_FAILED"
+    assert r.notes[1].failed
+    assert r.calls.len() == 2
+}
+
+test "a run that was cut short shows how far it came" {
+    let r = sample(9)
+    assert r.spent(r.cases[0]) == 200_000
+    r.close()
+    assert !r.ended
+    assert r.commands.len() == 3
+    assert r.commands[2].status is .Stopped
+    assert r.cases[0].status is .Stopped
+    assert r.cases[1].status is .Pending
+    assert r.totals() == Totals { passed: 0, failed: 0, pending: 2 }
+    // Its last picture is the one after the visit.
+    let .Some(last) = r.picture(0, r.commands.len()) else { fail std.NotFound {} }
+    assert last.file == "2.jpg"
+}
+
+test "addresses lose what the run shares, and a data URL its contents" {
+    let run = Run { base_url: "http://127.0.0.1:3000/" }
+    assert run.short_url("http://127.0.0.1:3000/cart") == "/cart"
+    assert run.short_url("https://example.com/") == "https://example.com/"
+    assert run.short_url("data:text/html;charset=utf-8;base64,PCFkb2N0eXBl") == "data:text/html"
+}

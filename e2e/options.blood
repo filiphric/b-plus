@@ -1,0 +1,106 @@
+namespace e2e
+
+/// What `b-plus test` and the viewer ask the compiled tests to do.
+@derive(Copy)
+enum Command { List, Run, Trace, Quit }
+
+struct Options {
+    command: Command = .Run,
+    /// WebDriver server on this machine that starts the browser.
+    driver: str = "",
+    /// File with the capabilities of a new session.
+    caps: str = "",
+    /// Where relative URLs point, or "".
+    app: str = "",
+    /// Name of the run, shown by the viewer.
+    name: str = "tests",
+    /// Trace directory, or the directory of a run to close.
+    dir: str = "",
+    /// JSON file the results are written to, or "".
+    report: str = "",
+    /// Where screenshots of failed tests go.
+    output: str = "test-results",
+    test_timeout_ms: u64 = 30_000,
+    action_timeout_ms: u64 = 5000,
+    width: u64 = 1280,
+    height: u64 = 720,
+    /// Run the suites whose number modulo `shards` is `shard`.
+    shard: u64 = 0,
+    shards: u64 = 1,
+    /// Exact suite and test names, from the viewer.
+    suites: Vec<str> = [],
+    titles: Vec<str> = [],
+    /// Text that must occur in "suite > title", ignoring case: any one of
+    /// `filters`, and every one of `grep`.
+    filters: Vec<str> = [],
+    grep: Vec<str> = [],
+}
+
+const USAGE: str = "usage: tests --driver URL --caps FILE [--app URL] (--run | --list | --trace DIR | --quit DIR)"
+
+priv fn number(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// "1280x720" and "1/4" style pairs.
+priv fn pair(text: str, by: str) -> Option<(u64, u64)> {
+    let parts = text.split(by)
+    if parts.len() != 2 { return .None }
+    let .Some(a) = number(parts[0]) else { return .None }
+    let .Some(b) = number(parts[1]) else { return .None }
+    .Some((a, b))
+}
+
+fn parse(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        if name == "--list" || name == "--run" {
+            o.command = if name == "--list" { Command.List } else { Command.Run }
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { return .None }
+        let value = args[i + 1].clone()
+        match name {
+            "--trace" => { o.command = .Trace; o.dir = value },
+            "--quit" => { o.command = .Quit; o.dir = value },
+            "--driver" => { o.driver = value },
+            "--caps" => { o.caps = value },
+            "--app" => { o.app = value },
+            "--name" => { o.name = value },
+            "--report" => { o.report = value },
+            "--output" => { o.output = value },
+            "--timeout" => {
+                let .Some(n) = number(value) else { return .None }
+                o.test_timeout_ms = n
+            },
+            "--action-timeout" => {
+                let .Some(n) = number(value) else { return .None }
+                o.action_timeout_ms = n
+            },
+            "--viewport" => {
+                let .Some(size) = pair(value, "x") else { return .None }
+                o.width = size.0
+                o.height = size.1
+            },
+            "--shard" => {
+                let .Some(part) = pair(value, "/") else { return .None }
+                if part.1 == 0 || part.0 >= part.1 { return .None }
+                o.shard = part.0
+                o.shards = part.1
+            },
+            "--suite" => o.suites.push(value),
+            "--test" => o.titles.push(value),
+            "--filter" => o.filters.push(value),
+            "--grep" => o.grep.push(value),
+            _ => return .None,
+        }
+        i += 2
+    }
+    .Some(o)
+}

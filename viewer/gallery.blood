@@ -1,0 +1,46 @@
+namespace viewer
+
+@derive(Copy)
+pub struct Picture { pub id: ui.ImageId, pub w: u64, pub h: u64 }
+
+priv struct Frame { path: str, picture: Picture, used: u64 }
+
+/// Uploaded pictures, oldest use first out. One Retina page takes 14 MB.
+pub struct Gallery {
+    priv frames: Vec<Frame> = [],
+    priv clock: u64 = 0,
+    /// Stays on the stage while the next picture loads.
+    pub last: Option<Picture> = .None,
+}
+
+const GALLERY_SIZE: u64 = 8
+
+pub fn Gallery.find(g: Gallery, path: str) -> Option<Picture> {
+    for f in g.frames { if f.path == path { return .Some(f.picture) } }
+    .None
+}
+
+/// Load a picture unless it is there already. True when the stage changes.
+pub fn Gallery.show(mut g: Gallery, mut w: ui.Window, path: str) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    g.clock += 1
+    for f in mut g.frames {
+        if f.path != path { continue }
+        f.used = g.clock
+        let same = if g.last is .Some(l) { l.id == f.picture.id } else { false }
+        g.last = .Some(f.picture)
+        return !same
+    }
+    let bytes = std.sys.Fs.read(path) ?? return false
+    let img = image.decode(bytes, image.Caps.default()) ?? return false
+    let id = w.upload_image(img.pixels, img.w.to_u64(), img.h.to_u64())
+    let picture = Picture { id, w: img.w.to_u64(), h: img.h.to_u64() }
+    if g.frames.len() >= GALLERY_SIZE {
+        let oldest: u64 = 0
+        for i in 1..g.frames.len() { if g.frames[i].used < g.frames[oldest].used { oldest = i } }
+        w.release_image(g.frames[oldest].picture.id)
+        let _ = g.frames.swap_remove(oldest) ?? return false
+    }
+    g.frames.push(Frame { path: path.clone(), picture, used: g.clock })
+    g.last = .Some(picture)
+    true
+}

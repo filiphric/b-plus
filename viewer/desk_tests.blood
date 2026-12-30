@@ -1,0 +1,168 @@
+namespace viewer
+
+/// A runner in shell. It copies a recorded trace into place, and with a `wait`
+/// file beside it, it stays until it is killed.
+const RUNNER: str = r#"
+here=$(dirname "$0")
+case "$1" in
+  --list) cat "$here/tests.json" ;;
+  --quit) echo quit >>"$here/calls"; rm -f "$2/session" ;;
+  --trace)
+    echo "$*" | sed "s|$2|DIR|" >>"$here/calls"
+    if [ -f "$here/broken" ]; then echo 'no WebDriver at http://127.0.0.1:1' >&2; exit 1; fi
+    echo http://127.0.0.1:1/session/1 >"$2/session"
+    if [ -f "$here/wait" ]; then head -n 9 "$here/trace.jsonl" >"$2/trace.jsonl"; exec sleep 30; fi
+    cat "$here/trace.jsonl" >"$2/trace.jsonl"
+    rm "$2/session" ;;
+esac
+"#
+
+const LISTING: str = r#"{"name":"demo","tests":[{"suite":"boards","title":"creates a board"},{"suite":"cards","title":"deletes a card"}]}"#
+
+priv struct Bench { place: str, desk: Desk, state: State }
+
+priv fn bench(place: str) -> Bench needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, RunnerError } {
+    let script = std.path.join(place, "runner.sh")
+    std.sys.Fs.write(script, std.bytes.of_str(RUNNER))?
+    std.sys.Fs.write(std.path.join(place, "tests.json"), std.bytes.of_str(LISTING))?
+    record(place, 100)?
+    let runner: Vec<str> = ["/bin/sh", script]
+    let known = list_tests(runner)?
+    let state = State { name: known.name.clone(), plan: known.tests.clone() }
+    Bench { place: place.clone(), desk: Desk { runner, runs: std.path.join(place, "runs") }, state }
+}
+
+priv fn Bench.finish(move b: Bench) needs { std.sys.Process } {
+    let Bench { desk, state, .. } = move b
+    desk.close(state.dir)
+}
+
+priv fn Bench.calls(b: Bench) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(std.path.join(b.place, "calls")) ?? "" }
+
+/// Work until the run is where it should be.
+priv fn Bench.until(mut b: Bench, live: Live) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let give_up = std.sys.Clock.now() + 10_000_000_000
+    b.desk.work(mut b.state)
+    while b.state.live != live && std.sys.Clock.now() < give_up {
+        nap()
+        b.desk.work(mut b.state)
+    }
+    assert b.state.live == live
+}
+
+/// Let a process make progress.
+priv fn nap() needs { std.sys.Process } { let _ = std.sys.Process.run(std.sys.command("/usr/bin/true")) ?? return }
+
+test "a run is followed to its end" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.new()?
+        defer place.close_quiet()
+        let b = bench(place.path())?
+        defer Bench.finish(move b)
+        assert (b.state.name.clone(), b.state.plan.len()) == ("demo", 2)
+        b.state.asks.push(.Start(Scope { suites: ["boards", "cards"], title: "creates a board" }))
+        b.desk.work(mut b.state)
+        // The chosen test is there before the runner says anything.
+        assert b.state.run.cases.len() >= 1
+        b.until(.Idle)
+        assert b.state.run.ended
+        assert b.state.run.commands.len() == 5
+        // The window goes to the step that broke.
+        assert b.state.pinned == .Some(4)
+        assert b.state.history.len() == 1
+        assert b.state.problem.is_empty()
+        assert b.calls() == "--trace DIR --suite boards --suite cards --test creates a board\n"
+    }
+}
+
+test "stopping kills the runner and closes its browser" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.new()?
+        defer place.close_quiet()
+        let b = bench(place.path())?
+        defer Bench.finish(move b)
+        std.sys.Fs.write(place.join("wait")?, [])?
+        b.state.asks.push(.Start(Scope {}))
+        b.until(.Running)
+        b.state.asks.push(.Stop)
+        b.until(.Idle)
+        assert b.state.run.commands[2].status is .Stopped
+        assert b.state.history.len() == 1
+        assert !b.state.history[0].ended
+        // The helper that closes the browser runs on its own.
+        let session = std.path.join(b.state.dir, trace.SESSION)
+        let give_up = std.sys.Clock.now() + 10_000_000_000
+        while (std.sys.Fs.exists(session) ?? false) && std.sys.Clock.now() < give_up { nap() }
+        assert b.calls().contains("quit")
+    }
+}
+
+test "other tests start once the current ones are stopped" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.new()?
+        defer place.close_quiet()
+        let b = bench(place.path())?
+        defer Bench.finish(move b)
+        std.sys.Fs.write(place.join("wait")?, [])?
+        send(mut b.state, .Launch(Scope {}))
+        b.until(.Running)
+        std.sys.Fs.remove(place.join("wait")?)?
+        send(mut b.state, .Launch(Scope { suites: ["cards"] }))
+        assert b.state.next is .Some(_)
+        let give_up = std.sys.Clock.now() + 10_000_000_000
+        while b.state.next is .Some(_) && std.sys.Clock.now() < give_up { nap(); b.desk.work(mut b.state) }
+        b.until(.Idle)
+        assert b.state.scope == Scope { suites: ["cards"] }
+        assert b.state.run.ended
+        assert b.state.history.len() == 2
+    }
+}
+
+test "a runner that records nothing leaves its last words" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.new()?
+        defer place.close_quiet()
+        let b = bench(place.path())?
+        defer Bench.finish(move b)
+        std.sys.Fs.write(place.join("broken")?, [])?
+        b.state.asks.push(.Start(Scope {}))
+        b.until(.Idle)
+        assert b.state.problem == "no WebDriver at http://127.0.0.1:1"
+        assert b.state.history.is_empty()
+    }
+}
+
+test "a list scrolls to a row, but not away from what someone reads" {
+    let list: Option<ui.Rect> = .Some(ui.Rect.new(0.0, 100.0, 300.0, 200.0))
+    let row = ui.Rect.new(0.0, 290.0, 300.0, 30.0)
+    // It sticks out by 20 points and gets 40 more below it.
+    assert distance(list, .Some(row), 40.0, false) == 60.0
+    row.y = 500.0
+    assert distance(list, .Some(row), 40.0, false) == 0.0
+    assert distance(list, .Some(row), 40.0, true) == 270.0
+    row.y = 50.0
+    assert distance(list, .Some(row), 40.0, false) == 0.0
+    assert distance(list, .Some(row), 40.0, true) == -90.0
+    row.y = 180.0
+    assert distance(list, .Some(row), 40.0, true) == 0.0
+    assert distance(list, .None, 40.0, true) == 0.0
+}
+
+/// Why a runner's tests cannot be listed.
+priv fn refusal(runner: Vec<str>) -> str needs { std.sys.Process } {
+    try { let _ = list_tests(runner)?; "" } catch { RunnerError { message } => message.clone() }
+}
+
+test "a runner has to list its tests" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.new()?
+        defer place.close_quiet()
+        let b = bench(place.path())?
+        defer Bench.finish(move b)
+        std.sys.Fs.write(place.join("tests.json")?, std.bytes.of_str("not a list"))?
+        assert refusal(b.desk.runner).contains("printed no test list")
+        std.sys.Fs.write(place.join("tests.json")?, std.bytes.of_str(r#"{"name":"demo","tests":[]}"#))?
+        assert refusal(b.desk.runner).contains("has no tests")
+        assert refusal([place.join("missing")?]).contains("cannot start")
+    }
+}

@@ -1,0 +1,187 @@
+namespace viewer
+
+const CAPTION_H: f32 = 32.0
+/// The least the lists under the page get.
+const LISTS_H: f32 = 118.0
+
+/// The page as the browser showed it, scaled to the room there is, with the
+/// step it belongs to and what came over the wire below.
+priv fn stage(mut v: ui.View<Msg>, s: State, w: f32, h: f32) {
+    let scene = s.scene()
+    let room_w = w - 24.0
+    let below = 14.0 + CAPTION_H + if s.lists { 18.0 + LISTS_H } else { 16.0 }
+    let page_w = if s.run.width > 0 { s.run.width.to_f32() } else { 1280.0 }
+    let page_h = if s.run.height > 0 { s.run.height.to_f32() } else { 800.0 }
+    let scale = fit_scale(page_w, page_h, room_w, h - TOP - below)
+    v.col("stage", ui.Box { w: fixed(w), h: .Fill, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        address(mut v, s, scene, room_w)
+        if scene is .None && !stepped(s) {
+            // Nothing to look at, so there is nothing to say about it.
+            blank(mut v, s, room_w, h - TOP - 16.0)
+            return
+        }
+        v.row("page", ui.Box { justify: .Center }) { mut v =>
+            if scene is .Some(x) { page(mut v, s, x, Fit { w: page_w * scale, h: page_h * scale, scale }) }
+            else { blank(mut v, s, page_w * scale, page_h * scale) }
+        }
+        v.spacer("gap", .Fill, fixed(14.0))
+        caption(mut v, s, scene, room_w)
+        if s.lists {
+            v.spacer("rest", .Fill, fixed(18.0))
+            lists(mut v, s, room_w)
+        }
+    }
+}
+
+/// Whether the test the window shows got to its first step.
+priv fn stepped(s: State) -> bool { if s.case() is .Some(ix) { s.run.cases[ix].commands > 0 } else { false } }
+
+pub fn fit_scale(w: f32, h: f32, room_w: f32, room_h: f32) -> f32 { (room_w / w).min(room_h / h).min(1.0).max(0.05) }
+
+/// Where the page is, in the middle of the title bar.
+priv fn address(mut v: ui.View<Msg>, s: State, scene: Option<Scene>, w: f32) {
+    let words = ink(mut v, SOFT, sans(12.0))
+    let quiet = ink(mut v, QUIET, digits(12.0))
+    let size = "${s.run.width} × ${s.run.height}"
+    v.row("address", ui.Box { h: fixed(TOP), justify: .Center }) { mut v =>
+        let .Some(x) = scene else { return }
+        let url = if x.shot.url.starts_with("data:") { s.run.short_url(x.shot.url) } else { x.shot.url.replace("http://", "").replace("https://", "") }
+        v.row("bar", ui.Box { w: .Hug, h: fixed(32.0), align: .Center, gap: 10.0 }) { mut v =>
+            v.text("url", fit(mut v, url, sans(12.0), w - 200.0), words)
+            v.text("size", size, quiet)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Fit { w: f32, h: f32, scale: f32 }
+
+priv fn page(mut v: ui.View<Msg>, s: State, x: Scene, f: Fit) {
+    let sheet = v.style(ui.Style { bg: .Some(rgb(PIT)), radius: 10.0, clip_children: true })
+    let ring = v.style(ui.Style { border: .Some(tint(WHITE, 0.1)), border_w: 1.0, radius: 10.0 })
+    v.stack("sheet", ui.Box { style: sheet, w: fixed(f.w), h: fixed(f.h) }) { mut v =>
+        // The previous picture stays until this one is decoded.
+        let found = s.gallery.find(std.path.join(s.dir, x.shot.file))
+        let picture = if found is .Some(_) { found } else { s.gallery.last }
+        if picture is .Some(p) { v.image("shot", ui.Size { w: f.w, h: f.h }, p.id) }
+        if s.marks && x.command is .Some(ix) {
+            // A click aims before and shows its result after.
+            let point = s.run.commands[ix].point
+            if point is .None || x.before || !x.sides { v.row("marks", ui.Box { h: .Fill }) { mut v => marks(mut v, x.shot, point, f) } }
+        }
+        v.rect("ring", ui.Box { style: ring, h: .Fill })
+    }
+}
+
+/// Corners around the step's elements and a crosshair where it pressed.
+priv fn marks(mut v: ui.View<Msg>, shot: trace.Snapshot, point: Option<trace.Point>, f: Fit) {
+    let red = rgb(RED)
+    if point is .Some(p) {
+        let (x, y) = ((p.x.to_f32() * f.scale).round(), (p.y.to_f32() * f.scale).round())
+        block(mut v, x - 0.5, 0.0, 1.0, f.h, tint(RED, 0.5))
+        block(mut v, 0.0, y - 0.5, f.w, 1.0, tint(RED, 0.5))
+        plus(mut v, x, y, 9.0, 5.0, rgb(WHITE))
+        plus(mut v, x, y, 7.5, 2.6, red)
+    }
+    for i in 0..shot.boxes.len() {
+        if i == 60 { break }
+        let b = shot.boxes[i]
+        let l = (b.x.to_f32() * f.scale).round() - 3.0
+        let t = (b.y.to_f32() * f.scale).round() - 3.0
+        let r = ((b.x + b.w).to_f32() * f.scale).round() + 3.0
+        let d = ((b.y + b.h).to_f32() * f.scale).round() + 3.0
+        if r - l <= 6.0 || d - t <= 6.0 { continue }
+        let n = 9.0f32.min((r - l) / 3.0).min((d - t) / 3.0)
+        for (x, y, dx, dy) in [(l, t, n, n), (r, t, 0.0 - n, n), (l, d, n, 0.0 - n), (r, d, 0.0 - n, 0.0 - n)] {
+            block(mut v, if dx > 0.0 { x } else { x + dx }, if dy > 0.0 { y } else { y - 2.0 }, n, 2.0, red)
+            block(mut v, if dx > 0.0 { x } else { x - 2.0 }, if dy > 0.0 { y } else { y + dy }, 2.0, n, red)
+        }
+    }
+}
+
+priv fn block(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: color })
+}
+
+priv fn plus(mut v: ui.View<Msg>, x: f32, y: f32, arm: f32, thick: f32, color: ui.Color) {
+    block(mut v, x - arm, y - thick / 2.0, arm * 2.0, thick, color)
+    block(mut v, x - thick / 2.0, y - arm, thick, arm * 2.0, color)
+}
+
+/// What the page would show if there was one.
+priv fn blank(mut v: ui.View<Msg>, s: State, w: f32, h: f32) {
+    let frame = v.style(ui.Style { border: .Some(rgb(LINE)), border_w: 1.0, radius: 10.0 })
+    let head = ink(mut v, TEXT, semibold(18.0))
+    let quiet = ink(mut v, QUIET, sans(13.0))
+    let words = blank_words(s)
+    v.col("blank", ui.Box { style: frame, w: fixed(w), h: fixed(h), align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        for (x, y) in [(14.0f32, 14.0f32), (w - 14.0, 14.0), (14.0, h - 14.0), (w - 14.0, h - 14.0)] { plus(mut v, x, y, 4.0, 1.0, rgb(FAINT)) }
+        if !s.problem.is_empty() {
+            cell(mut v, "how", .Failed, 28.0)
+            v.text("head", "The runner stopped", head)
+            v.row("words", ui.Box { w: fixed(w * 0.8), justify: .Center }) { mut v => passage(mut v, "t", s.problem, w * 0.8, SOFT) }
+            return
+        }
+        if s.busy() { cell(mut v, "how", .Running, 28.0) } else {
+            v.row("logo", ui.Box { w: .Hug, h: .Hug, pad: inset(0.0, 0.0, 0.0, 8.0) }) { mut v => mark(mut v, "mark", 56.0) }
+        }
+        v.text("head", words.0, head)
+        if !words.1.is_empty() { v.text("words", words.1, quiet) }
+    }
+}
+
+priv fn blank_words(s: State) -> (str, str) {
+    if s.live is .Stopping { return ("Stopping", "") }
+    if s.live is .Starting { return ("Starting the browser", "") }
+    if s.busy() { return (if stepped(s) { "Waiting for the first picture" } else { "Waiting for its turn" }, "") }
+    if s.case() is .Some(ix) {
+        if stepped(s) { return ("No pictures", "") }
+        return if s.run.cases[ix].status is .Pending { ("The run ended before this test", "") } else { ("No pictures", "This test did not get to its first step.") }
+    }
+    if !s.run.cases.is_empty() { return ("Not part of this run", "Run it to see what it does.") }
+    if !s.plan.is_empty() { return ("${plural(s.plan.len(), "test")}, ready to run", "Press R, or point at a test to run only that one.") }
+    if s.history.is_empty() { ("Nothing recorded yet", "") } else { ("Choose a run", "") }
+}
+
+/// The step in the picture, its two sides and its neighbors.
+priv fn caption(mut v: ui.View<Msg>, s: State, scene: Option<Scene>, w: f32) {
+    let quiet = ink(mut v, QUIET, sans(13.0))
+    v.row("caption", ui.Box { h: fixed(CAPTION_H), align: .Center, gap: 14.0 }) { mut v =>
+        let .Some(x) = scene else { return }
+        if x.command is .Some(ix) {
+            if x.sides { sides(mut v, x.before) }
+            let room = w - 190.0 - if x.sides { 164.0 } else { 0.0 }
+            let c = s.run.commands[ix]
+            v.row("what", ui.Box { gap: 10.0 }) { mut v =>
+                // The pulse reaches into other tests.
+                if s.case() != .Some(c.case_ix) {
+                    let name = fit(mut v, s.run.cases[c.case_ix].title, sans(13.0), room * 0.5)
+                    room -= v.measure_text(name, sans(13.0)) + 10.0
+                    v.text("test", name, quiet)
+                }
+                one_line(mut v, "t", wording(c), Tones {}, room)
+            }
+        } else if s.following() && !s.run.commands.is_empty() {
+            let c = s.run.commands[s.run.commands.len() - 1]
+            v.row("what", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                beacon(mut v, "now", 8.0)
+                one_line(mut v, "t", wording(c), Tones {}, w - 220.0)
+            }
+        } else { v.row("what", ui.Box {}) { mut v => v.text("t", "After the last step", quiet) } }
+        neighbors(mut v, s, x.command)
+    }
+}
+
+/// Which step this is, with a way to the next one and to the one before.
+priv fn neighbors(mut v: ui.View<Msg>, s: State, command: Option<u64>) {
+    let words = ink(mut v, QUIET, digits(12.0))
+    let .Some(at) = s.case() else { return }
+    let text = if command is .Some(ix) { "${s.run.commands[ix].number} of ${s.run.cases[s.run.commands[ix].case_ix].commands}" } else { plural(s.run.cases[at].commands, "step") }
+    v.row("steps", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 2.0 }) { mut v =>
+        round(mut v, "back", "Previous step", .Back, 26.0, false, .Walk(-1))
+        v.row("n", ui.Box { w: .Hug, min_w: 56.0, justify: .Center }) { mut v => v.text("t", text, words) }
+        round(mut v, "next", "Next step", .Next, 26.0, false, .Walk(1))
+        round(mut v, "marks", "Marks on the page", .Marks, 26.0, s.marks, .Marks)
+        if s.pinned is .Some(_) { round(mut v, "close", "Let go of this step", .Close, 26.0, false, .Unpin) }
+    }
+}

@@ -1,0 +1,326 @@
+namespace bpcli
+
+// Cookies, web storage and Playwright-compatible storage state files.
+
+priv struct Cookie {
+    name: str,
+    value: str,
+    domain: str,
+    path: str,
+    /// Seconds since the epoch, or -1 for a session cookie.
+    expires: i64,
+    http_only: bool,
+    secure: bool,
+    same_site: str,
+}
+
+priv fn capitalized(word: str) -> str {
+    if word == "strict" { return "Strict" }
+    if word == "lax" { return "Lax" }
+    if word == "none" { return "None" }
+    "Lax"
+}
+
+priv fn parse_cookies(raw: str) -> Vec<Cookie> fails { std.json.Bad } {
+    let out: Vec<Cookie> = []
+    let list = std.json.Cursor.new(raw).field("result")?.field("cookies")?
+    while list.next_elem()? is .Some(c) {
+        let value = c.field("value")?
+        out.push(Cookie {
+            name: c.field("name")?.as_str()?,
+            value: value.str_or("value", "")?,
+            domain: c.str_or("domain", "")?,
+            path: c.str_or("path", "/")?,
+            expires: c.opt_i64("expiry")? ?? -1,
+            http_only: c.bool_or("httpOnly", false)?,
+            secure: c.bool_or("secure", false)?,
+            same_site: capitalized(c.str_or("sameSite", "lax")?),
+        })
+    }
+    out
+}
+
+priv fn all_cookies(mut page: bplus.Client) -> Vec<Cookie> needs { Driving } fails { bplus.Error, Failure } {
+    let raw = page.command("storage.getCookies", "{}")?
+    try { parse_cookies(raw)? } catch { std.json.Bad { .. } => fail Failure { message: "invalid cookie reply" } }
+}
+
+priv fn set_cookie(mut page: bplus.Client, c: Cookie) needs { Driving } fails { bplus.Error } {
+    let fields: Vec<str> = []
+    fields.push("\"name\":${std.json.encode(c.name)}")
+    fields.push("\"value\":{\"type\":\"string\",\"value\":${std.json.encode(c.value)}}")
+    fields.push("\"domain\":${std.json.encode(c.domain)}")
+    fields.push("\"path\":${std.json.encode(c.path)}")
+    fields.push("\"httpOnly\":${c.http_only}")
+    fields.push("\"secure\":${c.secure}")
+    fields.push("\"sameSite\":${std.json.encode(std.text.ascii_lower_str(c.same_site))}")
+    if c.expires >= 0 { fields.push("\"expiry\":${c.expires}") }
+    let _ = page.command("storage.setCookie", "{\"cookie\":{${std.text.join(fields, ",")}}}")?
+}
+
+priv fn short_cookie(c: Cookie) -> str {
+    "${c.name}=${c.value} (domain: ${c.domain}, path: ${c.path})"
+}
+
+priv fn cookie_json(c: Cookie) -> str {
+    let name = std.json.encode(c.name)
+    let value = std.json.encode(c.value)
+    let domain = std.json.encode(c.domain)
+    let path = std.json.encode(c.path)
+    let same = std.json.encode(c.same_site)
+    "{\"name\":$name,\"value\":$value,\"domain\":$domain,\"path\":$path,\"expires\":${c.expires},\"httpOnly\":${c.http_only},\"secure\":${c.secure},\"sameSite\":$same}"
+}
+
+/// {"origin":..,"localStorage":[{name,value}]} for the current page, or "".
+priv fn origin_state(mut page: bplus.Client) -> str needs { Driving } {
+    let atom = "() => location.origin === 'null' ? '' : JSON.stringify({origin: location.origin, localStorage: Object.entries(localStorage).map(([name, value]) => ({name, value}))})"
+    eval_text(mut page, atom) ?? ""
+}
+
+priv fn save_state(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    let cookies: Vec<str> = []
+    for c in all_cookies(mut page)? { cookies.push(cookie_json(c)) }
+    let origins: Vec<str> = []
+    let seen: Vec<str> = []
+    for context in s.tabs {
+        page.select(context)
+        let state = origin_state(mut page)
+        if state.is_empty() { continue }
+        let origin = std.json.Cursor.new(state).str_or("origin", "") ?? ""
+        if seen.contains(origin.clone()) { continue }
+        seen.push(origin)
+        origins.push(state)
+    }
+    page.select(s.current)
+    let body = "{\"cookies\":[${std.text.join(cookies, ",")}],\"origins\":[${std.text.join(origins, ",")}]}"
+    let pretty = try { std.json.format_pretty(body)? } catch { std.json.Bad { .. } => body.clone() }
+    let path = if inv.args.is_empty() {
+        artifact(inv.cwd, "storage-state-${stamp()}.json")?
+    } else {
+        resolve_path(inv.cwd, inv.arg(0))
+    }
+    write_file(path, std.bytes.of_str(pretty))?
+    r.answer("- [Storage state](${shown_path(inv.cwd, path)})")
+}
+
+priv struct Item {
+    name: str,
+    value: str,
+}
+
+priv struct Origin {
+    origin: str,
+    items: Vec<Item>,
+}
+
+priv struct State {
+    cookies: Vec<Cookie>,
+    origins: Vec<Origin>,
+}
+
+priv fn parse_state(text: str) -> State fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let cookies: Vec<Cookie> = []
+    if root.opt_field("cookies")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(c) {
+            cookies.push(Cookie {
+                name: c.field("name")?.as_str()?,
+                value: c.field("value")?.as_str()?,
+                domain: c.field("domain")?.as_str()?,
+                path: c.str_or("path", "/")?,
+                expires: state_expiry(c)?,
+                http_only: c.bool_or("httpOnly", false)?,
+                secure: c.bool_or("secure", false)?,
+                same_site: c.str_or("sameSite", "Lax")?,
+            })
+        }
+    }
+    let origins: Vec<Origin> = []
+    if root.opt_field("origins")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(o) {
+            let items: Vec<Item> = []
+            if o.opt_field("localStorage")? is .Some(found_entries) {
+                let entries = found_entries
+                while entries.next_elem()? is .Some(e) {
+                    items.push(Item { name: e.field("name")?.as_str()?, value: e.field("value")?.as_str()? })
+                }
+            }
+            origins.push(Origin { origin: o.field("origin")?.as_str()?, items })
+        }
+    }
+    State { cookies, origins }
+}
+
+// Playwright writes fractional seconds here.
+priv fn state_expiry(cookie: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    if cookie.opt_f64("expires")? is .Some(e) { return e.to_i64() }
+    -1
+}
+
+priv fn fill_storage(mut page: bplus.Client, o: Origin) needs { Driving } fails { bplus.Error } {
+    let pairs: Vec<str> = []
+    for item in o.items { pairs.push("[${std.json.encode(item.name)},${std.json.encode(item.value)}]") }
+    let list = "[${std.text.join(pairs, ",")}]"
+    let _ = page.call_function("data => { for (const [k, v] of JSON.parse(data)) localStorage.setItem(k, v); }", string_arguments([list]))?
+}
+
+/// Set an origin's localStorage, on a blank page served in its place when no
+/// tab has it open.
+priv fn load_origin(mut page: bplus.Client, mut s: Session, o: Origin) needs { Driving } fails { bplus.Error, Failure } {
+    for context in s.tabs {
+        page.select(context)
+        let open = eval_text(mut page, "() => location.origin") ?? ""
+        if open == o.origin {
+            fill_storage(mut page, o)?
+            return
+        }
+    }
+    let current = s.current.clone()
+    let address = "${o.origin}/__b-plus_state__"
+    page.route(bplus.Route {
+        pattern: address.clone(), body: "<!doctype html>", content_type: "text/html", fulfill: true,
+        headers: [], remove_headers: [],
+    })?
+    new_tab(mut page, mut s)?
+    let result = try {
+        page.navigate(address)?
+        fill_storage(mut page, o)?
+        ""
+    } catch {
+        bplus.Error { message } => message,
+    }
+    let _ = page.command("browsingContext.close", "{\"context\":${std.json.encode(s.current)}}")?
+    catch_up(mut page, mut s)?
+    let closed = s.current.clone()
+    s.tabs.retain { t => t != closed }
+    s.current = current
+    page.select(s.current)
+    let _ = page.unroute(address)?
+    if !result.is_empty() { fail Failure { message: "cannot set localStorage for ${o.origin}: $result" } }
+}
+
+priv fn load_state(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    let path = resolve_path(inv.cwd, inv.arg(0))
+    let text = read_file(path)?
+    let state = try { parse_state(text)? } catch {
+        std.json.Bad { .. } => fail Failure { message: "$path is not a storage state file" },
+    }
+    for c in state.cookies { set_cookie(mut page, c)? }
+    for o in state.origins { load_origin(mut page, mut s, o)? }
+    r.answer("Loaded ${state.cookies.len()} cookies and storage for ${state.origins.len()} origins from ${shown_path(inv.cwd, path)}")
+}
+
+priv fn find_cookie(mut page: bplus.Client, name: str) -> Option<Cookie> needs { Driving } fails { bplus.Error, Failure } {
+    for c in all_cookies(mut page)? {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn new_cookie(mut page: bplus.Client, mut s: Session, inv: Invocation) -> Cookie needs { Driving } fails { bplus.Error, Failure } {
+    let domain = inv.value("domain") ?? ""
+    if domain.is_empty() {
+        use_tab(mut page, mut s)?
+        domain = eval_text(mut page, "() => location.hostname")?
+        if domain.is_empty() { fail Failure { message: "the page has no host name: pass --domain" } }
+    }
+    let expires: i64 = -1
+    if inv.value("expires") is .Some(e) {
+        expires = try { std.num.parse_i64(e)? } catch {
+            std.Malformed { .. } => fail Failure { message: "--expires takes seconds since 1970" },
+            std.Overflow { .. } => fail Failure { message: "--expires is out of range" },
+        }
+    }
+    Cookie {
+        name: inv.arg(0),
+        value: inv.arg(1),
+        domain,
+        path: inv.value("path") ?? "/",
+        expires,
+        http_only: inv.flag("httpOnly"),
+        secure: inv.flag("secure"),
+        same_site: inv.value("sameSite") ?? "Lax",
+    }
+}
+
+pub fn storage_command(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    if inv.command == "state-save" {
+        save_state(mut page, mut s, inv, mut r)?
+    } else if inv.command == "state-load" {
+        load_state(mut page, mut s, inv, mut r)?
+    } else if inv.command == "cookie-list" {
+        let domain = inv.value("domain") ?? ""
+        let path = inv.value("path") ?? ""
+        let lines: Vec<str> = []
+        for c in all_cookies(mut page)? {
+            if !domain.is_empty() && !c.domain.contains(domain) { continue }
+            if !path.is_empty() && !c.path.starts_with(path) { continue }
+            lines.push(short_cookie(c))
+        }
+        r.answer(if lines.is_empty() { "No cookies found." } else { std.text.join(lines, "\n") })
+    } else if inv.command == "cookie-get" {
+        let name = inv.arg(0)
+        match find_cookie(mut page, name)? {
+            .Some(c) => r.answer("${short_cookie(c)}\nhttpOnly: ${c.http_only}, secure: ${c.secure}, sameSite: ${c.same_site}, expires: ${c.expires}"),
+            .None => r.answer("Cookie \"$name\" not found."),
+        }
+    } else if inv.command == "cookie-set" {
+        let cookie = new_cookie(mut page, mut s, inv)?
+        set_cookie(mut page, cookie)?
+        r.answer("Cookie set: ${short_cookie(cookie)}")
+    } else if inv.command == "cookie-delete" {
+        let name = inv.arg(0)
+        let _ = page.command("storage.deleteCookies", "{\"filter\":{\"name\":${std.json.encode(name)}}}")?
+        r.answer("Cookie \"$name\" deleted.")
+    } else {
+        let _ = page.command("storage.deleteCookies", "{}")?
+        r.answer("All cookies deleted.")
+    }
+    page.select(s.current)
+}
+
+pub fn web_storage_command(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    let parts = std.text.splitn(inv.command, "-", 2)
+    let kind = if parts[0] == "localstorage" { "localStorage" } else { "sessionStorage" }
+    let action = parts[1].clone()
+    let atom = r#"
+        (kind, action, key, value) => {
+          const store = window[kind];
+          if (action === 'list') return Object.entries(store).map(([k, v]) => k + '=' + v).join('\n');
+          if (action === 'get') return store.getItem(key) === null ? '0' : '1' + store.getItem(key);
+          if (action === 'set') store.setItem(key, value);
+          else if (action === 'delete') store.removeItem(key);
+          else store.clear();
+          return '';
+        }
+        "#
+    let key = inv.arg(0)
+    let out = eval_text(mut page, atom, string_arguments([kind.clone(), action.clone(), key.clone(), inv.arg(1)]))?
+    if action == "list" {
+        r.answer(if out.is_empty() { "No $kind entries." } else { out })
+    } else if action == "get" {
+        if out.starts_with("1") {
+            let value: str = out[1..out.len()].clone()
+            r.answer("$key=$value")
+        } else {
+            r.answer("$kind has no key \"$key\".")
+        }
+    } else if action == "set" {
+        r.answer("$kind[\"$key\"] set.")
+    } else if action == "delete" {
+        r.answer("$kind[\"$key\"] deleted.")
+    } else {
+        r.answer("$kind cleared.")
+    }
+}

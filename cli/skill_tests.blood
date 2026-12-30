@@ -1,0 +1,103 @@
+namespace bpcli
+
+// The agent skill in skills/b-plus shows commands and methods. These tests keep
+// them real: add a command or a method and they ask for it in the skill.
+
+priv const SKILL_FILES: [str; 4] = ["SKILL.md", "references/cli.md", "references/testing.md", "references/window.md"]
+
+/// Tests run at the workspace root or in cli/.
+priv fn repo_file(path: str) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("skills") ?? false { path.clone() } else { "../$path" }
+}
+
+/// A line split as `sh` would: quotes group words, a `#` starting a word begins a
+/// comment.
+priv fn shell_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: Vec<u8> = []
+    let quote: u8 = 0
+    let started = false
+    for b in std.bytes.of_str(line) {
+        if quote != 0 {
+            if b == quote { quote = 0 } else { word.push(b) }
+        } else if b == '"' || b == '\'' {
+            quote = b
+            started = true
+        } else if b == ' ' {
+            if started { out.push(std.text.from_utf8_lossy(word.view_of())) }
+            word = []
+            started = false
+        } else if b == '#' && !started {
+            break
+        } else {
+            word.push(b)
+            started = true
+        }
+    }
+    if started { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    out
+}
+
+/// The b-plus commands a Markdown file shows: lines of its bash blocks and code
+/// spans in its text, without the name of the program.
+priv fn shown_commands(markdown: str) -> Vec<Vec<str>> {
+    let found: Vec<str> = []
+    let shell = false
+    for line in markdown.lines() {
+        if line.trim().starts_with("```") {
+            shell = line.trim() == "```bash"
+        } else if shell {
+            found.push(line.trim().clone())
+        } else {
+            let parts = line.split("`")
+            for i in 0..parts.len() { if i % 2 == 1 { found.push(parts[i].clone()) } }
+        }
+    }
+    let out: Vec<Vec<str>> = []
+    for command in found {
+        let words = shell_words(command)
+        let start: u64 = 0
+        while start < words.len() && words[start].contains("=") { start += 1 }
+        if start < words.len() && words[start] == "b-plus" { out.push(words.view_of()[start + 1..].to_vec()) }
+    }
+    out
+}
+
+test "the agent skill shows only commands that parse, and every command" {
+    provide { std.sys.Host } {
+        let shown: Set<str> = []
+        for file in SKILL_FILES {
+            for argv in shown_commands(std.sys.Fs.read_text(repo_file("skills/b-plus/$file"))?) {
+                let line = std.text.join(argv, " ")
+                let problem = try {
+                    let inv = parse(argv)?
+                    // `b-plus --version`, and placeholders such as `<command> --help`.
+                    if !inv.command.is_empty() && !inv.command.starts_with("<") {
+                        validate(inv)?
+                        let _ = shown.insert(inv.command)
+                    }
+                    ""
+                } catch { Failure { message } => message }
+                if !problem.is_empty() { std.test.fail_msg("$file shows `b-plus $line`: $problem") }
+            }
+        }
+        for c in commands() {
+            if !shown.contains(c.name) { std.test.fail_msg("the skill does not show b-plus ${c.name}") }
+        }
+    }
+}
+
+test "the agent skill lists every method of a test's page" {
+    provide { std.sys.Host } {
+        let guide = std.sys.Fs.read_text(repo_file("skills/b-plus/references/testing.md"))?
+        for file in ["e2e/page.blood", "e2e/expect.blood"] {
+            for line in std.sys.Fs.read_text(repo_file(file))?.lines() {
+                if !line.starts_with("pub fn Page.") { continue }
+                let declared = std.text.replace(line, "pub fn Page.", "")
+                let name: str = ""
+                name.push(declared.split("(")[0])
+                if !guide.contains("`$name(") { std.test.fail_msg("testing.md does not list page.$name") }
+            }
+        }
+    }
+}

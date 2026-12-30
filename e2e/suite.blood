@@ -1,0 +1,272 @@
+namespace e2e
+
+/// The effects a suite function needs:
+/// `fn todos(mut t: e2e.Suite) needs { e2e.Test }`.
+pub bundle Test = {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots,
+}
+
+@derive(Copy)
+enum Flag { Normal, Only, Skip }
+
+struct Entry { suite: str, title: str, flag: Flag, group: u64 }
+
+@derive(Copy)
+priv enum Mode { Collect, Run }
+
+/// Declares tests. Each one runs in a new tab with its own cookies and storage.
+pub struct Suite {
+    priv mode: Mode,
+    priv options: Options,
+    /// Name and number of the group being declared.
+    priv name: str = "",
+    priv group: u64 = 0,
+    /// Position of the next declaration.
+    priv next: u64 = 0,
+    priv entries: Vec<Entry> = [],
+    priv chosen: Set<u64>,
+    priv client: Option<bplus.Client> = .None,
+    priv recorder: Option<recorder.Recorder> = .None,
+    priv results: Vec<Outcome> = [],
+}
+
+/// Start a group. The generated runner calls this with each suite's name.
+pub fn Suite.suite(mut t: Suite, name: str) {
+    t.name = name.clone()
+    t.group += 1
+}
+
+/// A test. `page` waits for elements on its own; a failed command or assertion
+/// ends the test:
+///
+///     t.test("adds a todo") { page => try {
+///         page.goto("/")?
+///         page.click("text=Add")?
+///     } }
+pub fn Suite.test(mut t: Suite, title: str, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    t.declare(title, .Normal, body)
+}
+
+/// While any test is declared with `only`, only those run.
+pub fn Suite.only(mut t: Suite, title: str, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    t.declare(title, .Only, body)
+}
+
+/// A test that is listed and reported, but not run.
+pub fn Suite.skip(mut t: Suite, title: str, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    t.declare(title, .Skip, body)
+}
+
+priv fn Suite.declare(mut t: Suite, title: str, flag: Flag, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    let position = t.next
+    t.next += 1
+    match t.mode {
+        .Collect => t.entries.push(Entry { suite: t.name.clone(), title: title.clone(), flag, group: t.group }),
+        .Run => {
+            if !t.chosen.contains(position) { return }
+            if flag is .Skip {
+                let outcome = Outcome { suite: t.name.clone(), title: title.clone(), status: "skipped" }
+                t.report(move outcome)
+                return
+            }
+            t.execute(title, body)
+        },
+    }
+}
+
+priv fn Suite.execute(mut t: Suite, title: str, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    let outcome = Outcome { suite: t.name.clone(), title: title.clone(), status: "passed" }
+    let start = std.sys.Clock.now()
+    match move t.client.take() {
+        .None => {
+            outcome.status = "failed"
+            outcome.error = "the connection to the browser was lost"
+        },
+        .Some(client) => {
+            let page = Page.new(move client, t.options, start, t.recorder.take())
+            run_test(mut page, t.options, mut outcome, body)
+            let (bidi, recorder) = page.release()
+            t.hold(move bidi)
+            t.recorder = move recorder
+        },
+    }
+    outcome.ms = (std.sys.Clock.now() - start) / 1_000_000
+    t.report(move outcome)
+}
+
+priv fn run_test(mut page: Page, o: Options, mut outcome: Outcome, body: (mut Page) -> Result<(), bplus.Error>)
+    needs { Test } {
+    let user_context = try { page.open_tab(o.width, o.height)? } catch {
+        bplus.Error { message } => {
+            outcome.status = "failed"
+            outcome.error = "cannot open a tab: $message"
+            return
+        },
+    }
+    let error = page.start_recording(outcome.suite, outcome.title)
+    if error is .None {
+        if body(mut page) is .Err(failed) { error = .Some(failed.message.clone()) }
+    }
+    if error is .Some(message) {
+        outcome.status = "failed"
+        outcome.error = message.clone()
+        if o.command is .Run { outcome.screenshot = page.failure_picture(o.output, outcome.suite, outcome.title) }
+    }
+    page.stop_recording(move error)
+    page.close_tab(user_context)
+}
+
+/// Print a result and add it to the report file.
+priv fn Suite.report(mut t: Suite, move outcome: Outcome) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    print_outcome(outcome)
+    t.results.push(move outcome)
+    if t.options.report.is_empty() { return }
+    write_report(t.options.report, t.results)
+}
+
+/// The declarations that will run, as positions.
+fn select(entries: Vec<Entry>, o: Options) -> Vec<u64> {
+    let only = false
+    for e in entries { if e.flag is .Only { only = true } }
+    let out: Vec<u64> = []
+    // Each worker takes whole suites, so one suite's tests stay in order.
+    let groups: Vec<u64> = []
+    for i in 0..entries.len() {
+        if only && !(entries[i].flag is .Only) { continue }
+        if !o.suites.is_empty() && !o.suites.contains(entries[i].suite) { continue }
+        if !o.titles.is_empty() && !o.titles.contains(entries[i].title) { continue }
+        if !matches("${entries[i].suite} > ${entries[i].title}", o.filters, o.grep) { continue }
+        if !groups.contains(entries[i].group) { groups.push(entries[i].group) }
+        if (groups.len() - 1) % o.shards != o.shard { continue }
+        out.push(i)
+    }
+    out
+}
+
+/// Lower case, with the report's "›" written as ">".
+priv fn folded(text: str) -> str { std.text.ascii_lower_str(text.replace("›", ">")) }
+
+fn matches(name: str, filters: Vec<str>, grep: Vec<str>) -> bool {
+    let lower = folded(name)
+    for text in grep {
+        if !lower.contains(folded(text)) { return false }
+    }
+    for text in filters {
+        if lower.contains(folded(text)) { return true }
+    }
+    filters.is_empty()
+}
+
+@derive(std.Json)
+priv struct Listing { name: str, tests: Vec<trace.Planned> }
+
+/// Keep the browser connection for the next test.
+priv fn Suite.hold(mut t: Suite, move client: bplus.Client) needs { Test } {
+    match move std.mem.replace(mut t.client, .Some(move client)) {
+        .Some(old) => bplus.Client.close(move old),
+        .None => {},
+    }
+}
+
+/// The browser connection is linear: it must be closed before the suite goes.
+priv fn Suite.dispose(move t: Suite) needs { Test } {
+    let Suite {
+        mode: _, options: _, name: _, group: _, next: _, entries: _, chosen: _, client, recorder: _, results: _,
+    } = move t
+    match move client {
+        .Some(last) => bplus.Client.close(move last),
+        .None => {},
+    }
+}
+
+/// The entry point of the generated runner. `body` declares the tests; it runs
+/// twice, first to list them and then to run the chosen ones.
+pub fn run(body: (mut Suite) -> ()) -> u8 needs { Test } {
+    let .Some(o) = parse(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    if o.command is .Quit { return if recorder.quit(o.dir) { 0 } else { 1 } }
+    let t = Suite { mode: .Collect, options: o.clone(), chosen: [] }
+    body(mut t)
+    let status = list_or_run(mut t, o, body)
+    t.dispose()
+    status
+}
+
+priv fn list_or_run(mut t: Suite, o: Options, body: (mut Suite) -> ()) -> u8 needs { Test } {
+    let positions = select(t.entries, o)
+    let planned: Vec<trace.Planned> = []
+    for i in positions { planned.push(trace.Planned { suite: t.entries[i].suite.clone(), title: t.entries[i].title.clone() }) }
+    if o.command is .List {
+        std.sys.Stdio.write_out(std.json.encode(Listing { name: o.name.clone(), tests: move planned })) ?? return 1
+        return 0
+    }
+    if positions.is_empty() {
+        // A worker may get no suite of its own.
+        if o.shards > 1 { return 0 }
+        std.sys.Stdio.eprintln("b-plus: no tests match")
+        return 1
+    }
+    for i in positions { let _ = t.chosen.insert(i) }
+    try { record_or_run(mut t, o, move planned, body)? } catch {
+        bplus.Error { message } => {
+            std.sys.Stdio.eprintln("b-plus: $message")
+            return 1
+        },
+    }
+    for r in t.results { if r.status == "failed" { return 1 } }
+    0
+}
+
+priv fn record_or_run(mut t: Suite, o: Options, move planned: Vec<trace.Planned>, body: (mut Suite) -> ())
+    needs { Test }
+    fails { bplus.Error } {
+    let caps = std.sys.Fs.read_text(o.caps) ?? fail bplus.Error { message: "cannot read the capabilities in ${o.caps}" }
+    let session = recorder.start_session(o.driver, caps)?
+    let outcome = try { drive(mut t, o, session, move planned, body)? }
+    let _ = recorder.end_session(session.url)
+    if !o.dir.is_empty() { std.sys.Fs.remove(std.path.join(o.dir, trace.SESSION)) ?? () }
+    outcome?
+}
+
+/// Get the client ready for the tests, with a recorder when tracing.
+priv fn prepare(mut client: bplus.Client, o: Options, session: recorder.Session, move planned: Vec<trace.Planned>)
+    -> Option<recorder.Recorder> needs { Test } fails { bplus.Error } {
+    client.command_timeout_ms = std.num.max(15_000, o.action_timeout_ms + 5000)
+    client.select_first()?
+    let _ = client.subscribe(["browsingContext.userPromptOpened", "browsingContext.userPromptClosed"])?
+    if !(o.command is .Trace) { return .None }
+    // The recording opens on this tab, so size it like the tests' tabs.
+    client.set_viewport(o.width, o.height)?
+    std.sys.Fs.make_dir_all(o.dir) ?? fail bplus.Error { message: "cannot create ${o.dir}" }
+    std.sys.Fs.write_atomic(std.path.join(o.dir, trace.SESSION), session.url) ?? fail bplus.Error { message: "cannot write to ${o.dir}" }
+    .Some(recorder.Recorder.open(mut client, o.dir, recorder.Info {
+        name: o.name.clone(),
+        browser: session.browser.clone(),
+        browser_version: session.version.clone(),
+        // The test UI cuts this off the addresses it shows, up to the last slash.
+        base_url: if o.app.is_empty() || o.app.ends_with("/") { o.app.clone() } else { "${o.app}/" },
+        tests: move planned,
+    })?)
+}
+
+priv fn drive(mut t: Suite, o: Options, session: recorder.Session, move planned: Vec<trace.Planned>,
+    body: (mut Suite) -> ()) needs { Test } fails { bplus.Error } {
+    let client = bplus.Client.attach(session.ws)?
+    let ready = try { prepare(mut client, o, session, move planned)? }
+    t.hold(move client)
+    t.recorder = match move ready {
+        .Ok(recorder) => move recorder,
+        .Err(failed) => fail bplus.Error { message: failed.message.clone() },
+    }
+    t.mode = .Run
+    t.next = 0
+    t.group = 0
+    body(mut t)
+    match move t.recorder.take() {
+        .Some(rec) => rec.finish()?,
+        .None => {},
+    }
+}

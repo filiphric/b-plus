@@ -1,0 +1,282 @@
+namespace bplus
+
+/// TwoFrames requires two consecutive animation callbacks. FrameWindow can
+/// start measuring a newly ready target between frames. It needs a later
+/// animation tick and at least min_ms since that initial reading. Both
+/// accept a valid pair of consecutive frames from watch().
+@derive(Copy)
+pub enum Stability { TwoFrames, FrameWindow { min_ms: u64 } }
+
+priv fn window_arg(policy: Stability) -> str {
+    match policy {
+        .TwoFrames => "null",
+        .FrameWindow { min_ms } => "$min_ms",
+    }
+}
+
+// The DOM, layout and hit-test APIs live in the browser. Execute this atom in
+// a named BiDi sandbox. It never clicks, focuses, or writes a form field.
+pub fn action_atom() -> str {
+    let helpers = checks()
+    """
+    (target, ms, edit, point, windowMs = null) => new Promise((resolve, reject) => {
+      const query = typeof target === 'function' ? target : () => document.querySelectorAll(target);
+      let prior, box, frame, last = 'not attached', scrolled, initial, since, recheck;
+      const timer = setTimeout(() => finish('timeout: ' + last), ms);
+      function stop() {
+        clearTimeout(timer);
+        clearTimeout(recheck);
+        cancelAnimationFrame(frame);
+      }
+      function finish(value) {
+        stop();
+        resolve(value);
+      }
+      function again(reason) {
+        last = reason;
+        initial = null;
+        since = null;
+        prior = null;
+        frame = requestAnimationFrame(check);
+      }
+      $helpers
+      // Only an initially ready, stationary document can use the shorter
+      // path. Pending CSS and Web Animations fall back to two callbacks.
+      function animating() {
+        return document.getAnimations().some(a => a.pending || a.playState === 'running');
+      }
+      function check(phase) {
+        // A long observation may have both a callback and a timer pending.
+        // Whichever runs first owns the next check.
+        if (recheck != null) {
+          clearTimeout(recheck);
+          cancelAnimationFrame(frame);
+          recheck = null;
+        }
+        try {
+          const nodes = query();
+          if (nodes.length > 1) return finish('multiple elements');
+          const el = nodes[0];
+          if (!el) return again('not attached');
+          const r = el.getBoundingClientRect();
+          if (!visible(el, r)) return again('not visible');
+          if (disabled(el)) return again('disabled');
+          if (edit && !editable(el)) return again('not editable');
+          const {left,right,top,bottom,inside,hit} = center(el,r);
+          if (!hit || !within(el, hit)) {
+            if (el !== scrolled) {
+              el.scrollIntoView({block:'center', inline:'center', behavior:'instant'});
+              scrolled = el;
+            }
+            return again(inside ? 'intercepted by ' + (hit?.tagName || 'another element') : 'outside viewport');
+          }
+          if (phase === 'initial') {
+            const stamp = document.timeline?.currentTime;
+            if (stamp == null || typeof document.getAnimations !== 'function' || animating()) {
+              return again('not stable');
+            }
+            initial = stamp;
+          }
+          if (prior !== el || !same(box, r)) {
+            // A timer is never a substitute for an animation callback.
+            if (phase === 'recheck') return again('not stable');
+            if (phase !== 'initial') initial = null;
+            if (windowMs !== null) since = performance.now();
+            prior = el;
+            box = r;
+            last = 'not stable';
+            frame = requestAnimationFrame(check);
+            return;
+          }
+          if (initial != null) {
+            if (animating()) return again('not stable');
+            // An idle document can report the same timestamp again.
+            if (!(document.timeline.currentTime > initial)) {
+              frame = requestAnimationFrame(check);
+              return;
+            }
+          }
+          if (since != null) {
+            const remaining = windowMs - (performance.now() - since);
+            if (remaining > 0) {
+              frame = requestAnimationFrame(check);
+              recheck = setTimeout(() => check('recheck'), Math.ceil(Math.min(ms, remaining)));
+              return;
+            }
+          }
+          // A hover handler can insert an overlay between the last frame and
+          // pointerdown. Block a misdirected press, and never replay a delivered one.
+          let state = 'no pointerdown';
+          const events = ['pointerdown','mousedown','pointerup','mouseup','click','contextmenu','auxclick'];
+          function guard(e) {
+            if (!e.isTrusted) return;
+            if (e.type === 'pointerdown') {
+              const current = el.getBoundingClientRect();
+              const matches = query();
+              state = matches.length === 1 && matches[0] === el && visible(el,current) &&
+                same(current,r) && !disabled(el) && (!edit || editable(el)) &&
+                within(el, e.composedPath()[0]) ? 'pressed' : 'retry';
+            }
+            if (state === 'no pointerdown') state = 'retry';
+            if (state === 'retry' || !within(el, e.composedPath()[0])) {
+              if (state !== 'retry') state = 'target changed after press';
+              e.preventDefault();
+              e.stopImmediatePropagation();
+            } else if (state === 'pressed' &&
+                (e.type === 'click' || e.type === 'auxclick' || e.type === 'contextmenu')) state = 'clicked';
+          }
+          globalThis.__bplusFinish?.();
+          const expiry = setTimeout(cleanup, 15000);
+          function cleanup() {
+            clearTimeout(expiry);
+            for (const name of events) window.removeEventListener(name, guard, true);
+            delete globalThis.__bplusFinish;
+            let active = document.activeElement;
+            while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+            if (state === 'clicked' && edit && (!el.isConnected || disabled(el) ||
+                !editable(el) || !within(el, active))) return 'lost editable focus';
+            return state;
+          }
+          globalThis.__bplusFinish = cleanup;
+          for (const name of events) window.addEventListener(name, guard, true);
+          // SafariDriver's viewport actions use unzoomed window points.
+          const scale = point ? outerWidth / innerWidth : 1;
+          finish(point ? 'point:' + Math.round((left+right)*scale/2) + ':' + Math.round((top+bottom)*scale/2) : el);
+        } catch (e) {
+          stop();
+          reject(e);
+        }
+      }
+      // Reuse only the current frame and its direct predecessor. check() still
+      // resolves the selector again and validates the live target synchronously.
+      const current = globalThis.__bplusFrames;
+      if (current && current.stamp === document.timeline.currentTime) {
+        const el = query()[0];
+        const snapshot = current.nodes.get(el);
+        if (snapshot && same(snapshot.box, el.getBoundingClientRect()) && (!edit || snapshot.editable)) {
+          prior = el;
+          box = snapshot.box;
+          if (snapshot.stable && (!edit || snapshot.editableBefore)) return check();
+        }
+      }
+      if (!prior && windowMs !== null) check('initial');
+      else frame = requestAnimationFrame(check);
+    })
+    """
+}
+
+pub fn finish_atom() -> str {
+    "globalThis.__bplusFinish?.() ?? 'new document'"
+}
+
+priv fn sandbox(mut c: Client, expression: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let expr = std.json.encode(expression)
+    let params = """
+        {"target":{"context":$ctx,"sandbox":"b-plus"},"expression":$expr,"awaitPromise":true}
+        """
+    let raw = c.command("script.evaluate", params)?
+    try {
+        let reply = std.json.Cursor.new(raw).field("result")?
+        if reply.field("type")?.as_str()? == "exception" {
+            let why = reply.field("exceptionDetails")?.field("text")?.as_str()?
+            fail Error { message: "actionability script: $why" }
+        }
+        let value = reply.field("result")?
+        if value.field("type")?.as_str()? == "node" {
+            let id = value.field("sharedId")?.as_str()?
+            return "node:$id"
+        }
+        remote_text(value)?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "invalid actionability reply" },
+        _ => ?,
+    }
+}
+
+/// Which elements an action targets: a JavaScript function, run in the b-plus
+/// sandbox, that returns the matches. `label` names them in errors.
+pub struct Query {
+    pub function: str,
+    pub label: str,
+}
+
+pub fn Query.css(css: str) -> Query {
+    let selector = std.json.encode(css)
+    Query { function: "() => document.querySelectorAll($selector)", label: css.clone() }
+}
+
+/// How a checked click presses its target.
+pub struct Press {
+    pub button: u64 = 0,
+    pub count: u64 = 1,
+    /// Require an editable target that keeps focus.
+    pub edit: bool = false,
+    /// WebDriver modifier values held while pressing.
+    pub modifiers: Vec<str> = [],
+    pub timeout_ms: u64 = 5000,
+}
+
+/// Click one visible, enabled, stable target that receives pointer events.
+/// Use edit=true when the next operation will type text into this element.
+pub fn Client.click(mut c: Client, css: str, edit: bool = false, timeout_ms: u64 = 5000)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    c.click_with(Query.css(css), Press { edit, timeout_ms })?
+}
+
+/// The same checks as click, for any query and any button, count or modifiers.
+/// Returns once the press is delivered, including when it opens a dialog.
+pub fn Client.click_with(mut c: Client, query: Query, press: Press)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let start = std.sys.Clock.now()
+    let point = !c.safari_session.is_empty()
+    let atom = action_atom()
+    let window = window_arg(c.stability)
+    let label = query.label.clone()
+    loop {
+        let elapsed = (std.sys.Clock.now() - start) / 1_000_000
+        if elapsed >= press.timeout_ms { fail Error { message: "timeout: target changed before pressing $label" } }
+        let left = press.timeout_ms - elapsed
+        let result = sandbox(mut c, "($atom)(${query.function},$left,${press.edit},$point,$window)")?
+        if (point && !result.starts_with("point:")) || (!point && !result.starts_with("node:")) {
+            fail Error { message: "$result for $label" }
+        }
+        let sent = try {
+            if point {
+                safari_click(mut c, result)?
+            } else {
+                press_node(mut c, result[5..result.len()], press)?
+            }
+            true
+        } catch {
+            Error { message } => {
+                if c.prompt { return }
+                if !message.contains("no such node") && !message.contains("stale element reference") {
+                    let _ = sandbox(mut c, finish_atom()) ?? "detached"
+                    fail Error { message: "$label: $message" }
+                }
+                false
+            },
+        }
+        if c.prompt { return }
+        let state = try { sandbox(mut c, finish_atom())? } catch {
+            Error { message } => {
+                if c.prompt { return }
+                // The old document can go away while we ask it what happened.
+                if sent && !press.edit && torn_down(message) { return }
+                fail Error { message: "$label: $message" }
+            },
+        }
+        if state == "retry" || state == "no pointerdown" { continue }
+        if sent && (state == "clicked" || (!press.edit && state == "new document")) { return }
+        fail Error { message: "$label: $state" }
+    }
+}
+
+priv fn torn_down(message: str) -> bool {
+    message.contains("no such frame") || message.contains("context") || message.contains("navigat")
+}

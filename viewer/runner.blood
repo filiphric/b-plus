@@ -1,0 +1,71 @@
+namespace viewer
+
+/// The command that runs the tests did not do its part.
+@derive(std.Show)
+pub struct RunnerError { pub message: str }
+
+/// What a runner answers to `--list`.
+@derive(std.Json)
+priv struct Listing { name: str = "", tests: Vec<trace.Planned> = [] }
+
+priv fn command(runner: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(runner[0])
+    for i in 1..runner.len() { std.sys.arg(mut cmd, runner[i]) }
+    cmd
+}
+
+/// Ask the runner which tests it has.
+priv fn list_tests(runner: Vec<str>) -> Listing needs { std.sys.Process } fails { RunnerError } {
+    let cmd = command(runner)
+    std.sys.arg(mut cmd, "--list")
+    cmd.timeout_ns = 10_000_000_000
+    let output = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => fail RunnerError { message: "cannot start ${runner[0]}" },
+        std.sys.Nonzero { output } => fail RunnerError { message: "${runner[0]} --list failed: ${output.stderr.trim()}" },
+    }
+    let listing = try { std.json.decode<Listing>(output.stdout)? } catch {
+        e => fail RunnerError { message: "${runner[0]} --list printed no test list: $e" },
+    }
+    if listing.tests.is_empty() { fail RunnerError { message: "${runner[0]} has no tests" } }
+    listing
+}
+
+/// Start recording the tests of a scope into `dir`.
+priv fn start(runner: Vec<str>, dir: str, scope: Scope) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let cmd = command(runner)
+    std.sys.arg(mut cmd, "--trace")
+    std.sys.arg(mut cmd, dir)
+    for suite in scope.suites { std.sys.arg(mut cmd, "--suite"); std.sys.arg(mut cmd, suite) }
+    if !scope.title.is_empty() { std.sys.arg(mut cmd, "--test"); std.sys.arg(mut cmd, scope.title) }
+    let log = std.path.join(dir, RUNNER_LOG)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone(), append: false }, stderr: .File { path: log, append: false },
+        own_group: false, reset_sigpipe: true, detached: false,
+    })?
+}
+
+/// What a runner printed goes here, next to its trace.
+const RUNNER_LOG: str = "runner.log"
+
+/// Have the runner close the browser of a run that was killed. It outlives this
+/// program, so closing the window does not wait for the browser.
+priv fn release_browser(runner: Vec<str>, dir: str) needs { std.sys.Process } {
+    let cmd = command(runner)
+    std.sys.arg(mut cmd, "--quit")
+    std.sys.arg(mut cmd, dir)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let helper = std.sys.spawn_io(cmd, options) ?? return
+    match move helper.detach() { .Ok(_) => {}, .Err(std.sys.IoDetachError { child, .. }) => child.abort() }
+}
+
+/// The end of what the runner printed, for a run without a trace.
+priv fn last_words(dir: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, RUNNER_LOG)) ?? ""
+    let lines = text.trim().split("\n")
+    let from = if lines.len() > 12 { lines.len() - 12 } else { 0 }
+    let out: str = ""
+    for i in from..lines.len() { if i > from { out.push("\n") }; out.push(lines[i]) }
+    if out.is_empty() { "It printed nothing." } else { out }
+}

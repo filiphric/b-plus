@@ -1,0 +1,440 @@
+namespace bpcli
+
+// A test project: b-plus.toml, a Blood workspace next to it, and the framework
+// copied into .b-plus/ the way node_modules holds Playwright. The tests are the
+// package in tests/.
+
+/// The Blood release the framework is written for.
+pub const TOOLCHAIN: str = "0.0.22"
+
+pub const CONFIG: str = "b-plus.toml"
+
+/// The packages a test project builds against.
+priv fn framework_packages() -> Vec<str> { ["bplus", "trace", "recorder", "e2e"] }
+
+/// What b-plus.toml can say.
+pub struct Settings {
+    pub base_url: str = "",
+    pub server_command: str = "",
+    pub server_url: str = "",
+    /// Where the server command runs, relative to the project.
+    pub server_cwd: str = "",
+    pub server_timeout_s: u64 = 60,
+    /// Suites run at the same time, or 0 for half the CPU cores.
+    pub workers: u64 = 0,
+    pub timeout_s: u64 = 30,
+    pub action_timeout_s: u64 = 5,
+    pub width: u64 = 1280,
+    pub height: u64 = 720,
+    pub headed: bool = false,
+}
+
+priv fn bad(message: str) -> Failure { Failure { message: "$CONFIG: $message" } }
+
+priv fn text_setting(value: toml.Value, key: str) -> str fails { Failure } {
+    match value {
+        .Str { v } => v.clone(),
+        _ => fail bad("$key must be a string"),
+    }
+}
+
+priv fn count_setting(value: toml.Value, key: str) -> u64 fails { Failure } {
+    match value {
+        .Int { v } => {
+            if v < 1 { fail bad("$key must be at least 1") }
+            v.to_u64()
+        },
+        _ => fail bad("$key must be a whole number"),
+    }
+}
+
+priv fn flag_setting(value: toml.Value, key: str) -> bool fails { Failure } {
+    match value {
+        .Bool { v } => v,
+        _ => fail bad("$key must be true or false"),
+    }
+}
+
+priv fn entries(value: toml.Value, key: str) -> Vec<toml.Entry> fails { Failure } {
+    match value {
+        .Table { entries } => entries.clone(),
+        _ => fail bad("$key must be a table"),
+    }
+}
+
+/// Read b-plus.toml. Unknown keys are errors, so typos do not pass silently.
+pub fn parse_settings(text: str) -> Settings fails { Failure } {
+    let root = try { toml.parse(text)? } catch {
+        toml.Error { line, msg, .. } => fail Failure { message: "$CONFIG:$line: $msg" },
+    }
+    let out = Settings {}
+    for entry in entries(root, "the file")? {
+        let key = entry.key.clone()
+        match key {
+            "base_url" => { out.base_url = text_setting(entry.value, key)? },
+            "workers" => { out.workers = count_setting(entry.value, key)? },
+            "timeout" => { out.timeout_s = count_setting(entry.value, key)? },
+            "action_timeout" => { out.action_timeout_s = count_setting(entry.value, key)? },
+            "headed" => { out.headed = flag_setting(entry.value, key)? },
+            "viewport" => {
+                let (width, height) = viewport(text_setting(entry.value, key)?)?
+                out.width = width
+                out.height = height
+            },
+            "web_server" => {
+                for sub in entries(entry.value, key)? {
+                    let name = "web_server.${sub.key}"
+                    match sub.key {
+                        "command" => { out.server_command = text_setting(sub.value, name)? },
+                        "url" => { out.server_url = text_setting(sub.value, name)? },
+                        "cwd" => { out.server_cwd = text_setting(sub.value, name)? },
+                        "timeout" => { out.server_timeout_s = count_setting(sub.value, name)? },
+                        _ => fail bad("unknown setting $name"),
+                    }
+                }
+                if out.server_command.is_empty() || out.server_url.is_empty() {
+                    fail bad("web_server needs both command and url")
+                }
+            },
+            _ => fail bad("unknown setting $key"),
+        }
+    }
+    out
+}
+
+/// Where a project is and what its b-plus.toml says.
+pub struct Project {
+    /// The directory holding the configuration, absolute.
+    pub root: str,
+    pub settings: Settings,
+}
+
+/// The configuration named with --config, or the nearest b-plus.toml at or
+/// above `cwd`, also looked for in an e2e/ directory at each level.
+priv fn find_config(cwd: str, explicit: str) -> str needs { std.sys.Fs } fails { Failure } {
+    if !explicit.is_empty() {
+        let path = resolve_path(cwd, explicit)
+        if exists(std.path.join(path, CONFIG)) { return std.path.join(path, CONFIG) }
+        if !exists(path) { fail Failure { message: "no configuration at $path" } }
+        return path
+    }
+    let dir = cwd.clone()
+    loop {
+        for candidate in [std.path.join(dir, CONFIG), std.path.join(std.path.join(dir, "e2e"), CONFIG)] {
+            if exists(candidate) { return candidate.clone() }
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent.is_empty() || parent == dir { break }
+        dir = parent
+    }
+    fail Failure { message: "no $CONFIG here or in e2e/. Run `b-plus init` to set up tests." }
+}
+
+pub fn find_project(cwd: str, explicit: str) -> Project needs { std.sys.Fs } fails { Failure } {
+    let path = find_config(cwd, explicit)?
+    let text = read_text(path)?
+    Project { root: (std.path.parent(path) ?? cwd).clone(), settings: parse_settings(text)? }
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot read $path: ${io_reason(kind)}" },
+        std.Malformed { .. } => fail Failure { message: "$path is not UTF-8 text" },
+    }
+}
+
+/// Write a file unless it already holds this text. True when it changed.
+pub fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } fails { Failure } {
+    let same = try { std.sys.Fs.read_text(path)? == text } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if same { return false }
+    make_dirs((std.path.parent(path) ?? ".").clone())?
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot write $path: ${io_reason(kind)}" },
+    }
+    true
+}
+
+priv fn list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.list(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot read $path: ${io_reason(kind)}" },
+    }
+}
+
+priv fn is_framework(dir: str) -> bool needs { std.sys.Fs } {
+    exists(std.path.join(dir, "e2e/package.blood")) && exists(std.path.join(dir, "bplus/package.blood"))
+}
+
+/// The directory of the running binary, with symlinks followed.
+pub fn program_dir() -> str needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let program = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot find the b-plus binary: ${io_reason(kind)}" },
+    }
+    let real = std.sys.Fs.resolve(program) ?? program.clone()
+    (std.path.parent(real) ?? ".").clone()
+}
+
+/// Where the framework's packages are: B_PLUS_LIB, lib/ beside an installed
+/// bin/, or the repository a `make` build sits in.
+pub fn framework_root() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let custom = env("B_PLUS_LIB")
+    if !custom.is_empty() {
+        if is_framework(custom) { return custom }
+        fail Failure { message: "B_PLUS_LIB=$custom does not hold the framework packages" }
+    }
+    let bin = program_dir()?
+    let up = (std.path.parent(bin) ?? ".").clone()
+    for candidate in [std.path.join(up, "lib"), up.clone(), std.path.join(up, "lib/b-plus")] {
+        if is_framework(candidate) { return candidate.clone() }
+    }
+    fail Failure { message: "cannot find the framework next to $bin. Set B_PLUS_LIB to the directory holding bplus/ and e2e/." }
+}
+
+/// Copy the framework into the project, replacing what an older version left.
+/// True when something changed.
+pub fn sync_framework(framework: str, root: str) -> bool needs { std.sys.Fs } fails { Failure } {
+    let lib = std.path.join(root, ".b-plus/lib")
+    let changed = false
+    for package in framework_packages() {
+        let from = std.path.join(framework, package)
+        let to = std.path.join(lib, package)
+        make_dirs(to)?
+        let wanted: Vec<str> = []
+        for entry in list_dir(from)? {
+            if !entry.name.ends_with(".blood") || entry.name.ends_with("_tests.blood") { continue }
+            wanted.push(entry.name.clone())
+            if write_text(std.path.join(to, entry.name), read_text(std.path.join(from, entry.name))?)? { changed = true }
+        }
+        for entry in list_dir(to)? {
+            if !entry.name.ends_with(".blood") || wanted.contains(entry.name) { continue }
+            std.sys.Fs.remove(std.path.join(to, entry.name)) ?? ()
+            changed = true
+        }
+    }
+    changed
+}
+
+/// What a test project is called in the test runner window and in recordings: its
+/// folder, or the folder above when the name only says that tests are inside.
+pub fn project_name(root: str) -> str {
+    let name = std.path.file_name(root) ?? ""
+    match name {
+        "e2e" | "tests" | "b-plus-tests" => {
+            let above = std.path.file_name(std.path.parent(root) ?? "") ?? ""
+            if !above.is_empty() { return above.clone() }
+        },
+        _ => {},
+    }
+    if name.is_empty() { "tests" } else { name.clone() }
+}
+
+/// Copy the agent skill that came with this b-plus, skills/b-plus beside the
+/// framework, into `to`.
+pub fn copy_skill(framework: str, to: str) needs { std.sys.Fs } fails { Failure } {
+    let from = std.path.join(framework, "skills/b-plus")
+    if !exists(std.path.join(from, "SKILL.md")) { fail Failure { message: "no agent skill in $from" } }
+    let files: Vec<str> = ["SKILL.md"]
+    for entry in list_dir(std.path.join(from, "references"))? {
+        if entry.name.ends_with(".md") { files.push("references/${entry.name}") }
+    }
+    for file in files {
+        let _ = write_text(std.path.join(to, file), read_text(std.path.join(from, file))?)?
+    }
+}
+
+/// A test file's suite: a function taking one `mut e2e.Suite`.
+pub struct SuiteFn {
+    /// Shown in reports, such as "login" or "admin.users".
+    pub name: str,
+    /// How the runner calls it, such as "tests.login".
+    pub call: str,
+    /// The file declaring it.
+    pub file: str = "",
+}
+
+priv fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+/// Where the string or character literal opened at `at` ends.
+priv fn quoted_end(bytes: [u8], at: u64) -> u64 {
+    let quote = bytes[at]
+    let i = at + 1
+    while i < bytes.len() {
+        if bytes[i] == '\\' {
+            i += 2
+            continue
+        }
+        if bytes[i] == quote { return i + 1 }
+        // An apostrophe that is not a character literal.
+        if quote == '\'' && bytes[i] == '\n' { return at + 1 }
+        i += 1
+    }
+    bytes.len()
+}
+
+/// Where the raw string starting at `at` ends, if one does.
+priv fn raw_end(bytes: [u8], at: u64) -> Option<u64> {
+    let i = at + 1
+    let hashes: u64 = 0
+    while i < bytes.len() && bytes[i] == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i >= bytes.len() || bytes[i] != '"' { return .None }
+    i += 1
+    while i < bytes.len() {
+        if bytes[i] == '"' {
+            let closing: u64 = 0
+            while closing < hashes && i + 1 + closing < bytes.len() && bytes[i + 1 + closing] == '#' { closing += 1 }
+            if closing == hashes { return .Some(i + 1 + hashes) }
+        }
+        i += 1
+    }
+    .Some(bytes.len())
+}
+
+/// The words and punctuation of Blood source, without comments and literals.
+priv fn code_tokens(source: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(source)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '/' && i + 1 < bytes.len() && bytes[i + 1] == '/' {
+            while i < bytes.len() && bytes[i] != '\n' { i += 1 }
+            continue
+        }
+        if b == 'r' && raw_end(bytes, i) is .Some(end) {
+            i = end
+            continue
+        }
+        if b == '"' || b == '\'' {
+            i = quoted_end(bytes, i)
+            continue
+        }
+        if is_word(b) {
+            let start = i
+            while i < bytes.len() && is_word(bytes[i]) { i += 1 }
+            let word: str = source[start..i]
+            out.push(word.clone())
+            continue
+        }
+        if b > ' ' && b < 127 {
+            let mark: str = source[i..i + 1]
+            out.push(mark.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn token(tokens: Vec<str>, at: u64) -> str { tokens.get_cloned(at) ?? "" }
+
+/// The name of a suite function whose name token is at `at`.
+priv fn suite_at(tokens: Vec<str>, at: u64) -> Option<str> {
+    let name = token(tokens, at)
+    if token(tokens, at + 1) != "(" || token(tokens, at + 2) != "mut" || token(tokens, at + 4) != ":" { return .None }
+    if token(tokens, at + 5) != "e2e" || token(tokens, at + 6) != "." || token(tokens, at + 7) != "Suite" { return .None }
+    let close = if token(tokens, at + 8) == "," { at + 9 } else { at + 8 }
+    if token(tokens, close) != ")" { return .None }
+    let after = token(tokens, close + 1)
+    if after != "needs" && after != "{" { return .None }
+    .Some(name)
+}
+
+/// The suite functions declared at the top level of one file.
+pub fn suites_in(source: str) -> Vec<SuiteFn> {
+    let tokens = code_tokens(source)
+    let out: Vec<SuiteFn> = []
+    let space = "tests"
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < tokens.len() {
+        let word = token(tokens, i)
+        if word == "{" { depth += 1 }
+        if word == "}" && depth > 0 { depth -= 1 }
+        if word == "namespace" && depth == 0 {
+            space = token(tokens, i + 1)
+            let at = i + 2
+            while token(tokens, at) == "." {
+                space = "$space.${token(tokens, at + 1)}"
+                at += 2
+            }
+            i = at
+            continue
+        }
+        // A private function cannot be called from the runner.
+        if word == "fn" && depth == 0 && (i == 0 || token(tokens, i - 1) != "priv") {
+            if suite_at(tokens, i + 1) is .Some(name) {
+                let group = if space.starts_with("tests.") {
+                    let rest: str = space[6..space.len()]
+                    "${rest.clone()}.$name"
+                } else {
+                    name.clone()
+                }
+                out.push(SuiteFn { name: group, call: "$space.$name" })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Every .blood file below `dir`, in a stable order.
+priv fn blood_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<str> = []
+    let pending: Vec<str> = [dir.clone()]
+    let at: u64 = 0
+    while at < pending.len() {
+        let next = pending[at].clone()
+        at += 1
+        for entry in list_dir(next)? {
+            if entry.name.starts_with(".") { continue }
+            let path = std.path.join(next, entry.name)
+            if entry.kind is .Dir { pending.push(path) }
+            else if entry.name.ends_with(".blood") { out.push(path) }
+        }
+    }
+    std.slice.sort(mut out)
+    out
+}
+
+/// The suites of the test package.
+pub fn discover(root: str) -> Vec<SuiteFn> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<SuiteFn> = []
+    for file in blood_files(std.path.join(root, "tests"))? {
+        for suite in suites_in(read_text(file)?) {
+            out.push(SuiteFn { name: suite.name.clone(), call: suite.call.clone(), file: file.clone() })
+        }
+    }
+    out
+}
+
+/// The program that declares every suite to the runner.
+pub fn runner_source(suites: Vec<SuiteFn>) -> str {
+    let out = "namespace runner\n\n// Written by `b-plus test`: every suite function of the tests package.\npub fn main() -> u8 needs { e2e.Test } {\n    e2e.run { t =>\n"
+    for suite in suites {
+        out.push("        t.suite(${std.json.encode(suite.name)})\n        ${suite.call}(mut t)\n")
+    }
+    out.push("    }\n}\n")
+    out
+}
+
+priv const PACKAGE_CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+
+priv fn runner_package() -> str {
+    "Package {\n    name: \"runner\"\n    entry: \"runner.main\"\n    deps: [\n        Dep { name: \"tests\", caps: $PACKAGE_CAPS }\n        Dep { name: \"e2e\", caps: $PACKAGE_CAPS }\n    ]\n}\n"
+}
+
+/// Bring the generated parts of a project up to date. Returns the number of
+/// suites and whether the dependencies need to be locked again.
+pub fn prepare_project(framework: str, root: str) -> (u64, bool) needs { std.sys.Fs } fails { Failure } {
+    let suites = discover(root)?
+    let relock = sync_framework(framework, root)?
+    let runner = std.path.join(root, ".b-plus/runner")
+    let _ = write_text(std.path.join(runner, "main.blood"), runner_source(suites))?
+    if write_text(std.path.join(runner, "package.blood"), runner_package())? { relock = true }
+    if !exists(std.path.join(root, "package.lock")) { relock = true }
+    (suites.len(), relock)
+}

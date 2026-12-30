@@ -1,0 +1,69 @@
+namespace recorder
+
+@derive(std.Json)
+priv struct NewSession { value: NewSessionValue }
+
+@derive(std.Json)
+priv struct NewSessionValue {
+    @std.Json(rename: "sessionId") id: str = "",
+    message: str = "",
+    capabilities: Option<Capabilities> = .None,
+}
+
+@derive(std.Json)
+priv struct Capabilities {
+    @std.Json(rename: "browserName") name: str = "",
+    @std.Json(rename: "browserVersion") version: str = "",
+    @std.Json(rename: "webSocketUrl") ws: str = "",
+}
+
+/// A WebDriver session on a local driver and the browser behind it.
+pub struct Session { pub url: str, pub ws: str, pub browser: str, pub version: str }
+
+priv fn local(url: str) -> bool { url.starts_with("http://127.0.0.1:") }
+
+/// Start a browser through `driver` with these capabilities.
+pub fn start_session(driver: str, caps: str) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { bplus.Error } {
+    if !local(driver) { fail bplus.Error { message: "expected a WebDriver on 127.0.0.1" } }
+    // The first start of a freshly installed browser can take a while.
+    let patient = http.RequestOptions { timeout: .Some(http.ClientTimeout { headers_ms: 60_000, total_ms: 60_000 }) }
+    let text = provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let response = try { http.Client.post("$driver/session", .Json { data: caps.clone() }, patient)? } catch {
+            e => fail bplus.Error { message: "no WebDriver at $driver: $e" },
+        }
+        response.text() ?? fail bplus.Error { message: "WebDriver answered with binary data" }
+    }
+    let made = try { std.json.decode<NewSession>(text)? } catch {
+        _ => fail bplus.Error { message: "WebDriver did not create a session: $text" },
+    }
+    let .Some(got) = made.value.capabilities else {
+        fail bplus.Error { message: "WebDriver did not create a session: ${made.value.message}" }
+    }
+    let url = "$driver/session/${made.value.id}"
+    if got.ws.is_empty() {
+        end_session(url)
+        fail bplus.Error { message: "${got.name} did not offer WebDriver BiDi" }
+    }
+    Session { url, ws: got.ws.clone(), browser: got.name.clone(), version: got.version.clone() }
+}
+
+/// Close the browser of a session. False when the driver did not confirm it.
+pub fn end_session(url: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !local(url) { return false }
+    provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try { http.Client.delete(url)?.is_ok() } catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => false }
+    }
+}
+
+/// Close the browser a killed run left behind in `dir`.
+pub fn quit(dir: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    let path = std.path.join(dir, trace.SESSION)
+    let url = std.sys.Fs.read_text(path) ?? return true
+    let closed = end_session(url)
+    if closed { std.sys.Fs.remove(path) ?? {} }
+    closed
+}

@@ -1,0 +1,100 @@
+namespace bpcli
+
+// Workspace setup, installing the agent skill (skills/b-plus) and browser downloads.
+
+priv const MANIFEST_URL: str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
+
+fn run_tool(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Failure } {
+    let command = std.sys.command(program)
+    for a in args { std.sys.arg(mut command, a) }
+    try { std.sys.Process.run(command)?.stdout.clone() } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot run $program: ${io_reason(kind)}" },
+        std.sys.Nonzero { output } => fail Failure { message: "$program failed: ${output.stderr}" },
+    }
+}
+
+fn make_dirs(path: str) needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot create $path: ${io_reason(kind)}" },
+    }
+}
+
+priv fn install_workspace(inv: Invocation) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    make_dirs(std.path.join(inv.cwd, ".b-plus"))?
+    say("Workspace initialized at ${inv.cwd}")
+    if inv.value("skills") is .Some(kind) {
+        let skills = match kind {
+            "claude" => ".claude/skills",
+            "agents" | "codex" => ".agents/skills",
+            _ => fail Failure { message: "--skills takes claude or agents, not $kind" },
+        }
+        let dir = std.path.join(std.path.join(inv.cwd, skills), "b-plus")
+        copy_skill(framework_root()?, dir)?
+        say("Skill installed in $dir")
+    }
+    0
+}
+
+priv struct Downloads {
+    version: str,
+    chrome: str,
+    driver: str,
+}
+
+priv fn download_url(downloads: std.json.Cursor, product: str, platform: str) -> str fails { std.json.Bad } {
+    let list = downloads.field(product)?
+    while list.next_elem()? is .Some(item) {
+        if item.field("platform")?.as_str()? == platform { return item.field("url")?.as_str()? }
+    }
+    ""
+}
+
+priv fn parse_manifest(manifest: str, platform: str) -> Downloads fails { std.json.Bad } {
+    let stable = std.json.Cursor.new(manifest).field("channels")?.field("Stable")?
+    let version = stable.field("version")?.as_str()?
+    let downloads = stable.field("downloads")?
+    Downloads {
+        version,
+        chrome: download_url(downloads, "chrome", platform)?,
+        driver: download_url(downloads, "chromedriver", platform)?,
+    }
+}
+
+priv fn unpack(url: str, dir: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let archive = std.path.join(dir, "download.zip")
+    let _ = run_tool("curl", ["-fsSL", "--retry", "2", "-o", archive.clone(), url.clone()])?
+    let _ = run_tool("unzip", ["-q", "-o", archive.clone(), "-d", dir.clone()])?
+    std.sys.Fs.remove(archive) ?? ()
+}
+
+fn install_browser() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let platform = cft_platform()
+    let manifest = run_tool("curl", ["-fsSL", "--retry", "2", MANIFEST_URL])?
+    let found = try { parse_manifest(manifest, platform)? } catch {
+        std.json.Bad { .. } => fail Failure { message: "unexpected Chrome for Testing manifest" },
+    }
+    if found.chrome.is_empty() || found.driver.is_empty() {
+        fail Failure { message: "Chrome for Testing has no download for $platform" }
+    }
+    let browsers = std.path.join(cache_root()?, "browsers")
+    let root = std.path.join(browsers, found.version)
+    if exists(chrome_binary(root)) && exists(driver_binary(root)) {
+        say("Chrome for Testing ${found.version} is already installed at $root")
+        return 0
+    }
+    // Unpack beside the final place, so an interrupted download is never used.
+    let staging = std.path.join(browsers, ".partial-${found.version}")
+    std.sys.Fs.remove_tree(staging) ?? ()
+    make_dirs(staging)?
+    say("Downloading Chrome for Testing ${found.version}...")
+    unpack(found.chrome, staging)?
+    say("Downloading ChromeDriver ${found.version}...")
+    unpack(found.driver, staging)?
+    std.sys.Fs.remove_tree(root) ?? ()
+    try { std.sys.Fs.rename(staging, root)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot install to $root: ${io_reason(kind)}" },
+    }
+    say("Installed to $root")
+    0
+}

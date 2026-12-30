@@ -1,0 +1,1159 @@
+namespace bpcli
+
+/// What the daemon needs while it drives a browser and writes artifacts.
+pub bundle Driving = { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live }
+
+pub fn drain(mut page: bplus.Client, mut s: Session) {
+    let events = page.take_events()
+    for raw in events { s.apply(raw) }
+}
+
+/// Handle whatever the browser has already sent.
+pub fn catch_up(mut page: bplus.Client, mut s: Session, quiet_ms: u64 = 1) needs { Driving } fails { bplus.Error } {
+    let _ = page.pump(quiet_ms)?
+    drain(mut page, mut s)
+}
+
+/// Call a function in the b-plus sandbox and read the string it returns.
+pub fn eval_text(mut page: bplus.Client, function: str, arguments: str = "[]") -> str needs { Driving } fails { bplus.Error } {
+    let remote = page.call_function(function, arguments)?
+    bplus.string_value(remote)?
+}
+
+pub fn string_arguments(values: Vec<str>) -> str {
+    let items: Vec<str> = []
+    for v in values { items.push("{\"type\":\"string\",\"value\":${std.json.encode(v)}}") }
+    "[${std.text.join(items, ",")}]"
+}
+
+pub fn result_field(raw: str, key: str) -> str fails { Failure } {
+    try { std.json.Cursor.new(raw).field("result")?.field(key)?.as_str()? } catch {
+        std.json.Bad { .. } => fail Failure { message: "the browser reply has no $key" },
+    }
+}
+
+priv fn parse_tree(raw: str) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let list = std.json.Cursor.new(raw).field("result")?.field("contexts")?
+    while list.next_elem()? is .Some(item) {
+        out.push((item.field("context")?.as_str()?, item.str_or("url", "")?))
+    }
+    out
+}
+
+/// Top-level contexts and their URLs.
+pub fn contexts(mut page: bplus.Client) -> Vec<(str, str)> needs { Driving } fails { bplus.Error, Failure } {
+    let raw = page.command("browsingContext.getTree", r#"{"maxDepth":0}"#)?
+    try { parse_tree(raw)? } catch { std.json.Bad { .. } => fail Failure { message: "invalid browsing context tree" } }
+}
+
+priv fn url_of(tree: Vec<(str, str)>, context: str) -> str {
+    for t in tree {
+        if t.0 == context { return t.1.clone() }
+    }
+    ""
+}
+
+/// A new tab, which becomes the current one.
+pub fn new_tab(mut page: bplus.Client, mut s: Session) needs { Driving } fails { bplus.Error, Failure } {
+    let raw = page.command("browsingContext.create", r#"{"type":"tab"}"#)?
+    let context = result_field(raw, "context")?
+    drain(mut page, mut s)
+    if !s.tabs.contains(context.clone()) { s.tabs.push(context.clone()) }
+    s.current = context.clone()
+    page.select(context)
+}
+
+/// Point page commands at the current tab, opening one if none is left.
+pub fn use_tab(mut page: bplus.Client, mut s: Session) needs { Driving } fails { bplus.Error, Failure } {
+    if s.tabs.is_empty() {
+        new_tab(mut page, mut s)?
+        return
+    }
+    if !s.tabs.contains(s.current.clone()) { s.current = s.tabs[s.tabs.len() - 1].clone() }
+    page.select(s.current)
+}
+
+priv fn pad2(digits: str) -> str {
+    let out = digits.clone()
+    while out.len() < 3 { out.push("0") }
+    out
+}
+
+/// A file name timestamp such as 2026-12-29T20-35-58-462Z.
+pub fn stamp() -> str needs { std.sys.Clock } {
+    let t = std.time.format_rfc3339(std.sys.Clock.wall())
+    let base: str = t[0..19].clone()
+    let millis = ""
+    if t.len() > 20 && t.byte(19) == '.' {
+        let i: u64 = 20
+        while i < t.len() && millis.len() < 3 && std.text.is_ascii_digit(t.byte(i)) {
+            millis.push(std.text.from_scalar(t.byte(i).to_u32()))
+            i += 1
+        }
+    }
+    "${base.replace(":", "-")}-${pad2(millis)}Z"
+}
+
+pub fn resolve_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }
+}
+
+/// A path as the user would type it from `cwd`.
+pub fn shown_path(cwd: str, path: str) -> str {
+    let prefix = "$cwd/"
+    if !path.starts_with(prefix) { return path.clone() }
+    let rest: str = path[prefix.len()..path.len()]
+    rest.clone()
+}
+
+fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        _ => "I/O error",
+    }
+}
+
+/// A new file under <cwd>/.b-plus-cli.
+pub fn artifact(cwd: str, name: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let dir = std.path.join(cwd, ".b-plus-cli")
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot create $dir: ${io_reason(kind)}" },
+    }
+    std.path.join(dir, name)
+}
+
+pub fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot write $path: ${io_reason(kind)}" },
+    }
+}
+
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot read $path: ${io_reason(kind)}" },
+        std.Malformed { .. } => fail Failure { message: "$path is not text" },
+    }
+}
+
+/// --filename if given, else a fresh artifact named `prefix-<time>.ext`.
+pub fn output_path(inv: Invocation, prefix: str, ext: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    if inv.value("filename") is .Some(name) { return resolve_path(inv.cwd, name) }
+    artifact(inv.cwd, "$prefix-${stamp()}.$ext")?
+}
+
+priv fn spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(" ") }
+    out
+}
+
+/// Put a frame's snapshot under its iframe line.
+priv fn splice(yaml: str, id: str, depth: u64, child: str) -> str {
+    if child.is_empty() { return yaml.clone() }
+    let marker = "[ref=$id]"
+    let out: Vec<str> = []
+    for line in yaml.lines() {
+        let trimmed: str = line.trim().clone()
+        if trimmed.starts_with("- iframe") && trimmed.contains(marker) {
+            out.push("$line:")
+            let pad = spaces((depth + 1) * 2)
+            for c in child.lines() { out.push("$pad$c") }
+        } else {
+            out.push(line.clone())
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv struct Frame {
+    id: str,
+    depth: u64,
+    context: str,
+}
+
+priv struct Captured {
+    yaml: str,
+    next: u64,
+    frames: Vec<Frame>,
+}
+
+priv fn parse_capture(remote: str) -> Captured fails { std.json.Bad } {
+    let list = std.json.Cursor.new(remote).field("value")?
+    let yaml = ""
+    let next: u64 = 0
+    let refs = ""
+    if list.next_elem()? is .Some(item) { yaml = item.field("value")?.as_str()? }
+    if list.next_elem()? is .Some(item) { next = item.field("value")?.as_u64()? }
+    if list.next_elem()? is .Some(item) { refs = item.field("value")?.as_str()? }
+    let frames: Vec<Frame> = []
+    let names = refs.split(",")
+    let i: u64 = 0
+    while list.next_elem()? is .Some(item) {
+        if i < names.len() && item.field("type")?.as_str()? == "window" {
+            let parts = std.text.splitn(names[i], ":", 2)
+            let depth = try { std.num.parse_u64(parts.get_cloned(1) ?? "0")? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+            let context = item.field("value")?.field("context")?.as_str()?
+            frames.push(Frame { id: parts[0].clone(), depth, context })
+        }
+        i += 1
+    }
+    Captured { yaml, next, frames }
+}
+
+priv fn frame_prefix(mut s: Session, context: str) -> str {
+    for i in 0..s.frames.len() {
+        if s.frames[i] == context { return "f${i + 1}" }
+    }
+    s.frames.push(context.clone())
+    "f${s.frames.len()}"
+}
+
+/// Snapshot `context` (rooted at the `root` query, or the whole document) and
+/// the frames inside it.
+priv fn capture(mut page: bplus.Client, mut s: Session, context: str, root: str, prefix: str, boxes: bool, limit: u64) -> str
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    page.select(context)
+    let next = s.next_ref
+    let arguments = "[{\"type\":\"number\",\"value\":$next},{\"type\":\"string\",\"value\":\"$prefix\"},{\"type\":\"boolean\",\"value\":$boxes},{\"type\":\"number\",\"value\":$limit}]"
+    let remote = page.call_function(snapshot_function(root), arguments)?
+    let found = try { parse_capture(remote)? } catch {
+        std.json.Bad { .. } => fail Failure { message: "unexpected snapshot reply" },
+    }
+    s.next_ref = found.next
+    let yaml = found.yaml.clone()
+    for frame in found.frames {
+        if limit > 0 && frame.depth + 1 >= limit { continue }
+        let below = if limit > 0 { limit - frame.depth - 1 } else { 0 }
+        let name = frame_prefix(mut s, frame.context)
+        // A frame that went away or refuses scripts is left empty.
+        let child = capture(mut page, mut s, frame.context, "", name, boxes, below) ?? ""
+        yaml = splice(yaml, frame.id, frame.depth, child)
+    }
+    yaml
+}
+
+/// The current tab's snapshot.
+pub fn take_snapshot(mut page: bplus.Client, mut s: Session, boxes: bool = false, limit: u64 = 0) -> str
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    let yaml = capture(mut page, mut s, s.current.clone(), "", "", boxes, limit)?
+    page.select(s.current)
+    yaml
+}
+
+pub fn console_line(e: ConsoleEntry) -> str {
+    let where_ = if e.location.is_empty() { "" } else { " @ ${e.location}" }
+    "[${e.tag}] ${e.text}$where_"
+}
+
+priv fn line_count(text: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if b == '\n' { n += 1 }
+    }
+    n
+}
+
+/// Append new console entries to the session log and report where they landed.
+pub fn report_events(mut s: Session, mut r: Report, inv: Invocation) needs { Driving } fails { Failure } {
+    if s.console.len() > s.logged {
+        if s.log_file.is_empty() { s.log_file = artifact(inv.cwd, "console-${stamp()}.log")? }
+        let text = if s.log_lines == 0 { "" } else { std.sys.Fs.read_text(s.log_file) ?? "" }
+        let from = s.log_lines + 1
+        for i in s.logged..s.console.len() {
+            let line = console_line(s.console[i])
+            text.push(line)
+            text.push("\n")
+            s.log_lines += 1 + line_count(line)
+        }
+        s.logged = s.console.len()
+        write_file(s.log_file, std.bytes.of_str(text))?
+        r.events.push("- New console entries: ${shown_path(inv.cwd, s.log_file)}#L$from-L${s.log_lines}")
+    }
+    for name in s.downloads { r.events.push("- Downloading file $name ...") }
+    for path in s.saved { r.events.push("- Downloaded file to ${shown_path(inv.cwd, path)}") }
+    s.downloads.clear()
+    s.saved.clear()
+}
+
+pub fn report_modal(s: Session, mut r: Report) {
+    r.modal.clear()
+    if s.dialog is .Some(d) {
+        r.modal.push("- [\"${d.kind}\" dialog with message \"${d.message}\"]: can be handled by dialog-accept or dialog-dismiss")
+    }
+    if !s.chooser.is_empty() { r.modal.push("- [File chooser]: can be handled by upload") }
+}
+
+/// The Page section: URL, title and console totals.
+pub fn report_page(mut page: bplus.Client, mut s: Session, mut r: Report) needs { Driving } fails { bplus.Error, Failure } {
+    r.show_page = true
+    if s.dialog is .None {
+        use_tab(mut page, mut s)?
+        let info = eval_text(mut page, "() => location.href + '\\n' + document.title") ?? ""
+        if !info.is_empty() {
+            let parts = std.text.splitn(info, "\n", 2)
+            r.url = parts[0].clone()
+            r.title = parts.get_cloned(1) ?? ""
+            s.last_title = r.title.clone()
+        }
+    } else {
+        // A dialog blocks scripts, so show what the page was called before it.
+        r.title = s.last_title.clone()
+    }
+    if r.url.is_empty() { r.url = url_of(contexts(mut page)?, s.current) }
+    let (errors, warnings) = s.console_counts()
+    if errors + warnings > 0 { r.console = "$errors errors, $warnings warnings" }
+}
+
+priv fn document_of(url: str) -> str {
+    let parts = std.text.splitn(url, "#", 2)
+    parts[0].clone()
+}
+
+/// Report the page's new snapshot as a diff against the last one when it is the
+/// same document, or else as a file.
+priv fn report_snapshot(mut s: Session, mut r: Report, inv: Invocation, yaml: str) needs { Driving } fails { Failure } {
+    let same = !s.last_yaml.is_empty() && document_of(s.last_url) == document_of(r.url)
+    s.revision += 1
+    let changes: Vec<str> = if same { diff_snapshots(s.last_yaml, yaml) } else { [] }
+    if same && changes.is_empty() {
+        s.revision -= 1
+        r.snapshot_title = "Snapshot r${s.revision}"
+        r.snapshot.push("- No changes")
+    } else if same && changes.len() < yaml.lines().len() {
+        r.snapshot_title = "Snapshot changes since r${s.revision - 1}"
+        r.snapshot.push("```diff")
+        for l in changes { r.snapshot.push(l.clone()) }
+        r.snapshot.push("```")
+    } else {
+        let path = artifact(inv.cwd, "page-${stamp()}.yml")?
+        write_file(path, std.bytes.of_str(yaml))?
+        r.snapshot_title = "Snapshot r${s.revision}"
+        r.snapshot.push("- [Snapshot](${shown_path(inv.cwd, path)})")
+    }
+    s.last_yaml = yaml.clone()
+    s.last_url = r.url.clone()
+}
+
+priv fn pending_requests(s: Session, mark: u64) -> bool {
+    for i in std.num.min(mark, s.exchanges.len())..s.exchanges.len() {
+        let e: view Exchange = s.exchanges[i]
+        if !e.done && e.context == s.current && (e.destination == "" || e.destination == "document" ||
+            e.destination == "script" || e.destination == "style") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn two_frames(mut page: bplus.Client) needs { Driving } {
+    let _ = probe(mut page, "() => new Promise(done => { const t = setTimeout(done, 100); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); done(); })); }).then(() => '')", 300)
+}
+
+/// Ask the page something that doesn't matter if it can't answer. Firefox never
+/// replies for a document that is being unloaded, so this gives up quickly.
+priv fn probe(mut page: bplus.Client, atom: str, limit_ms: u64 = 1000) -> str needs { Driving } {
+    let deadline = page.command_timeout_ms
+    page.command_timeout_ms = limit_ms
+    let answer = eval_text(mut page, atom) ?? ""
+    page.command_timeout_ms = deadline
+    answer
+}
+
+/// An id for the current document once it has loaded, else "".
+priv fn loaded_document(mut page: bplus.Client) -> str needs { Driving } {
+    probe(mut page, "() => document.readyState === 'complete' ? String(performance.timeOrigin) : ''")
+}
+
+/// Let the page react: two frames, then any navigation the action started and
+/// (briefly) its fetches.
+pub fn settle(mut page: bplus.Client, mut s: Session, mark: u64) needs { Driving } fails { bplus.Error } {
+    if s.dialog is .None { two_frames(mut page) }
+    catch_up(mut page, mut s)?
+    let started = std.sys.Clock.now()
+    let navigated = false
+    while s.dialog is .None {
+        let navigating = s.loading.contains(s.current)
+        let waited = std.sys.Clock.now() - started
+        if navigating {
+            navigated = true
+            if waited > 30_000_000_000 { break }
+            // A back/forward cache restore never reports "load".
+            let document = loaded_document(mut page)
+            if !document.is_empty() && !s.document.is_empty() && document != s.document {
+                s.arrived(s.current)
+                continue
+            }
+        } else if !pending_requests(s, mark) || waited > 2_000_000_000 {
+            break
+        }
+        catch_up(mut page, mut s, 5)?
+    }
+    if navigated && s.dialog is .None { two_frames(mut page) }
+    catch_up(mut page, mut s)?
+}
+
+/// The report every page action ends with.
+pub fn after_action(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report, mark: u64, tabs: u64)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    settle(mut page, mut s, mark)?
+    report_page(mut page, mut s, mut r)?
+    if s.dialog is .None {
+        let yaml = take_snapshot(mut page, mut s)?
+        report_snapshot(mut s, mut r, inv, yaml)?
+    }
+    if s.tabs.len() != tabs { r.tabs = tab_lines(mut page, mut s)? }
+    report_events(mut s, mut r, inv)?
+}
+
+/// What a resolved <target> gives a command.
+pub struct Resolved {
+    pub query: bplus.Query,
+    pub context: str,
+    /// A CSS selector for the generated code, or "".
+    pub selector: str,
+}
+
+priv fn missing_ref(text: str) -> str {
+    "Ref $text not found in the current page snapshot. Try capturing new snapshot."
+}
+
+/// Find the element a target names. The page is left selected on its context.
+pub fn resolve(mut page: bplus.Client, mut s: Session, text: str) -> Resolved needs { Driving } fails { bplus.Error, Failure } {
+    let t = bplus.parse_target(text)
+    use_tab(mut page, mut s)?
+    let context = if t.frame > 0 {
+        s.frames.get_cloned(t.frame - 1) ?? fail Failure { message: missing_ref(text) }
+    } else {
+        s.current.clone()
+    }
+    page.select(context)
+    let function = bplus.target_function(t)
+    let described = try { eval_text(mut page, describe_atom(function))? } catch {
+        bplus.Error { message } => fail Failure { message: "invalid target $text: $message" },
+    }
+    let parts = std.text.splitn(described, "\n", 2)
+    let count = parts[0].clone()
+    let selector = parts.get_cloned(1) ?? ""
+    if t.kind is .Ref && count != "1" { fail Failure { message: missing_ref(text) } }
+    if count != "0" && count != "1" {
+        fail Failure { message: "strict mode violation: \"$text\" matches $count elements. Use a ref from the snapshot, or a locator with .first() or .nth()." }
+    }
+    Resolved { query: bplus.Query { function, label: text.clone() }, context, selector }
+}
+
+/// The target in the printed code: what was typed. A test cannot use a ref, so
+/// that becomes the element's CSS selector.
+fn code_target(res: Resolved) -> str {
+    let by_ref = bplus.parse_target(res.query.label).kind is .Ref
+    if by_ref && !res.selector.is_empty() { quoted(res.selector) } else { quoted(res.query.label) }
+}
+
+// The printed lines are what a test would say: e2e.Page where it can, and the
+// library client underneath, `page.bidi`, for the rest.
+priv fn target_query(res: Resolved) -> str { "bplus.Query.target(${code_target(res)})" }
+
+priv fn button_number(name: str) -> u64 fails { Failure } {
+    match name {
+        "" | "left" => 0,
+        "middle" => 1,
+        "right" => 2,
+        _ => fail Failure { message: "unknown button $name: use left, right or middle" },
+    }
+}
+
+priv fn integer(text: str) -> i64 fails { Failure } {
+    try { std.num.parse_i64(text)? } catch {
+        std.Malformed { .. } => fail Failure { message: "expected a whole number, not $text" },
+        std.Overflow { .. } => fail Failure { message: "number out of range: $text" },
+    }
+}
+
+fn count_number(text: str) -> u64 fails { Failure } {
+    try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => fail Failure { message: "expected a non-negative number, not $text" },
+        std.Overflow { .. } => fail Failure { message: "number out of range: $text" },
+    }
+}
+
+priv fn click(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report, count: u64)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    let res = resolve(mut page, mut s, inv.arg(0))?
+    let button = button_number(inv.arg(1))?
+    let modifiers: Vec<str> = []
+    let shown: Vec<str> = []
+    if inv.value("modifiers") is .Some(list) {
+        for name in list.split(",") {
+            modifiers.push(bplus.key_value(name)?)
+            shown.push("bplus.key_value(${quoted(name)})?")
+        }
+    }
+    let options: Vec<str> = []
+    if button != 0 { options.push("button: $button") }
+    if count != 1 { options.push("count: $count") }
+    if !shown.is_empty() { options.push("modifiers: [${std.text.join(shown, ", ")}]") }
+    if options.is_empty() {
+        r.ran("page.click(${code_target(res)})?")
+    } else if button == 2 && count == 1 && shown.is_empty() {
+        r.ran("page.right_click(${code_target(res)})?")
+    } else if button == 0 && count == 2 && shown.is_empty() {
+        r.ran("page.dblclick(${code_target(res)})?")
+    } else {
+        r.ran("page.bidi.click_with(${target_query(res)}, bplus.Press { ${std.text.join(options, ", ")} })?")
+    }
+    let mark = s.exchanges.len()
+    let tabs = s.tabs.len()
+    let press = bplus.Press { button, count, modifiers }
+    page.click_with(res.query, press)?
+    page.select(s.current)
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn normalize_url(url: str) -> str {
+    if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") || url.starts_with("file:") { return url.clone() }
+    if url.starts_with("localhost") || url.starts_with("127.") || url.starts_with("[::1]") { return "http://$url" }
+    "https://$url"
+}
+
+pub fn navigate(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report, address: str)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    let url = normalize_url(address)
+    s.reset_activity()
+    r.ran("page.goto(${quoted(url)})?")
+    let tabs = s.tabs.len()
+    page.command_timeout_ms = 60000
+    try { page.navigate(url)? } catch {
+        bplus.Error { message } => {
+            page.command_timeout_ms = 15000
+            drain(mut page, mut s)
+            // A dialog raised while loading leaves the navigation to finish later.
+            if s.dialog is .None { fail bplus.Error { message } }
+        },
+    }
+    page.command_timeout_ms = 15000
+    after_action(mut page, mut s, inv, mut r, 0, tabs)?
+}
+
+priv fn traverse(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report, delta: i64)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    r.ran(if delta < 0 { "page.go_back()?" } else { "page.go_forward()?" })
+    let tabs = s.tabs.len()
+    let mark = s.exchanges.len()
+    let seen = s.navigations
+    let from = probe(mut page, "() => location.href")
+    page.traverse(delta)?
+    // Settling needs to know a navigation is under way, so wait to hear of one.
+    // Not every browser announces a same-document one, so watch the URL too.
+    let started = std.sys.Clock.now()
+    while s.navigations == seen && std.sys.Clock.now() - started < 1_000_000_000 {
+        catch_up(mut page, mut s, 5)?
+        let now_at = probe(mut page, "() => location.href")
+        if !now_at.is_empty() && now_at != from { break }
+    }
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn reload(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    r.ran("page.reload()?")
+    let tabs = s.tabs.len()
+    let mark = s.exchanges.len()
+    page.command_timeout_ms = 60000
+    page.reload()?
+    page.command_timeout_ms = 15000
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn type_text(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    let text = inv.arg(0)
+    let submit = inv.flag("submit")
+    r.ran("page.type_text(${quoted(text)})?")
+    if submit { r.ran("page.press(\"Enter\")?") }
+    let mark = s.exchanges.len()
+    let tabs = s.tabs.len()
+    if inv.flag("slowly") {
+        for c in text.chars() {
+            page.keys(std.text.from_scalar(c))?
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        if submit { page.press("Enter")? }
+    } else {
+        page.keys(text, submit)?
+    }
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+/// press, keydown and keyup.
+priv fn key(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    let name = inv.arg(0)
+    let mark = s.exchanges.len()
+    let tabs = s.tabs.len()
+    if inv.command == "press" {
+        r.ran("page.press(${quoted(name)})?")
+        page.press(name)?
+    } else if inv.command == "keydown" {
+        r.ran("page.bidi.key_down(${quoted(name)})?")
+        page.key_down(name)?
+    } else {
+        r.ran("page.bidi.key_up(${quoted(name)})?")
+        page.key_up(name)?
+    }
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn mouse(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    let mark = s.exchanges.len()
+    let tabs = s.tabs.len()
+    if inv.command == "mousemove" {
+        let x = integer(inv.arg(0))?
+        let y = integer(inv.arg(1))?
+        r.ran("page.bidi.mouse_move($x, $y)?")
+        page.mouse_move(x, y)?
+        s.pointer_x = x
+        s.pointer_y = y
+    } else if inv.command == "mousewheel" {
+        let dx = integer(inv.arg(0))?
+        let dy = integer(inv.arg(1))?
+        let x = s.pointer_x
+        let y = s.pointer_y
+        r.ran("page.bidi.mouse_wheel($dx, $dy, $x, $y)?")
+        page.mouse_wheel(dx, dy, x, y)?
+    } else {
+        let button = button_number(inv.arg(0))?
+        if inv.command == "mousedown" {
+            r.ran("page.bidi.mouse_down($button)?")
+            page.mouse_down(button)?
+        } else {
+            r.ran("page.bidi.mouse_up($button)?")
+            page.mouse_up(button)?
+        }
+    }
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn fill(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    let res = resolve(mut page, mut s, inv.arg(0))?
+    let text = inv.arg(1)
+    let submit = inv.flag("submit")
+    r.ran("page.fill(${code_target(res)}, ${quoted(text)})?")
+    if submit { r.ran("page.press(\"Enter\")?") }
+    let mark = s.exchanges.len()
+    let tabs = s.tabs.len()
+    page.fill_with(res.query, text, submit)?
+    page.select(s.current)
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn hover(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    let res = resolve(mut page, mut s, inv.arg(0))?
+    r.ran("page.hover(${code_target(res)})?")
+    let mark = s.exchanges.len()
+    let tabs = s.tabs.len()
+    page.hover_with(res.query)?
+    page.select(s.current)
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn drag(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    let from = resolve(mut page, mut s, inv.arg(0))?
+    let to = resolve(mut page, mut s, inv.arg(1))?
+    if from.context != to.context { fail Failure { message: "drag targets must be in the same frame" } }
+    r.ran("page.drag(${code_target(from)}, ${code_target(to)})?")
+    let mark = s.exchanges.len()
+    let tabs = s.tabs.len()
+    page.drag_with(from.query, to.query)?
+    page.select(s.current)
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn select(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    let res = resolve(mut page, mut s, inv.arg(0))?
+    let values: Vec<str> = []
+    let shown: Vec<str> = []
+    for i in 1..inv.args.len() {
+        values.push(inv.args[i].clone())
+        shown.push(quoted(inv.args[i]))
+    }
+    if shown.len() == 1 {
+        r.ran("page.select_option(${code_target(res)}, ${shown[0]})?")
+    } else {
+        r.ran("page.bidi.select_option_with(${target_query(res)}, [${std.text.join(shown, ", ")}])?")
+    }
+    let mark = s.exchanges.len()
+    let tabs = s.tabs.len()
+    page.select_option_with(res.query, values)?
+    page.select(s.current)
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn check(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report, on: bool)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    let res = resolve(mut page, mut s, inv.arg(0))?
+    let method = if on { "check" } else { "uncheck" }
+    r.ran("page.$method(${code_target(res)})?")
+    let mark = s.exchanges.len()
+    let tabs = s.tabs.len()
+    page.set_checked_with(res.query, on)?
+    page.select(s.current)
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn upload(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    let files: Vec<str> = []
+    let shown: Vec<str> = []
+    for name in inv.args {
+        let path = resolve_path(inv.cwd, name)
+        if !(std.sys.Fs.exists(path) ?? false) { fail Failure { message: "file not found: $path" } }
+        shown.push(quoted(path))
+        files.push(path)
+    }
+    let node = ""
+    let input = quoted("input[type=file]")
+    if inv.value("target") is .Some(target) {
+        let res = resolve(mut page, mut s, target)?
+        node = page.wait_for(res.query, .Attached)?
+        input = code_target(res)
+    } else if !s.chooser.is_empty() {
+        node = s.chooser.clone()
+        page.select(s.chooser_context)
+    } else {
+        let res = try { resolve(mut page, mut s, "input[type=file]")? } catch {
+            Failure { .. } => fail Failure { message: "no file chooser is open: click the file input or pass --target" },
+            _ => ?,
+        }
+        node = page.wait_for(res.query, .Attached, 1000)?
+    }
+    if shown.len() == 1 {
+        r.ran("page.upload($input, ${shown[0]})?")
+    } else {
+        let found = "page.bidi.wait_for(bplus.Query.target($input), .Attached)?"
+        r.ran("page.bidi.set_files($found, [${std.text.join(shown, ", ")}])?")
+    }
+    let mark = s.exchanges.len()
+    let tabs = s.tabs.len()
+    page.set_files(node, files)?
+    s.chooser = ""
+    page.select(s.current)
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn dialog(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report, accept: bool)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    catch_up(mut page, mut s)?
+    let .Some(open) = s.dialog.clone() else { fail Failure { message: "no dialog is open" } }
+    use_tab(mut page, mut s)?
+    let text = inv.arg(0)
+    let answer = if text.is_empty() { "" } else { quoted(text) }
+    r.ran(if accept { "page.accept_dialog($answer)?" } else { "page.dismiss_dialog()?" })
+    let mark = s.exchanges.len()
+    let tabs = s.tabs.len()
+    page.handle_prompt(accept, text, open.context)?
+    s.dialog = .None
+    // The click that raised the dialog left its event guard installed.
+    page.select(open.context)
+    try { let _ = page.call_function("() => globalThis.__bplusFinish?.()")? } catch { bplus.Error { .. } => drain(mut page, mut s) }
+    page.select(s.current)
+    after_action(mut page, mut s, inv, mut r, mark, tabs)?
+}
+
+priv fn resize(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    let width = count_number(inv.arg(0))?
+    let height = count_number(inv.arg(1))?
+    r.ran("page.set_viewport($width, $height)?")
+    page.set_viewport(width, height)?
+    report_page(mut page, mut s, mut r)?
+}
+
+priv fn image_bytes(data: str) -> Vec<u8> fails { Failure } {
+    try { std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)? } catch {
+        std.Malformed { .. } => fail Failure { message: "the browser sent invalid base64" },
+    }
+}
+
+priv fn screenshot(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    let target = inv.arg(0)
+    let full = inv.flag("full-page")
+    let element = ""
+    let what = if full { "full page" } else { "viewport" }
+    let picture = quoted(inv.value("filename") ?? "page.png")
+    let code = if full { "page.screenshot($picture, true)?" } else { "page.screenshot($picture)?" }
+    if !target.is_empty() {
+        let res = resolve(mut page, mut s, target)?
+        element = page.wait_for(res.query, .Visible)?
+        what = "element"
+        code = "page.bidi.screenshot(false, page.bidi.wait_for(${target_query(res)}, .Visible)?)?"
+    }
+    let name = inv.value("filename") ?? ""
+    let jpeg = name.ends_with(".jpg") || name.ends_with(".jpeg")
+    let data = page.screenshot(full, element, if jpeg { "image/jpeg" } else { "image/png" })?
+    let path = output_path(inv, "page", "png")?
+    write_file(path, image_bytes(data)?)?
+    r.ran(code)
+    r.answer("- [Screenshot of $what](${shown_path(inv.cwd, path)})")
+    page.select(s.current)
+}
+
+priv fn pdf(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    let data = page.print_pdf()?
+    let path = output_path(inv, "page", "pdf")?
+    write_file(path, image_bytes(data)?)?
+    r.ran("page.bidi.print_pdf()?")
+    r.answer("- [Page as pdf](${shown_path(inv.cwd, path)})")
+}
+
+priv fn depth_option(inv: Invocation) -> u64 fails { Failure } {
+    if inv.value("depth") is .Some(d) { count_number(d)? } else { 0 }
+}
+
+priv fn snapshot(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    catch_up(mut page, mut s)?
+    let boxes = inv.flag("boxes")
+    let limit = depth_option(inv)?
+    let target = inv.arg(0)
+    let yaml = ""
+    if target.is_empty() {
+        yaml = take_snapshot(mut page, mut s, boxes, limit)?
+        report_page(mut page, mut s, mut r)?
+        // Later actions report what changed since this.
+        s.last_url = r.url.clone()
+        s.last_yaml = yaml.clone()
+    } else {
+        let res = resolve(mut page, mut s, target)?
+        let t = bplus.parse_target(target)
+        let prefix = if t.frame > 0 { "f${t.frame}" } else { "" }
+        yaml = capture(mut page, mut s, res.context, res.query.function, prefix, boxes, limit)?
+        report_page(mut page, mut s, mut r)?
+        s.last_yaml = ""
+    }
+    s.revision += 1
+    r.yaml = yaml.clone()
+    r.snapshot_title = "Snapshot r${s.revision}"
+    if inv.value("filename") is .Some(_) {
+        let path = output_path(inv, "page", "yml")?
+        write_file(path, std.bytes.of_str(yaml))?
+        r.snapshot.push("- [Snapshot](${shown_path(inv.cwd, path)})")
+    } else {
+        r.snapshot.push("```yaml")
+        r.snapshot.push(yaml)
+        r.snapshot.push("```")
+    }
+    report_events(mut s, mut r, inv)?
+}
+
+priv fn find(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    catch_up(mut page, mut s)?
+    let query = inv.arg(0)
+    let yaml = take_snapshot(mut page, mut s)?
+    let regex = inv.flag("regex")
+    let arguments = "[{\"type\":\"string\",\"value\":${std.json.encode(yaml)}},{\"type\":\"string\",\"value\":${std.json.encode(query)}},{\"type\":\"boolean\",\"value\":$regex}]"
+    let found = try { eval_text(mut page, find_atom(), arguments)? } catch {
+        bplus.Error { message } => fail Failure { message: "invalid search: $message" },
+    }
+    let matches: Vec<u64> = []
+    for part in found.split(",") {
+        if !part.is_empty() { matches.push(count_number(part)?) }
+    }
+    let total = matches.len()
+    if total == 0 {
+        r.answer("No matches found for ${std.json.encode(query)}.")
+        return
+    }
+    if inv.value("max-results") is .Some(m) {
+        let most = count_number(m)?
+        if matches.len() > most { matches = matches.slice(0, most) }
+    }
+    let excerpt = std.text.join(excerpt_matches(yaml, matches), "\n")
+    let noun = if total == 1 { "match" } else { "matches" }
+    let head = "Found $total $noun for ${std.json.encode(query)}:"
+    if inv.value("filename") is .Some(_) {
+        let path = output_path(inv, "find", "yml")?
+        write_file(path, std.bytes.of_str(excerpt))?
+        r.answer("$head\n- [Matches](${shown_path(inv.cwd, path)})")
+    } else {
+        r.answer("$head\n\n$excerpt")
+    }
+}
+
+/// Evaluate an expression or call a function, in the page's own realm.
+priv fn eval_function(source: str) -> str {
+    let trimmed: str = source.trim().clone()
+    while trimmed.ends_with(";") {
+        let head: str = trimmed[0..trimmed.len() - 1]
+        trimmed = head.clone()
+    }
+    "async (...args) => {\n  const value = (\n$trimmed\n  );\n  const result = typeof value === 'function' ? await value(...args) : await value;\n  return result === undefined ? 'undefined' : JSON.stringify(result, null, 2) ?? String(result);\n}"
+}
+
+priv fn evaluate(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    use_tab(mut page, mut s)?
+    let source = inv.arg(0)
+    let target = inv.arg(1)
+    let arguments = "[]"
+    if !target.is_empty() {
+        let res = resolve(mut page, mut s, target)?
+        let node = page.wait_for(res.query, .Attached)?
+        arguments = "[{\"sharedId\":${std.json.encode(node)}}]"
+    }
+    let mark = s.exchanges.len()
+    let remote = page.call_function(eval_function(source), arguments, "")?
+    let value = bplus.string_value(remote)?
+    if !target.is_empty() {
+        r.ran("page.bidi.call_function(${quoted(source)}, \"[]\", \"\")?")
+    } else {
+        r.ran("page.eval(${quoted(source)})?")
+    }
+    page.select(s.current)
+    settle(mut page, mut s, mark)?
+    if inv.value("filename") is .Some(_) {
+        let path = output_path(inv, "eval", "json")?
+        write_file(path, std.bytes.of_str(value))?
+        r.answer("- [Evaluation result](${shown_path(inv.cwd, path)})")
+    } else {
+        r.answer(value)
+    }
+    report_events(mut s, mut r, inv)?
+}
+
+pub fn tab_lines(mut page: bplus.Client, mut s: Session) -> Vec<str> needs { Driving } fails { bplus.Error, Failure } {
+    let tree = contexts(mut page)?
+    let out: Vec<str> = []
+    for i in 0..s.tabs.len() {
+        let context = s.tabs[i].clone()
+        let title = ""
+        if s.dialog is .None {
+            page.select(context)
+            title = eval_text(mut page, "() => document.title") ?? ""
+        }
+        let current = if context == s.current { "(current) " } else { "" }
+        out.push("- $i: $current[$title](${url_of(tree, context)})")
+    }
+    page.select(s.current)
+    out
+}
+
+priv fn tab_index(s: Session, text: str) -> u64 fails { Failure } {
+    let i = count_number(text)?
+    if i >= s.tabs.len() { fail Failure { message: "tab $i does not exist; there are ${s.tabs.len()}" } }
+    i
+}
+
+priv fn tabs_command(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    catch_up(mut page, mut s)?
+    if inv.command == "tab-new" {
+        new_tab(mut page, mut s)?
+        let url = inv.arg(0)
+        s.last_yaml = ""
+        if url.is_empty() {
+            after_action(mut page, mut s, inv, mut r, s.exchanges.len(), s.tabs.len())?
+        } else {
+            navigate(mut page, mut s, inv, mut r, url)?
+        }
+        r.tabs = tab_lines(mut page, mut s)?
+        return
+    }
+    if inv.command == "tab-close" {
+        let i = if inv.args.is_empty() {
+            use_tab(mut page, mut s)?
+            let at: u64 = 0
+            for k in 0..s.tabs.len() {
+                if s.tabs[k] == s.current { at = k }
+            }
+            at
+        } else {
+            tab_index(s, inv.arg(0))?
+        }
+        let context = s.tabs[i].clone()
+        let closing = context == s.current
+        let _ = page.command("browsingContext.close", "{\"context\":${std.json.encode(context)}}")?
+        catch_up(mut page, mut s)?
+        s.tabs.retain { t => t != context }
+        if closing {
+            s.current = if s.tabs.is_empty() { "" } else { s.tabs[std.num.min(i, s.tabs.len() - 1)].clone() }
+            s.last_yaml = ""
+        }
+        if s.tabs.is_empty() {
+            r.answer("No tabs are open.")
+            return
+        }
+        page.select(s.current)
+        r.answer(std.text.join(tab_lines(mut page, mut s)?, "\n"))
+        return
+    }
+    if inv.command == "tab-select" {
+        let i = tab_index(s, inv.arg(0))?
+        s.current = s.tabs[i].clone()
+        s.last_yaml = ""
+        let _ = page.command("browsingContext.activate", "{\"context\":${std.json.encode(s.current)}}")?
+        r.ran("page.bidi.select(${quoted(s.current)})")
+        page.select(s.current)
+        after_action(mut page, mut s, inv, mut r, s.exchanges.len(), s.tabs.len())?
+        r.tabs = tab_lines(mut page, mut s)?
+        return
+    }
+    use_tab(mut page, mut s)?
+    r.answer(std.text.join(tab_lines(mut page, mut s)?, "\n"))
+}
+
+priv fn level_rank(level: str) -> u64 fails { Failure } {
+    match level {
+        "error" => 0,
+        "warning" | "warn" => 1,
+        "info" | "log" => 2,
+        "debug" => 3,
+        _ => fail Failure { message: "unknown level $level: use error, warning, info or debug" },
+    }
+}
+
+priv fn console(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    catch_up(mut page, mut s)?
+    if inv.flag("clear") {
+        s.console.clear()
+        s.logged = 0
+        s.log_file = ""
+        s.log_lines = 0
+        r.answer("Console cleared.")
+        return
+    }
+    let most = level_rank(if inv.args.is_empty() { "info" } else { inv.arg(0) })?
+    let (errors, warnings) = s.console_counts()
+    let lines: Vec<str> = []
+    for e in s.console {
+        if level_rank(e.level)? <= most { lines.push(console_line(e)) }
+    }
+    let head = "Total messages: ${s.console.len()} (Errors: $errors, Warnings: $warnings)"
+    r.answer(if lines.is_empty() { head } else { "$head\n\n${std.text.join(lines, "\n")}" })
+}
+
+/// Commands that still work while a dialog blocks the page.
+priv fn works_with_dialog(command: str) -> bool {
+    command == "dialog-accept" || command == "dialog-dismiss" || command == "console" || command == "requests" ||
+        command == "request" || command == "request-headers" || command == "response-headers" || command == "route-list" ||
+        command == "upload"
+}
+
+priv fn dispatch(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Report)
+    needs { Driving }
+    fails { bplus.Error, Failure } {
+    if !works_with_dialog(inv.command) && s.dialog is .Some(d) {
+        fail Failure { message: "${inv.command} is blocked by an open \"${d.kind}\" dialog with message \"${d.message}\"; run dialog-accept or dialog-dismiss first." }
+    }
+    match inv.command {
+        "goto" => navigate(mut page, mut s, inv, mut r, inv.arg(0))?,
+        "go-back" => traverse(mut page, mut s, inv, mut r, -1)?,
+        "go-forward" => traverse(mut page, mut s, inv, mut r, 1)?,
+        "reload" => reload(mut page, mut s, inv, mut r)?,
+        "click" => click(mut page, mut s, inv, mut r, 1)?,
+        "dblclick" => click(mut page, mut s, inv, mut r, 2)?,
+        "type" => type_text(mut page, mut s, inv, mut r)?,
+        "press" | "keydown" | "keyup" => key(mut page, mut s, inv, mut r)?,
+        "mousemove" | "mousedown" | "mouseup" | "mousewheel" => mouse(mut page, mut s, inv, mut r)?,
+        "fill" => fill(mut page, mut s, inv, mut r)?,
+        "hover" => hover(mut page, mut s, inv, mut r)?,
+        "drag" => drag(mut page, mut s, inv, mut r)?,
+        "select" => select(mut page, mut s, inv, mut r)?,
+        "check" => check(mut page, mut s, inv, mut r, true)?,
+        "uncheck" => check(mut page, mut s, inv, mut r, false)?,
+        "upload" => upload(mut page, mut s, inv, mut r)?,
+        "dialog-accept" => dialog(mut page, mut s, inv, mut r, true)?,
+        "dialog-dismiss" => dialog(mut page, mut s, inv, mut r, false)?,
+        "resize" => resize(mut page, mut s, inv, mut r)?,
+        "screenshot" => screenshot(mut page, mut s, inv, mut r)?,
+        "pdf" => pdf(mut page, mut s, inv, mut r)?,
+        "snapshot" => snapshot(mut page, mut s, inv, mut r)?,
+        "find" => find(mut page, mut s, inv, mut r)?,
+        "eval" => evaluate(mut page, mut s, inv, mut r)?,
+        "tab-list" | "tab-new" | "tab-close" | "tab-select" => tabs_command(mut page, mut s, inv, mut r)?,
+        "console" => console(mut page, mut s, inv, mut r)?,
+        "state-save" | "state-load" | "cookie-list" | "cookie-get" | "cookie-set" | "cookie-delete" | "cookie-clear" =>
+            storage_command(mut page, mut s, inv, mut r)?,
+        "localstorage-list" | "localstorage-get" | "localstorage-set" | "localstorage-delete" | "localstorage-clear" |
+        "sessionstorage-list" | "sessionstorage-get" | "sessionstorage-set" | "sessionstorage-delete" | "sessionstorage-clear" =>
+            web_storage_command(mut page, mut s, inv, mut r)?,
+        "requests" | "request" | "request-headers" | "request-body" | "response-headers" | "response-body" =>
+            requests_command(mut page, mut s, inv, mut r)?,
+        "route" | "route-list" | "unroute" | "network-state-set" => route_command(mut page, mut s, inv, mut r)?,
+        _ => fail Failure { message: "${inv.command} is not a session command" },
+    }
+}
+
+/// Run one command and render what it reports.
+pub fn execute(mut page: bplus.Client, mut s: Session, inv: Invocation) -> Response needs { Driving } {
+    let r = Report {}
+    try { catch_up(mut page, mut s)? } catch { bplus.Error { message } => r.failed = message }
+    if r.failed.is_empty() {
+        if s.dialog is .None && s.tabs.contains(s.current.clone()) {
+            page.select(s.current)
+            s.document = loaded_document(mut page)
+        }
+        try { dispatch(mut page, mut s, inv, mut r)? } catch {
+            bplus.Error { message } => r.failed = message,
+            Failure { message } => r.failed = message,
+        }
+    }
+    page.command_timeout_ms = 15000
+    page.select(s.current)
+    drain(mut page, mut s)
+    report_modal(s, mut r)
+    let code: u64 = if r.failed.is_empty() { 0 } else { 1 }
+    Response { code, out: r.render(inv) }
+}

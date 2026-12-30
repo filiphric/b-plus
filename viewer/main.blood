@@ -1,0 +1,67 @@
+namespace viewer
+
+const USAGE: str = """
+Usage: b-plus-ui [--runs DIR] [TRACE] [-- RUNNER ARGS...]
+
+  TRACE     open the trace in this directory
+  RUNNER    command that runs the tests and records them
+  --runs    where runs are kept (default .b-plus-ui)
+"""
+
+priv struct Options { runs: str = ".b-plus-ui", trace: str = "", runner: Vec<str> = [] }
+
+priv fn parse(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--" {
+            o.runner = args.view_of()[i + 1..].to_vec()
+            break
+        }
+        if args[i] == "--runs" && i + 1 < args.len() {
+            o.runs = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if args[i].starts_with("-") || !o.trace.is_empty() { return .None }
+        o.trace = args[i].clone()
+        i += 1
+    }
+    .Some(o)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let .Some(o) = parse(args) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let state = State { now_ms: wall_ms() }
+        if !o.runner.is_empty() {
+            let known = try { list_tests(o.runner)? } catch { e => {
+                std.sys.Stdio.eprintln("b-plus-ui: ${e.message}")
+                return 1
+            } }
+            state.name = known.name.clone()
+            state.plan = known.tests.clone()
+        }
+        state.history = history(o.runs)
+        if !o.trace.is_empty() {
+            let .Some(run) = load(o.trace) else {
+                std.sys.Stdio.eprintln("b-plus-ui: no trace in ${o.trace}")
+                return 1
+            }
+            state.open_saved(run.clone(), o.trace)
+        } else if !state.history.is_empty() {
+            // Begin where the last session ended.
+            let dir = state.history[0].dir.clone()
+            if load(dir) is .Some(run) { state.open_saved(run.clone(), dir) }
+        }
+        if o.runner.is_empty() && o.trace.is_empty() { state.side = .Runs }
+        window(mut state, o)
+        0
+    }
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }

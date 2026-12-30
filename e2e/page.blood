@@ -1,0 +1,375 @@
+namespace e2e
+
+/// The tab of one test. Targets are CSS, `text=...`, XPath or Playwright-style
+/// locators such as `getByRole('button', { name: 'Save' })`. Actions wait until
+/// their target is actionable, assertions until they hold.
+pub struct Page {
+    /// The BiDi client behind the page, for anything Page does not cover.
+    pub bidi: bplus.Client,
+    priv base_url: str,
+    priv action_timeout_ms: u64,
+    priv test_timeout_ms: u64,
+    priv deadline_ns: u64,
+    priv recorder: Option<recorder.Recorder>,
+}
+
+fn Page.new(move bidi: bplus.Client, o: Options, start: u64, move recorder: Option<recorder.Recorder>) -> Page {
+    Page {
+        bidi,
+        base_url: o.app.clone(),
+        action_timeout_ms: o.action_timeout_ms,
+        test_timeout_ms: o.test_timeout_ms,
+        deadline_ns: start + o.test_timeout_ms * 1_000_000,
+        recorder,
+    }
+}
+
+/// Give back the browser connection and the recorder for the next test.
+fn Page.release(move p: Page) -> (bplus.Client, Option<recorder.Recorder>) {
+    let Page { bidi, base_url: _, action_timeout_ms: _, test_timeout_ms: _, deadline_ns: _, recorder } = move p
+    (move bidi, move recorder)
+}
+
+/// Start the test in the trace, if there is one. Returns why it could not.
+fn Page.start_recording(mut p: Page, suite: str, title: str) -> Option<str> needs { Test } {
+    let failed: Option<str> = .None
+    match move p.recorder.take() {
+        .Some(rec) => {
+            try { rec.start_test(mut p.bidi, suite, title)? } catch {
+                bplus.Error { message } => { failed = .Some(message) },
+            }
+            p.recorder = .Some(move rec)
+        },
+        .None => {},
+    }
+    failed
+}
+
+fn Page.stop_recording(mut p: Page, move error: Option<str>) needs { Test } {
+    match move p.recorder.take() {
+        .Some(rec) => {
+            try { rec.end_test(mut p.bidi, error)? } catch {
+                bplus.Error { message } => std.sys.Stdio.eprintln("b-plus: $message"),
+            }
+            p.recorder = .Some(move rec)
+        },
+        .None => {},
+    }
+}
+
+/// How much longer the next command may wait.
+fn Page.left(p: Page) -> u64 needs { std.sys.Clock } fails { bplus.Error } {
+    let now = std.sys.Clock.now()
+    if now >= p.deadline_ns {
+        fail bplus.Error { message: "the test ran longer than ${p.test_timeout_ms / 1000}s" }
+    }
+    std.num.min(p.action_timeout_ms, (p.deadline_ns - now) / 1_000_000 + 1)
+}
+
+/// A value inside a step's message, where the test UI reads "**" as markup.
+fn shown(value: str) -> str { std.text.replace(value, "**", "*") }
+
+/// A recorded step. Locators carry their query so the viewer can mark matches.
+fn step(name: str, message: str, target: str = "", kind: trace.Kind = .Action, pointer: bool = false) -> recorder.Step {
+    let query = if target.is_empty() || bplus.parse_target(target).kind is .Css { "" } else { bplus.Query.target(target).function.clone() }
+    recorder.Step { name: name.clone(), message: message.clone(), target: target.clone(), query, kind, pointer }
+}
+
+/// A command that opens a dialog is done. The dialog waits for accept_dialog
+/// or dismiss_dialog.
+priv fn unless_dialog(move outcome: Result<(), bplus.Error>) -> Result<(), bplus.Error> {
+    if outcome is .Err(failed) {
+        if failed.message.contains("a user prompt opened") { return .Ok(()) }
+    }
+    move outcome
+}
+
+/// Run one command, record it when tracing, and name it when it fails.
+fn Page.act(mut p: Page, move s: recorder.Step, body: (mut bplus.Client) -> Result<(), bplus.Error>)
+    needs { Test } fails { bplus.Error } {
+    let label = if s.target.is_empty() { s.name.clone() } else { "${s.name} ${s.target}" }
+    let outcome: Result<(), bplus.Error> = match move p.recorder.take() {
+        .Some(rec) => {
+            let recorded = try { rec.step(mut p.bidi, s) { mut c => unless_dialog(body(mut c)) }? }
+            p.recorder = .Some(move rec)
+            move recorded
+        },
+        .None => unless_dialog(body(mut p.bidi)),
+    }
+    // Nothing else reads the events of an unrecorded page.
+    let _ = p.bidi.take_events()
+    if outcome is .Err(failed) { fail bplus.Error { message: "$label: ${failed.message}" } }
+}
+
+/// Where `goto` leads: relative URLs are resolved against base_url.
+fn resolve_url(base: str, url: str) -> str fails { bplus.Error } {
+    if url.contains("://") || url.starts_with("data:") || url.starts_with("about:") { return url.clone() }
+    if base.is_empty() {
+        fail bplus.Error { message: "goto \"$url\": set base_url in b-plus.toml, or pass a full URL" }
+    }
+    if url.starts_with("/") { return "${origin_of(base)}$url" }
+    if base.ends_with("/") { "$base$url" } else { "$base/$url" }
+}
+
+priv fn origin_of(url: str) -> str {
+    let parts = url.split("/")
+    if parts.len() < 3 { return url.clone() }
+    "${parts[0]}//${parts[2]}"
+}
+
+/// Open a URL, or a path below base_url, and wait for the page to load.
+pub fn Page.goto(mut p: Page, url: str) needs { Test } fails { bplus.Error } {
+    let full = resolve_url(p.base_url, url)?
+    p.act(step("goto", url, "", .Setup)) { mut c => try c.navigate(full) }?
+}
+
+/// Load this HTML instead of a URL.
+pub fn Page.set_content(mut p: Page, html: str) needs { Test } fails { bplus.Error } {
+    let url = "data:text/html;charset=utf-8;base64,${std.enc.base64_str(std.bytes.of_str(html), .Standard)}"
+    p.act(step("set_content", "", "", .Setup)) { mut c => try c.navigate(url) }?
+}
+
+pub fn Page.reload(mut p: Page) needs { Test } fails { bplus.Error } {
+    p.act(step("reload", "")) { mut c => try c.reload() }?
+}
+
+pub fn Page.go_back(mut p: Page) needs { Test } fails { bplus.Error } {
+    p.act(step("go_back", "")) { mut c => try c.traverse(-1) }?
+}
+
+pub fn Page.go_forward(mut p: Page) needs { Test } fails { bplus.Error } {
+    p.act(step("go_forward", "")) { mut c => try c.traverse(1) }?
+}
+
+priv fn Page.press_on(mut p: Page, name: str, target: str, button: u64 = 0, count: u64 = 1)
+    needs { Test } fails { bplus.Error } {
+    let query = bplus.Query.target(target)
+    let timeout_ms = p.left()?
+    p.act(step(name, target, target, .Action, true)) { mut c =>
+        try c.click_with(query, bplus.Press { button, count, timeout_ms })
+    }?
+}
+
+pub fn Page.click(mut p: Page, target: str) needs { Test } fails { bplus.Error } {
+    p.press_on("click", target)?
+}
+
+pub fn Page.dblclick(mut p: Page, target: str) needs { Test } fails { bplus.Error } {
+    p.press_on("dblclick", target, 0, 2)?
+}
+
+pub fn Page.right_click(mut p: Page, target: str) needs { Test } fails { bplus.Error } {
+    p.press_on("right_click", target, 2, 1)?
+}
+
+/// Replace the value of an input, textarea or editable element.
+pub fn Page.fill(mut p: Page, target: str, text: str) needs { Test } fails { bplus.Error } {
+    let query = bplus.Query.target(target)
+    let ms = p.left()?
+    p.act(step("fill", "**${shown(target)}** ${shown(text)}", target, .Action, true)) { mut c =>
+        try c.fill_with(query, text, false, ms)
+    }?
+}
+
+/// Type into the focused element, one key at a time.
+pub fn Page.type_text(mut p: Page, text: str) needs { Test } fails { bplus.Error } {
+    let _ = p.left()?
+    p.act(step("type", text)) { mut c => try c.keys(text) }?
+}
+
+/// Press a key or a chord on the focused element, such as "Enter" or "Control+A".
+pub fn Page.press(mut p: Page, key: str) needs { Test } fails { bplus.Error } {
+    let _ = p.left()?
+    p.act(step("press", key)) { mut c => try c.press(key) }?
+}
+
+pub fn Page.hover(mut p: Page, target: str) needs { Test } fails { bplus.Error } {
+    let query = bplus.Query.target(target)
+    let ms = p.left()?
+    p.act(step("hover", target, target, .Action, true)) { mut c => try c.hover_with(query, ms) }?
+}
+
+priv fn Page.set_checked_to(mut p: Page, name: str, target: str, checked: bool) needs { Test } fails { bplus.Error } {
+    let query = bplus.Query.target(target)
+    let ms = p.left()?
+    p.act(step(name, target, target, .Action, true)) { mut c => try c.set_checked_with(query, checked, ms) }?
+}
+
+pub fn Page.check(mut p: Page, target: str) needs { Test } fails { bplus.Error } {
+    p.set_checked_to("check", target, true)?
+}
+
+pub fn Page.uncheck(mut p: Page, target: str) needs { Test } fails { bplus.Error } {
+    p.set_checked_to("uncheck", target, false)?
+}
+
+/// Pick an option of a <select> by value or label.
+pub fn Page.select_option(mut p: Page, target: str, value: str) needs { Test } fails { bplus.Error } {
+    let query = bplus.Query.target(target)
+    let ms = p.left()?
+    let values: Vec<str> = [value.clone()]
+    p.act(step("select_option", "**${shown(target)}** ${shown(value)}", target)) { mut c =>
+        try c.select_option_with(query, values.clone(), ms)
+    }?
+}
+
+/// Choose a file in a file input.
+pub fn Page.upload(mut p: Page, target: str, path: str) needs { Test } fails { bplus.Error } {
+    let file = std.sys.Fs.resolve(path) ?? fail bplus.Error { message: "upload: no file at $path" }
+    let query = bplus.Query.target(target)
+    let ms = p.left()?
+    let files: Vec<str> = [move file]
+    p.act(step("upload", "**${shown(target)}** ${shown(path)}", target)) { mut c =>
+        try {
+            let node = c.wait_for(query, .Attached, ms)?
+            c.set_files(node, files.clone())?
+        }
+    }?
+}
+
+pub fn Page.drag(mut p: Page, from: str, to: str) needs { Test } fails { bplus.Error } {
+    let source = bplus.Query.target(from)
+    let dest = bplus.Query.target(to)
+    let _ = p.left()?
+    p.act(step("drag", "**${shown(from)}** to **${shown(to)}**", from, .Action, true)) { mut c => try c.drag_with(source, dest) }?
+}
+
+/// Answer the open dialog, waiting for one to appear.
+priv fn Page.answer_dialog(mut p: Page, name: str, accept: bool, text: str) needs { Test } fails { bplus.Error } {
+    let ms = p.left()?
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while !p.bidi.prompt_open() {
+        if std.sys.Clock.now() >= until { fail bplus.Error { message: "$name: no dialog appeared" } }
+        let _ = p.bidi.pump(10)?
+    }
+    p.act(step(name, "")) { mut c => try c.handle_prompt(accept, text) }?
+}
+
+/// Accept an alert, confirm or prompt. `text` answers a prompt.
+pub fn Page.accept_dialog(mut p: Page, text: str = "") needs { Test } fails { bplus.Error } {
+    p.answer_dialog("accept_dialog", true, text)?
+}
+
+pub fn Page.dismiss_dialog(mut p: Page) needs { Test } fails { bplus.Error } {
+    p.answer_dialog("dismiss_dialog", false, "")?
+}
+
+/// Answer requests whose URL matches this glob, for example "**/api/todos".
+pub fn Page.route(mut p: Page, pattern: str, body: str, status: u64 = 200, content_type: str = "application/json")
+    needs { Test } fails { bplus.Error } {
+    p.bidi.route(bplus.Route {
+        pattern: pattern.clone(), status, body: body.clone(), content_type: content_type.clone(),
+        headers: [], remove_headers: [], fulfill: true,
+    })?
+}
+
+/// Fail requests whose URL matches this glob.
+pub fn Page.abort_requests(mut p: Page, pattern: str) needs { Test } fails { bplus.Error } {
+    p.bidi.route(bplus.Route { pattern: pattern.clone(), headers: [], remove_headers: [], abort: true })?
+}
+
+pub fn Page.set_viewport(mut p: Page, width: u64, height: u64) needs { Test } fails { bplus.Error } {
+    p.bidi.set_viewport(width, height)?
+}
+
+/// JavaScript that answers with text whatever `source` comes to. A function is
+/// called, a promise is awaited, and anything but a string is given as JSON.
+fn text_of(source: str) -> str {
+    let code: str = source.trim().clone()
+    while code.ends_with(";") {
+        let head: str = code[0..code.len() - 1].clone()
+        code = head
+    }
+    "(async () => {\n  const value = (\n$code\n  );\n  const result = await (typeof value === 'function' ? value() : value);\n  return typeof result === 'string' ? result : JSON.stringify(result) ?? String(result);\n})()"
+}
+
+/// Run a JavaScript expression or function in the page and return its result:
+/// a string as it is, anything else as JSON.
+pub fn Page.eval(mut p: Page, source: str) -> str needs { Test } fails { bplus.Error } {
+    p.bidi.evaluate_string(text_of(source))?
+}
+
+pub fn Page.url(mut p: Page) -> str needs { Test } fails { bplus.Error } {
+    p.bidi.evaluate_string("location.href")?
+}
+
+pub fn Page.title(mut p: Page) -> str needs { Test } fails { bplus.Error } {
+    p.bidi.evaluate_string("document.title")?
+}
+
+/// The text content of an element, with white space collapsed.
+pub fn Page.text(mut p: Page, target: str) -> str needs { Test } fails { bplus.Error } {
+    p.read("text", target, "read_text")?
+}
+
+/// The value of an input, textarea or select.
+pub fn Page.value(mut p: Page, target: str) -> str needs { Test } fails { bplus.Error } {
+    p.read("value", target, "read_value")?
+}
+
+priv fn Page.read(mut p: Page, name: str, target: str, kind: str) -> str needs { Test } fails { bplus.Error } {
+    let ms = p.left()?
+    let verdict = settle(mut p.bidi, bplus.Query.target(target), kind, "", ms)?
+    if !verdict.ok { fail bplus.Error { message: "$name $target: ${verdict.got}" } }
+    verdict.got.clone()
+}
+
+/// Save a PNG of the viewport, or of the whole document with `full_page`.
+pub fn Page.screenshot(mut p: Page, path: str, full_page: bool = false) needs { Test } fails { bplus.Error } {
+    let data = p.bidi.screenshot(full_page)?
+    let image = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? fail bplus.Error { message: "screenshot: the browser sent no image" }
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? fail bplus.Error { message: "screenshot: cannot create $parent" } }
+    std.sys.Fs.write(path, image) ?? fail bplus.Error { message: "screenshot: cannot write $path" }
+}
+
+/// Lower-case letters and digits separated by single dashes.
+priv fn slug(text: str) -> str {
+    let out: str = ""
+    let gap = false
+    for cp in std.text.ascii_lower_str(text).chars() {
+        let keep = (cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9')
+        if !keep {
+            gap = !out.is_empty()
+            continue
+        }
+        if out.len() >= 80 { break }
+        if gap { out.push("-") }
+        gap = false
+        out.push(std.text.from_scalar(cp))
+    }
+    out
+}
+
+/// A picture of a failed test, or "" when the page cannot give one.
+fn Page.failure_picture(mut p: Page, dir: str, suite: str, title: str) -> str needs { Test } {
+    let path = std.path.join(dir, "${slug(suite)}-${slug(title)}.png")
+    try { p.screenshot(path)? } catch { bplus.Error { .. } => return "" }
+    path
+}
+
+/// Give the test a tab in a user context of its own, so no cookies or storage
+/// leak between tests. Returns the context.
+fn Page.open_tab(mut p: Page, width: u64, height: u64) -> str needs { Test } fails { bplus.Error } {
+    let made = p.bidi.command("browser.createUserContext", "{}")?
+    let user = result_field(made, "userContext")?
+    let tab = p.bidi.command("browsingContext.create", "{\"type\":\"tab\",\"userContext\":${std.json.encode(user)}}")?
+    p.bidi.select(result_field(tab, "context")?)
+    p.bidi.set_viewport(width, height)?
+    user
+}
+
+priv fn result_field(raw: str, name: str) -> str fails { bplus.Error } {
+    try { std.json.Cursor.new(raw).field("result")?.field(name)?.as_str()? } catch {
+        std.json.Bad { .. } => fail bplus.Error { message: "the browser did not return a $name" },
+    }
+}
+
+/// Close the test's tabs. Failures only matter to the next test, which will
+/// report them.
+fn Page.close_tab(mut p: Page, user_context: str) needs { Test } {
+    let _ = p.bidi.unroute() ?? 0
+    let params = "{\"userContext\":${std.json.encode(user_context)}}"
+    let _ = p.bidi.command("browser.removeUserContext", params) ?? ""
+    let _ = p.bidi.take_events()
+}

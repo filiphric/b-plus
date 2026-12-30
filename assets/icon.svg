@@ -1,4 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#7c3aed"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">BP</text>
+  <rect width="64" height="64" rx="14" fill="#080808"/>
+  <g transform="translate(13 11)">
+    <path fill="#ededed" d="M9 9V0h15a12 12 0 0 1 7.937 21A12 12 0 0 1 24 42H9v-9h6v3h9a6 6 0 0 0 0-12v-6a6 6 0 0 0 0-12h-9v3z"/>
+    <path fill="#e5132b" d="M9 9h6v9h9v6h-9v9H9v-9H0v-6h9z"/>
+  </g>
 </svg>

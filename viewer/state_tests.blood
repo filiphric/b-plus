@@ -1,0 +1,269 @@
+namespace viewer
+
+/// A runner with three tests and a run of two of them. One failed.
+priv fn demo() -> State {
+    let s = State { plan: [trace.Planned { suite: "boards", title: "creates a board" }, trace.Planned { suite: "cards", title: "adds a card" }, trace.Planned { suite: "cards", title: "deletes a card" }] }
+    s.show(sample(), "run")
+    s
+}
+
+/// Handle a message. True when the window should close.
+priv fn send(mut s: State, move msg: Msg) -> bool {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, move msg, mut cmds)
+    !cmds.is_empty()
+}
+
+/// The picture on the stage and which side of its step it is.
+priv fn shown(s: State) -> (str, bool) {
+    if s.scene() is .Some(x) { (x.shot.file.clone(), x.before) } else { ("", false) }
+}
+
+test "a click pins a step and another click lets it go" {
+    let s = demo()
+    assert s.focus() is .None
+    send(mut s, .Pin(2))
+    assert s.pinned == .Some(2)
+    assert s.chosen == .Some(.Case { ix: 0 })
+    assert shown(s) == ("3.jpg", false)
+    send(mut s, .Before(true))
+    assert shown(s) == ("2.jpg", true)
+    send(mut s, .Pin(2))
+    assert s.pinned is .None
+    send(mut s, .Pin(99))
+    assert s.pinned is .None
+}
+
+test "pointing at a step shows its pictures in turn" {
+    let s = demo()
+    s.hover.set(3)
+    assert shown(s) == ("2.jpg", true)
+    send(mut s, .Beat)
+    assert shown(s) == ("3.jpg", false)
+    // A check has one picture.
+    s.hover.set(4)
+    let .Some(only) = s.scene() else { fail std.NotFound {} }
+    assert !only.sides
+    // Without pointer and pin it is the last picture of the test.
+    s.hover.set(0)
+    let .Some(last) = s.scene() else { fail std.NotFound {} }
+    assert last.command is .None
+    assert last.shot.file == "4.jpg"
+    send(mut s, .Choose(.Case { ix: 0 }))
+    assert shown(s) == ("3.jpg", false)
+}
+
+test "pointing at the pulse shows any step and changes nothing" {
+    let s = demo()
+    send(mut s, .Pin(4))
+    send(mut s, .Peek(2))
+    assert s.focus() == .Some(1)
+    assert shown(s) == ("2.jpg", false)
+    assert s.pinned == .Some(4)
+    assert s.head() == .Some((4, 1.0))
+    send(mut s, .Peek(0))
+    assert s.focus() == .Some(4)
+    s.playing = true
+    send(mut s, .Peek(2))
+    assert s.focus() == .Some(4)
+}
+
+test "arrow keys walk through the steps and stop at the ends" {
+    let s = demo()
+    send(mut s, .Walk(-1))
+    assert s.pinned == .Some(4)
+    assert s.reveal
+    send(mut s, .Walk(1))
+    assert s.pinned == .Some(4)
+    // The step before is in another test.
+    send(mut s, .Walk(-1))
+    assert (s.pinned, s.case()) == (.Some(3), .Some(0))
+    send(mut s, .Unpin)
+    send(mut s, .Walk(1))
+    send(mut s, .Walk(-1))
+    assert s.pinned == .Some(0)
+}
+
+test "the play head stands where the pulse was pressed" {
+    let s = demo()
+    assert s.head() is .None
+    send(mut s, .Seek { ix: 2, part: 0.25 })
+    assert s.playhead_us == 325_000
+    assert shown(s) == ("2.jpg", true)
+    assert s.head() == .Some((2, 0.0))
+    send(mut s, .Seek { ix: 2, part: 0.75 })
+    assert s.playhead_us == 375_000
+    assert shown(s) == ("3.jpg", false)
+    assert s.head() == .Some((2, 1.0))
+    send(mut s, .Seek { ix: 99, part: 0.5 })
+    assert s.pinned == .Some(2)
+}
+
+test "playing goes through a test, into the next one and over again" {
+    let s = demo()
+    send(mut s, .Choose(.Case { ix: 0 }))
+    send(mut s, .Play)
+    assert s.playing
+    assert s.head() == .Some((0, 0.0))
+    let beats: u64 = 0
+    while s.playing && beats < 1_000 {
+        send(mut s, .Beat)
+        beats += 1
+    }
+    assert !s.playing
+    assert (s.pinned, s.case()) == (.Some(4), .Some(1))
+    // The end of a test is no place to go on from.
+    send(mut s, .Play)
+    assert s.playing
+    assert s.playhead_us == 500_000
+    assert s.before
+    send(mut s, .Pin(1))
+    assert !s.playing
+}
+
+test "a test outside the run plays the whole run" {
+    let s = demo()
+    send(mut s, .Choose(.Planned { ix: 1 }))
+    assert s.case() is .None
+    assert s.scene() is .None
+    send(mut s, .Play)
+    assert (s.playing, s.pinned) == (true, .Some(0))
+}
+
+test "a run opens where it broke" {
+    let s = demo()
+    s.open_saved(sample(), "other")
+    assert (s.dir.clone(), s.chosen, s.pinned) == ("other", .Some(.Case { ix: 1 }), .Some(4))
+    // One without a failure opens with its first test.
+    let good = sample(15)
+    good.close()
+    s.open_saved(good, "good")
+    assert (s.chosen, s.pinned) == (.Some(.Case { ix: 0 }), .None)
+    assert shown(s) == ("3.jpg", false)
+}
+
+test "the next failure comes around" {
+    let s = demo()
+    s.run.cases[0].status = .Failed
+    s.run.commands[2].status = .Failed
+    send(mut s, .NextFailure)
+    assert (s.case(), s.pinned) == (.Some(0), .Some(2))
+    send(mut s, .NextFailure)
+    assert (s.case(), s.pinned) == (.Some(1), .Some(4))
+    send(mut s, .NextFailure)
+    assert s.case() == .Some(0)
+}
+
+test "the view goes along with a run until something is chosen" {
+    let s = demo()
+    s.live = .Running
+    s.show(sample(9), "run")
+    assert s.following()
+    assert (s.case(), s.head()) == (.Some(0), .Some((2, 1.0)))
+    assert shown(s) == ("2.jpg", false)
+    send(mut s, .Pin(0))
+    assert !s.following()
+    send(mut s, .Unpin)
+    assert s.following()
+    // It ends at the failure.
+    s.run = sample()
+    s.settle()
+    assert (s.busy(), s.pinned) == (false, .Some(4))
+}
+
+test "the end of a run leaves a chosen test alone" {
+    let s = demo()
+    s.live = .Running
+    send(mut s, .Choose(.Case { ix: 0 }))
+    s.settle()
+    assert (s.case(), s.pinned) == (.Some(0), .None)
+}
+
+test "starting tests while others run stops those first" {
+    let s = demo()
+    s.side = .Runs
+    send(mut s, .Launch(Scope { suites: ["boards"] }))
+    assert s.side is .Tests
+    assert s.scope == Scope { suites: ["boards"] }
+    assert s.asks == [.Start(Scope { suites: ["boards"] })]
+    s.asks.clear()
+
+    s.live = .Running
+    send(mut s, .Launch(Scope { suites: ["cards"] }))
+    assert s.asks == [.Stop]
+    assert s.scope == Scope { suites: ["boards"] }
+    assert s.next == .Some(Scope { suites: ["cards"] })
+    send(mut s, .Halt)
+    assert s.next is .None
+}
+
+test "a runner is needed to start tests" {
+    let s = State {}
+    s.show(sample(), "run")
+    send(mut s, .Again)
+    send(mut s, .Launch(Scope {}))
+    assert s.asks.is_empty()
+}
+
+test "closing waits for the browser of a run, once" {
+    let s = demo()
+    assert send(mut s, .Quit)
+    s.live = .Running
+    assert !send(mut s, .Quit)
+    assert s.asks == [.Stop]
+    s.live = .Stopping
+    assert send(mut s, .Quit)
+}
+
+test "a saved run knows which tests to run again" {
+    let s = demo()
+    let run = sample()
+    run.cases.truncate(1)
+    // The only test of its suite.
+    assert scope_of(s, run) == Scope { suites: ["boards"] }
+    // One of two.
+    let run = sample()
+    let _ = run.cases.remove(0)?
+    assert scope_of(s, run) == Scope { suites: ["cards"], title: "deletes a card" }
+    // Everything the runner has.
+    let run = sample()
+    run.cases.push(Case { suite: "cards", title: "adds a card" })
+    assert scope_of(s, run) == Scope {}
+}
+
+test "the list has the tests of the runner and the outcomes of the run" {
+    let s = demo()
+    assert s.rows() == [.Case { ix: 0 }, .Planned { ix: 1 }, .Case { ix: 1 }]
+    // A test the runner does not have any more is still there.
+    s.run.cases.push(Case { suite: "old", title: "gone" })
+    assert s.rows() == [.Case { ix: 0 }, .Planned { ix: 1 }, .Case { ix: 1 }, .Case { ix: 2 }]
+    assert s.offers("cards", "adds a card")
+    assert !s.offers("old", "gone")
+}
+
+test "the filter looks at suites and tests" {
+    let s = demo()
+    s.side = .Runs
+    s.panel = false
+    send(mut s, .Filter("DELETES"))
+    assert s.side is .Tests
+    assert s.panel
+    assert s.rows() == [.Case { ix: 1 }]
+    send(mut s, .Filter(" cards "))
+    assert s.rows() == [.Planned { ix: 1 }, .Case { ix: 1 }]
+    send(mut s, .CloseFilter)
+    assert s.rows().len() == 3
+}
+
+test "escape takes back one thing at a time" {
+    let s = demo()
+    send(mut s, .Pin(2))
+    send(mut s, .Filter("x"))
+    send(mut s, .Shortcuts(true))
+    send(mut s, .Unpin)
+    assert (s.shortcuts, s.filter is .Some(_)) == (false, true)
+    send(mut s, .Unpin)
+    assert (s.filter is .Some(_), s.pinned) == (false, .Some(2))
+    send(mut s, .Unpin)
+    assert (s.pinned, s.case()) == (.None, .Some(0))
+}

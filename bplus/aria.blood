@@ -1,0 +1,333 @@
+namespace bplus
+
+// Role and name rules shared by locators and accessibility snapshots. They
+// follow Playwright so the same `getByRole` call finds the same elements.
+
+/// Role, name and visibility helpers. Declare them inside each query so their
+/// caches never outlive one look at the page.
+pub fn aria_helpers() -> str {
+    r#"
+  const hiddenCache = new Map();
+  const norm = s => s.replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ');
+  const flat = s => s.split('\xA0').map(c => c.replace(/\r\n/g, '\n').replace(/[\u200b\u00ad]/g, '').replace(/\s\s*/g, ' ')).join('\xA0').trim();
+  const tagOf = e => typeof e.tagName === 'string' ? e.tagName.toUpperCase() : String(e.nodeName).toUpperCase();
+  const styleOf = e => e.ownerDocument.defaultView?.getComputedStyle(e);
+  const parentOf = e => e.parentElement || e.getRootNode?.().host || null;
+  const closestAcross = (e, selector) => {
+    while (e) {
+      const found = e.closest(selector);
+      if (found) return found;
+      e = e.getRootNode().host;
+    }
+    return null;
+  };
+  const idRefs = (e, ref) => {
+    const root = e.getRootNode();
+    if (!ref || !root.querySelector) return [];
+    const out = [];
+    for (const id of ref.split(/\s+/).filter(Boolean)) {
+      const found = root.querySelector('#' + CSS.escape(id));
+      if (found && !out.includes(found)) out.push(found);
+    }
+    return out;
+  };
+  const validRoles = new Set(('alert alertdialog application article banner blockquote button caption cell checkbox code ' +
+    'columnheader combobox complementary contentinfo definition deletion dialog directory document emphasis feed figure ' +
+    'form generic grid gridcell group heading img insertion link list listbox listitem log main mark marquee math meter ' +
+    'menu menubar menuitem menuitemcheckbox menuitemradio navigation none note option paragraph presentation progressbar ' +
+    'radio radiogroup region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status strong ' +
+    'subscript superscript switch tab table tablist tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem').split(' '));
+  const globalAria = ['aria-atomic','aria-busy','aria-controls','aria-current','aria-describedby','aria-details','aria-dropeffect',
+    'aria-flowto','aria-grabbed','aria-hidden','aria-keyshortcuts','aria-label','aria-labelledby','aria-live','aria-owns','aria-relevant','aria-roledescription'];
+  const hasGlobalAria = e => globalAria.some(a => e.hasAttribute(a));
+  const landmarkBlockers = 'article:not([role]),aside:not([role]),main:not([role]),nav:not([role]),section:not([role]),[role=article],[role=complementary],[role=main],[role=navigation],[role=region]';
+  const namedByAria = e => e.hasAttribute('aria-label') || e.hasAttribute('aria-labelledby');
+  const explicitRole = e => (e.getAttribute('role') || '').split(' ').map(r => r.trim()).find(r => validRoles.has(r)) || null;
+  const inputRoles = {button: 'button', checkbox: 'checkbox', image: 'button', number: 'spinbutton', radio: 'radio', range: 'slider', reset: 'button', submit: 'button'};
+  const tagRoles = {ARTICLE: 'article', ASIDE: 'complementary', BLOCKQUOTE: 'blockquote', BUTTON: 'button', CAPTION: 'caption',
+    CODE: 'code', DATALIST: 'listbox', DD: 'definition', DEL: 'deletion', DETAILS: 'group', DFN: 'term', DIALOG: 'dialog', DT: 'term',
+    EM: 'emphasis', FIELDSET: 'group', FIGURE: 'figure', H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', H5: 'heading',
+    H6: 'heading', HR: 'separator', HTML: 'document', INS: 'insertion', LI: 'listitem', MAIN: 'main', MARK: 'mark', MATH: 'math',
+    MENU: 'list', METER: 'meter', NAV: 'navigation', OL: 'list', OPTGROUP: 'group', OPTION: 'option', OUTPUT: 'status', P: 'paragraph',
+    PROGRESS: 'progressbar', SEARCH: 'search', STRONG: 'strong', SUB: 'subscript', SUP: 'superscript', SVG: 'img',
+    TABLE: 'table', TBODY: 'rowgroup', TEXTAREA: 'textbox', TFOOT: 'rowgroup', THEAD: 'rowgroup', TIME: 'time', TR: 'row', UL: 'list'};
+  const implicitRole = e => {
+    const tag = tagOf(e);
+    switch (tag) {
+      case 'A': case 'AREA': return e.hasAttribute('href') ? 'link' : null;
+      case 'FOOTER': return closestAcross(e, landmarkBlockers) ? null : 'contentinfo';
+      case 'HEADER': return closestAcross(e, landmarkBlockers) ? null : 'banner';
+      case 'FORM': return namedByAria(e) ? 'form' : null;
+      case 'SECTION': return namedByAria(e) ? 'region' : null;
+      case 'IMG': return e.getAttribute('alt') === '' && !e.getAttribute('title') && !hasGlobalAria(e) && !e.hasAttribute('tabindex') ? 'presentation' : 'img';
+      case 'SELECT': return e.multiple || e.size > 1 ? 'listbox' : 'combobox';
+      case 'INPUT': {
+        const type = (e.type || '').toLowerCase();
+        if (['email', 'search', 'tel', 'text', 'url', ''].includes(type)) {
+          const list = idRefs(e, e.getAttribute('list'))[0];
+          if (list && tagOf(list) === 'DATALIST') return 'combobox';
+          return type === 'search' ? 'searchbox' : 'textbox';
+        }
+        if (type === 'hidden') return null;
+        if (type === 'file') return 'button';
+        return inputRoles[type] || 'textbox';
+      }
+      case 'TD': {
+        const table = closestAcross(e, 'table');
+        const role = table ? explicitRole(table) : '';
+        return role === 'grid' || role === 'treegrid' ? 'gridcell' : 'cell';
+      }
+      case 'TH': {
+        const scope = e.getAttribute('scope');
+        if (scope === 'col' || scope === 'colgroup') return 'columnheader';
+        if (scope === 'row' || scope === 'rowgroup') return 'rowheader';
+        const head = e.closest('thead') || e.nextElementSibling?.tagName === 'TH' || e.previousElementSibling?.tagName === 'TH';
+        return head ? 'columnheader' : 'rowheader';
+      }
+    }
+    return tagRoles[tag] || null;
+  };
+  const roleOf = e => {
+    const explicit = explicitRole(e);
+    if (!explicit) return implicitRole(e);
+    if ((explicit === 'none' || explicit === 'presentation') && (hasGlobalAria(e) || e.hasAttribute('tabindex'))) return implicitRole(e);
+    return explicit;
+  };
+  const visibleText = node => {
+    const range = node.ownerDocument.createRange();
+    range.selectNode(node);
+    const r = range.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const styleVisible = (e, style) => {
+    if (!style) return true;
+    if (e.checkVisibility) {
+      if (!e.checkVisibility()) return false;
+    } else {
+      const details = e.closest('details,summary');
+      if (details !== e && details?.nodeName === 'DETAILS' && !details.open) return false;
+    }
+    return style.visibility === 'visible';
+  };
+  const cutOff = e => {
+    let hidden = hiddenCache.get(e);
+    if (hidden !== undefined) return hidden;
+    hidden = !!(e.parentElement?.shadowRoot && !e.assignedSlot);
+    if (!hidden) {
+      const style = styleOf(e);
+      hidden = !style || style.display === 'none' || e.getAttribute('aria-hidden')?.toLowerCase() === 'true';
+    }
+    if (!hidden) {
+      const parent = parentOf(e);
+      if (parent) hidden = cutOff(parent);
+    }
+    hiddenCache.set(e, hidden);
+    return hidden;
+  };
+  const hiddenForAria = e => {
+    if (['STYLE', 'SCRIPT', 'NOSCRIPT', 'TEMPLATE'].includes(tagOf(e))) return true;
+    const style = styleOf(e);
+    const slot = e.nodeName === 'SLOT';
+    if (style?.display === 'contents' && !slot) {
+      for (let c = e.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 1 && !hiddenForAria(c)) return false;
+        if (c.nodeType === 3 && visibleText(c)) return false;
+      }
+      return true;
+    }
+    const option = e.nodeName === 'OPTION' && !!e.closest('select');
+    if (!option && !slot && !styleVisible(e, style)) return true;
+    return cutOff(e);
+  };
+  const boxOf = e => {
+    const style = styleOf(e);
+    if (!style) return {visible: true, inline: false};
+    const cursor = style.cursor;
+    if (style.display === 'contents') {
+      for (let c = e.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 1 && boxOf(c).visible) return {visible: true, inline: false, cursor};
+        if (c.nodeType === 3 && visibleText(c)) return {visible: true, inline: true, cursor};
+      }
+      return {visible: false, inline: false, cursor};
+    }
+    if (!styleVisible(e, style)) return {cursor, visible: false, inline: false};
+    const rect = e.getBoundingClientRect();
+    return {cursor, visible: rect.width > 0 && rect.height > 0, inline: style.display === 'inline', rect};
+  };
+  const cssContent = (e, pseudo) => {
+    if (pseudo === '::before' && (e.nodeName === 'OPTION' || e.nodeName === 'OPTGROUP') && e.hasAttribute('label')) return '';
+    const style = e.ownerDocument.defaultView?.getComputedStyle(e, pseudo);
+    let value = style?.content;
+    if (!value || value === 'none' || value === 'normal' || style.display === 'none' || style.visibility === 'hidden') return '';
+    const alt = value.lastIndexOf(' / ');
+    if (alt >= 0) value = value.slice(alt + 3);
+    const part = /\s*(?:"((?:[^"\\]|\\.)*)"|attr\(([^)]+)\))\s*/y;
+    let at = 0, out = '';
+    while (at < value.length) {
+      part.lastIndex = at;
+      const m = part.exec(value);
+      if (!m) return '';
+      out += m[1] !== undefined ? m[1].replace(/\\(.)/g, '$1') : (e.getAttribute(m[2].trim()) || '');
+      at = part.lastIndex;
+    }
+    return style.display !== 'inline' ? ' ' + out + ' ' : out;
+  };
+  const textNotRendered = node => {
+    const parent = node.parentElement;
+    if (!parent) return false;
+    if (parent.shadowRoot && !node.assignedSlot) return true;
+    if (tagOf(parent) === 'DETAILS' && !parent.open) return true;
+    return tagOf(parent) === 'OPTION' && !!parent.getAttribute('label')?.trim();
+  };
+  const fromContentRoles = new Set(['button', 'cell', 'checkbox', 'columnheader', 'gridcell', 'heading', 'link', 'menuitem',
+    'menuitemcheckbox', 'menuitemradio', 'option', 'radio', 'row', 'rowheader', 'switch', 'tab', 'tooltip', 'treeitem']);
+  const descendantRoles = new Set(['', 'caption', 'code', 'contentinfo', 'definition', 'deletion', 'emphasis', 'insertion', 'list',
+    'listitem', 'mark', 'none', 'paragraph', 'presentation', 'region', 'row', 'rowgroup', 'section', 'strong', 'subscript',
+    'superscript', 'table', 'term', 'time']);
+  const unnamedRoles = new Set(['caption', 'code', 'definition', 'deletion', 'emphasis', 'generic', 'insertion', 'mark', 'paragraph',
+    'presentation', 'strong', 'subscript', 'suggestion', 'superscript', 'term', 'time']);
+  const alternative = (e, ctx) => {
+    const text = alternativeOf(e, ctx);
+    if (ctx.used && text.trim()) ctx.used.add(e);
+    return text;
+  };
+  const contentText = (e, ctx) => {
+    const tokens = [cssContent(e, '::before')];
+    const visit = (node, skipSlotted) => {
+      if (skipSlotted && node.assignedSlot) return;
+      if (node.nodeType === 1) {
+        const display = styleOf(node)?.display || 'inline';
+        let token = alternative(node, ctx);
+        if (display !== 'inline' || node.nodeName === 'BR') token = ' ' + token + ' ';
+        tokens.push(token);
+      } else if (node.nodeType === 3) {
+        if (!ctx.hiddenRef && textNotRendered(node)) return;
+        tokens.push(node.textContent || '');
+      }
+    };
+    const slotted = e.nodeName === 'SLOT' ? e.assignedNodes() : [];
+    if (slotted.length) {
+      for (const c of slotted) visit(c, false);
+    } else {
+      for (let c = e.firstChild; c; c = c.nextSibling) visit(c, true);
+      if (e.shadowRoot) for (let c = e.shadowRoot.firstChild; c; c = c.nextSibling) visit(c, true);
+      for (const owned of idRefs(e, e.getAttribute('aria-owns'))) visit(owned, true);
+    }
+    tokens.push(cssContent(e, '::after'));
+    return tokens.join('');
+  };
+  const nativeName = (e, tag, ctx, labelled, child) => {
+    // Visiting the control first keeps its own value out of a label that wraps it.
+    const fromLabels = () => {
+      ctx.visited.add(e);
+      return [...e.labels].map(l => alternative(l, {visited: ctx.visited, used: ctx.used, inLabel: true, hiddenRef: hiddenForAria(l)}))
+        .filter(Boolean).join(' ');
+    };
+    const attr = name => e.getAttribute(name) || '';
+    if (tag === 'INPUT' && ['button', 'submit', 'reset'].includes(e.type)) {
+      if ((e.value || '').trim()) return e.value;
+      return e.type === 'submit' ? 'Submit' : e.type === 'reset' ? 'Reset' : attr('title');
+    }
+    if (tag === 'INPUT' && e.type === 'file') return e.labels?.length && !ctx.inLabelledBy ? fromLabels() : 'Choose File';
+    if (tag === 'INPUT' && e.type === 'image') {
+      if (e.labels?.length && !ctx.inLabelledBy) return fromLabels();
+      return attr('alt').trim() ? attr('alt') : attr('title').trim() ? attr('title') : 'Submit';
+    }
+    if (!labelled && tag === 'BUTTON' && e.labels?.length) return fromLabels();
+    if (!labelled && tag === 'OUTPUT') return e.labels?.length ? fromLabels() : attr('title');
+    if (!labelled && ['TEXTAREA', 'SELECT', 'INPUT', 'METER', 'PROGRESS'].includes(tag)) {
+      if (e.labels?.length) return fromLabels();
+      const placeholders = tag === 'TEXTAREA' || (tag === 'INPUT' && ['text', 'password', 'number', 'search', 'tel', 'email', 'url'].includes(e.type));
+      return !placeholders || attr('title') ? attr('title') : attr('placeholder');
+    }
+    if (!labelled && (tag === 'FIELDSET' || tag === 'FIGURE' || tag === 'TABLE')) {
+      const caption = tag === 'FIELDSET' ? 'LEGEND' : tag === 'FIGURE' ? 'FIGCAPTION' : 'CAPTION';
+      for (let c = e.firstElementChild; c; c = c.nextElementSibling) {
+        if (tagOf(c) === caption) return alternative(c, {...child, inNative: true, hiddenRef: hiddenForAria(c)});
+      }
+      if (tag !== 'TABLE') return attr('title');
+      return attr('summary') || null;
+    }
+    if (tag === 'IMG' || tag === 'AREA') return attr('alt').trim() ? attr('alt') : attr('title');
+    if ((tag === 'OPTION' || tag === 'OPTGROUP') && attr('label').trim()) return attr('label');
+    if (tag === 'SVG' || e.ownerSVGElement) {
+      for (let c = e.firstElementChild; c; c = c.nextElementSibling) {
+        if (tagOf(c) === 'TITLE' && c.ownerSVGElement) return alternative(c, {...child, inLabelledBy: true, hiddenRef: hiddenForAria(c)});
+      }
+    }
+    return null;
+  };
+  const alternativeOf = (e, ctx) => {
+    if (ctx.visited.has(e)) return '';
+    const child = {...ctx, target: ctx.target === 'self' ? 'descendant' : ctx.target};
+    if (!ctx.hiddenRef && hiddenForAria(e)) {
+      ctx.visited.add(e);
+      return '';
+    }
+    const labelledBy = e.ariaLabelledByElements ? [...e.ariaLabelledByElements] : idRefs(e, e.getAttribute('aria-labelledby'));
+    if (!ctx.inLabelledBy && labelledBy.length) {
+      const text = labelledBy.map(r => alternative(r, {visited: ctx.visited, used: ctx.used, inLabelledBy: true, hiddenRef: hiddenForAria(r)})).join(' ');
+      if (text.trim()) return text;
+    }
+    const role = roleOf(e) || '';
+    const tag = tagOf(e);
+    if ((ctx.inLabel || ctx.inLabelledBy || ctx.target === 'descendant') && !labelledBy.includes(e)) {
+      if (role === 'textbox' || role === 'searchbox') {
+        ctx.visited.add(e);
+        return tag === 'INPUT' || tag === 'TEXTAREA' ? e.value : e.textContent;
+      }
+      if (role === 'combobox' || role === 'listbox') {
+        ctx.visited.add(e);
+        let selected;
+        if (tag === 'SELECT') {
+          selected = [...e.selectedOptions];
+          if (!selected.length && e.options.length) selected.push(e.options[0]);
+        } else {
+          const listbox = role === 'combobox' ? e.querySelector('[role=listbox]') : e;
+          selected = listbox ? [...listbox.querySelectorAll('[aria-selected=true]')] : [];
+        }
+        if (!selected.length && tag === 'INPUT') return e.value;
+        return selected.map(o => alternative(o, child)).join(' ');
+      }
+      if (['progressbar', 'scrollbar', 'slider', 'spinbutton', 'meter'].includes(role)) {
+        ctx.visited.add(e);
+        return e.getAttribute('aria-valuetext') ?? e.getAttribute('aria-valuenow') ?? e.getAttribute('value') ?? '';
+      }
+      if (role === 'menu') {
+        ctx.visited.add(e);
+        return '';
+      }
+    }
+    const label = e.getAttribute('aria-label') || '';
+    if (label.trim()) {
+      ctx.visited.add(e);
+      return label;
+    }
+    if (role !== 'presentation' && role !== 'none') {
+      const native = nativeName(e, tag, ctx, labelledBy.length > 0, child);
+      if (native !== null) {
+        ctx.visited.add(e);
+        return native;
+      }
+    }
+    const fromContent = fromContentRoles.has(role) || (ctx.target === 'descendant' && descendantRoles.has(role)) ||
+      (tag === 'SUMMARY' && role !== 'presentation') || ctx.inLabelledBy || ctx.inLabel || ctx.inNative;
+    if (fromContent) {
+      ctx.visited.add(e);
+      const text = contentText(e, child);
+      if (ctx.target === 'self' ? text.trim() : text) return text;
+    }
+    ctx.visited.add(e);
+    if (role !== 'presentation' && role !== 'none' || tag === 'IFRAME' || tag === 'FRAME') {
+      const title = e.getAttribute('title') || '';
+      if (title.trim()) return title;
+    }
+    return '';
+  };
+  const nameOf = (e, used) => {
+    const role = roleOf(e) || '';
+    if (unnamedRoles.has(role)) return '';
+    return flat(alternative(e, {visited: new Set(), used, target: 'self'}));
+  };
+"#
+}

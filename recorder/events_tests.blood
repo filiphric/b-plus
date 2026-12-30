@@ -1,0 +1,59 @@
+namespace recorder
+
+priv fn one(raw: str) -> Option<trace.Event> {
+    let url: str = ""
+    translate(raw, 1_000, mut url)
+}
+
+priv fn response(request: str, status: u64) -> str {
+    "{\"type\":\"event\",\"method\":\"network.responseCompleted\",\"params\":{\"context\":\"2\",\"timestamp\":2000,\"request\":$request,\"response\":{\"status\":$status}}}"
+}
+
+test "console messages keep their level and source line" {
+    let raw = r#"{"type":"event","method":"log.entryAdded","params":{"type":"console","level":"error","text":"Boom","timestamp":1500,"stackTrace":{"callFrames":[{"columnNumber":3,"functionName":"f","lineNumber":41,"url":"http://127.0.0.1:1/a.ts"}]}}}"#
+    let .Some(.Console { at, level, text, source }) = one(raw) else { fail std.NotFound {} }
+    assert at == 500_000
+    assert level == "error"
+    assert text == "Boom"
+    assert source == "http://127.0.0.1:1/a.ts:42"
+}
+
+test "requests are named the same in every browser" {
+    let timings = r#""timings":{"requestTime":100.0,"responseEnd":103.5}"#
+    let chrome = "{\"method\":\"POST\",\"url\":\"http://127.0.0.1:1/api/boards\",\"destination\":\"\",\"initiatorType\":\"fetch\",\"goog:resourceType\":\"XHR\",$timings}"
+    let .Some(.Request { method, url, status, duration_us, kind, .. }) = one(response(chrome, 201)) else { fail std.NotFound {} }
+    assert method == "POST"
+    assert url == "http://127.0.0.1:1/api/boards"
+    assert status == 201
+    assert duration_us == 3500
+    assert kind == "xhr"
+
+    let firefox = "{\"method\":\"GET\",\"url\":\"http://127.0.0.1:1/api/boards\",\"destination\":\"\",\"initiatorType\":\"xmlhttprequest\",$timings}"
+    let .Some(.Request { kind, .. }) = one(response(firefox, 200)) else { fail std.NotFound {} }
+    assert kind == "xhr"
+}
+
+test "only failed scripts, styles and images are kept" {
+    let script = r#"{"method":"GET","url":"http://127.0.0.1:1/main.ts","destination":"script","goog:resourceType":"Script"}"#
+    assert one(response(script, 200)) is .None
+    assert one(response(script, 404)) is .Some(.Request { status: 404, .. })
+    let lost = r#"{"type":"event","method":"network.fetchError","params":{"timestamp":2000,"errorText":"net::ERR_FAILED","request":{"method":"GET","url":"http://127.0.0.1:1/logo.png","destination":"image"}}}"#
+    let .Some(.Request { status, error, .. }) = one(lost) else { fail std.NotFound {} }
+    assert status == 0
+    assert error == "net::ERR_FAILED"
+}
+
+test "an address is noted once" {
+    let url: str = ""
+    let go = r#"{"type":"event","method":"browsingContext.navigationStarted","params":{"timestamp":1001,"url":"http://127.0.0.1:1/board/1"}}"#
+    let push = r#"{"type":"event","method":"browsingContext.historyUpdated","params":{"timestamp":1002,"url":"http://127.0.0.1:1/board/1"}}"#
+    let load = r#"{"type":"event","method":"browsingContext.load","params":{"timestamp":1003,"url":"http://127.0.0.1:1/board/1"}}"#
+    assert translate(go, 1_000, mut url) is .Some(.Page { loaded: false, .. })
+    assert translate(push, 1_000, mut url) is .None
+    assert translate(load, 1_000, mut url) is .Some(.Page { loaded: true, .. })
+}
+
+test "events without a meaning here are ignored" {
+    assert one("not json") is .None
+    assert one(r#"{"type":"event","method":"script.realmCreated","params":{"timestamp":1}}"#) is .None
+}

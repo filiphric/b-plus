@@ -1,0 +1,75 @@
+namespace demo
+
+priv fn between(text: str, prefix: str, suffix: str) -> Option<str> {
+    if text.len() < prefix.len() + suffix.len() { return .None }
+    if !text.starts_with(prefix) || !text.ends_with(suffix) { return .None }
+    .Some(text[prefix.len()..text.len() - suffix.len()].clone())
+}
+
+/// A selector the way people say it: test ids without their brackets.
+priv fn short(css: str) -> str {
+    let out: str = ""
+    let rest = css.clone()
+    let mark = "[data-test-id="
+    while rest.contains(mark) {
+        let from = std.text.find(rest, mark) ?? break
+        let end = std.text.find(rest, "]") ?? break
+        out.push(rest[0..from])
+        out.push(rest[from + mark.len()..end])
+        rest = rest[end + 1..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// A check in words, plus the selector it reads. `**` marks names and values.
+priv fn explain(expression: str, want: str) -> (str, str) {
+    let query = "document.querySelector('"
+    let wanted = if want.is_empty() { "nothing" } else { want.clone() }
+    if between(expression, "String(document.querySelectorAll('", "').length)") is .Some(css) {
+        let text = match want {
+            "0" => "**${short(css)}** is gone",
+            "1" => "**${short(css)}** is there",
+            _ => "**${short(css)}** appears **$want** times",
+        }
+        return (text, css)
+    }
+    for tail in ["')?.value ?? ''", "')?.textContent.trim() ?? ''", "')?.textContent ?? ''"] {
+        if between(expression, query, tail) is .Some(css) { return ("**${short(css)}** reads **$wanted**", css) }
+    }
+    if between(expression, query, "')?.getAttribute('href') ?? ''") is .Some(css) { return ("**${short(css)}** links to **$wanted**", css) }
+    if between(expression, "String(document.querySelector('", "')?.checked)") is .Some(css) {
+        return ("**${short(css)}** is ${if want == "true" { "" } else { "not " }}checked", css)
+    }
+    if between(expression, "String(document.querySelector('", "')?.textContent.includes('Loading'))") is .Some(css) {
+        return ("**${short(css)}** ${if want == "true" { "says" } else { "does not say" }} **Loading**", css)
+    }
+    if between(expression, "String(document.cookie.includes('", "='))") is .Some(name) {
+        return ("cookie **$name** is ${if want == "true" { "" } else { "not " }}set", "")
+    }
+    if between(expression, "fetch('", "',{cache:'no-store',headers:{Accept:'application/json'}}).then(r=>r.json()).then(list=>list.name)") is .Some(path) {
+        return ("**$path** has the name **$wanted**", "")
+    }
+    if expression == "location.pathname" { return ("the path is **$wanted**", "") }
+    ("**$expression** is **$wanted**", "")
+}
+
+/// How a step reads in the viewer. `focus` is the field typed text goes to.
+priv fn describe(s: Step, focus: str) -> recorder.Step {
+    match s.action {
+        .Setup => recorder.Step { name: "seed", message: s.arg.clone(), kind: .Setup },
+        .Navigate => recorder.Step { name: "visit", message: "/${s.arg}" },
+        .Reload => recorder.Step { name: "reload" },
+        .Present => recorder.Step { name: "check", message: "**${short(s.arg)}** is there", target: s.arg.clone(), kind: .Assert },
+        .Click => recorder.Step { name: "click", message: short(s.arg), target: s.arg.clone(), pointer: true },
+        .Edit => recorder.Step { name: "focus", message: short(s.arg), target: s.arg.clone(), pointer: true },
+        .Type => recorder.Step { name: "type", message: "“${s.arg}”", target: focus.clone() },
+        .Submit => if s.arg.is_empty() { recorder.Step { name: "press", message: "Enter", target: focus.clone() } }
+            else { recorder.Step { name: "type", message: "“${s.arg}” ↵", target: focus.clone() } },
+        .Press => recorder.Step { name: "press", message: s.arg.clone() },
+        .Expect => {
+            let (message, target) = explain(s.arg, s.expected)
+            recorder.Step { name: "check", message, target, kind: .Assert }
+        },
+    }
+}

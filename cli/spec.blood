@@ -1,0 +1,358 @@
+namespace bpcli
+
+pub const VERSION: str = "0.1.0"
+
+/// One command: how it parses and how --help describes it.
+pub struct Command {
+    pub name: str,
+    pub group: str,
+    pub params: str,
+    pub summary: str,
+    pub min: u64 = 0,
+    pub max: u64 = 0,
+    /// Space separated boolean options.
+    pub flags: str = "",
+    /// Space separated options that take a value.
+    pub values: str = "",
+    /// Shown instead of the option names by `--help <command>`.
+    pub details: str = "",
+}
+
+pub struct Failure {
+    pub message: str,
+}
+
+priv fn cmd(name: str, group: str, params: str, summary: str, min: u64 = 0, max: u64 = 0, flags: str = "", values: str = "",
+    details: str = "") -> Command {
+    Command {
+        name: name.clone(), group: group.clone(), params: params.clone(), summary: summary.clone(),
+        min, max, flags: flags.clone(), values: values.clone(), details: details.clone(),
+    }
+}
+
+priv const TEST_DETAILS: str = r#"
+A filter chooses the tests whose file path or "suite › title" contains it.
+
+  -g, --grep=TEXT           only tests whose "suite › title" contains TEXT
+  --list                    list the tests without running them
+  --headed                  show the browser
+  --ui                      open the test runner window (macOS)
+  --trace                   record every step into test-results/trace
+  --workers=N               suites run at once (default: half the CPU cores)
+  --timeout=SECONDS         per test (default 30)
+  --action-timeout=SECONDS  per action or assertion (default 5)
+  --base-url=URL            where page.goto("/path") points
+  --config=FILE             use this b-plus.toml
+"#
+
+pub fn commands() -> Vec<Command> {
+    let many: u64 = std.u64.MAX
+    [
+        cmd("init", "Tests", "[dir]", "set up end-to-end tests, in e2e/ by default", 0, 1),
+        cmd("test", "Tests", "[filter...]", "run the tests", 0, many,
+            "headed ui trace list", "grep workers timeout action-timeout base-url config", TEST_DETAILS),
+        cmd("show-trace", "Tests", "[dir]", "open a recording made with test --trace", 0, 1, "", "config"),
+        cmd("doctor", "Tests", "", "check the installation"),
+        cmd("open", "Core", "[url]", "open the browser", 0, 1,
+            "headed persistent", "browser profile viewport executable idle-timeout"),
+        cmd("close", "Core", "", "close the browser"),
+        cmd("goto", "Core", "<url>", "navigate to a url", 1, 1),
+        cmd("type", "Core", "<text>", "type text into the focused element", 1, 1, "submit slowly"),
+        cmd("click", "Core", "<target> [button]", "click an element", 1, 2, "", "modifiers"),
+        cmd("dblclick", "Core", "<target> [button]", "double click an element", 1, 2, "", "modifiers"),
+        cmd("fill", "Core", "<target> <text>", "fill an input with text", 2, 2, "submit"),
+        cmd("drag", "Core", "<start> <end>", "drag and drop between elements", 2, 2),
+        cmd("hover", "Core", "<target>", "hover over an element", 1, 1),
+        cmd("select", "Core", "<target> <value...>", "select options in a dropdown", 2, many),
+        cmd("upload", "Core", "<file...>", "upload files to a file input", 1, many, "", "target"),
+        cmd("check", "Core", "<target>", "check a checkbox or radio button", 1, 1),
+        cmd("uncheck", "Core", "<target>", "uncheck a checkbox", 1, 1),
+        cmd("snapshot", "Core", "[target]", "capture the page as an accessibility tree with refs", 0, 1,
+            "boxes", "filename depth"),
+        cmd("find", "Core", "<text>", "find text in the page snapshot", 1, 1, "regex", "filename max-results"),
+        cmd("eval", "Core", "<func> [target]", "evaluate JavaScript on the page or an element", 1, 2, "", "filename"),
+        cmd("dialog-accept", "Core", "[text]", "accept the open dialog", 0, 1),
+        cmd("dialog-dismiss", "Core", "", "dismiss the open dialog"),
+        cmd("resize", "Core", "<width> <height>", "resize the viewport", 2, 2),
+        cmd("delete-data", "Core", "", "delete the session's profile and state"),
+        cmd("go-back", "Navigation", "", "go back to the previous page"),
+        cmd("go-forward", "Navigation", "", "go forward to the next page"),
+        cmd("reload", "Navigation", "", "reload the current page"),
+        cmd("press", "Keyboard", "<key>", "press a key or chord, e.g. Enter or Control+A", 1, 1),
+        cmd("keydown", "Keyboard", "<key>", "press and hold a key", 1, 1),
+        cmd("keyup", "Keyboard", "<key>", "release a key", 1, 1),
+        cmd("mousemove", "Mouse", "<x> <y>", "move the mouse", 2, 2),
+        cmd("mousedown", "Mouse", "[button]", "press a mouse button", 0, 1),
+        cmd("mouseup", "Mouse", "[button]", "release a mouse button", 0, 1),
+        cmd("mousewheel", "Mouse", "<dx> <dy>", "scroll the mouse wheel", 2, 2),
+        cmd("screenshot", "Save as", "[target]", "save a screenshot of the page or an element", 0, 1,
+            "full-page", "filename"),
+        cmd("pdf", "Save as", "", "save the page as a PDF", 0, 0, "", "filename"),
+        cmd("tab-list", "Tabs", "", "list tabs"),
+        cmd("tab-new", "Tabs", "[url]", "open a new tab", 0, 1),
+        cmd("tab-close", "Tabs", "[index]", "close a tab", 0, 1),
+        cmd("tab-select", "Tabs", "<index>", "switch to a tab", 1, 1),
+        cmd("state-save", "Storage", "[filename]", "save cookies and local storage to a file", 0, 1),
+        cmd("state-load", "Storage", "<filename>", "load cookies and local storage from a file", 1, 1),
+        cmd("cookie-list", "Storage", "", "list cookies", 0, 0, "", "domain path"),
+        cmd("cookie-get", "Storage", "<name>", "get a cookie by name", 1, 1),
+        cmd("cookie-set", "Storage", "<name> <value>", "set a cookie", 2, 2,
+            "httpOnly secure", "domain path expires sameSite"),
+        cmd("cookie-delete", "Storage", "<name>", "delete a cookie", 1, 1),
+        cmd("cookie-clear", "Storage", "", "delete all cookies"),
+        cmd("localstorage-list", "Storage", "", "list localStorage entries"),
+        cmd("localstorage-get", "Storage", "<key>", "get a localStorage value", 1, 1),
+        cmd("localstorage-set", "Storage", "<key> <value>", "set a localStorage value", 2, 2),
+        cmd("localstorage-delete", "Storage", "<key>", "delete a localStorage value", 1, 1),
+        cmd("localstorage-clear", "Storage", "", "clear localStorage"),
+        cmd("sessionstorage-list", "Storage", "", "list sessionStorage entries"),
+        cmd("sessionstorage-get", "Storage", "<key>", "get a sessionStorage value", 1, 1),
+        cmd("sessionstorage-set", "Storage", "<key> <value>", "set a sessionStorage value", 2, 2),
+        cmd("sessionstorage-delete", "Storage", "<key>", "delete a sessionStorage value", 1, 1),
+        cmd("sessionstorage-clear", "Storage", "", "clear sessionStorage"),
+        cmd("requests", "Network", "", "list network requests", 0, 0, "static", "filter"),
+        cmd("request", "Network", "<index>", "show one request in detail", 1, 1),
+        cmd("request-headers", "Network", "<index>", "show request headers", 1, 1),
+        cmd("request-body", "Network", "<index>", "show the request body", 1, 1, "", "filename"),
+        cmd("response-headers", "Network", "<index>", "show response headers", 1, 1),
+        cmd("response-body", "Network", "<index>", "show the response body", 1, 1, "", "filename"),
+        cmd("route", "Network", "<pattern>", "mock or modify requests matching a URL glob", 1, 1,
+            "abort", "status body content-type header remove-header"),
+        cmd("route-list", "Network", "", "list active routes"),
+        cmd("unroute", "Network", "[pattern]", "remove routes", 0, 1),
+        cmd("network-state-set", "Network", "<online|offline>", "simulate going offline", 1, 1),
+        cmd("console", "DevTools", "[min-level]", "list console messages", 0, 1, "clear"),
+        cmd("install", "Install", "", "create a workspace marker and install skills", 0, 0, "", "skills"),
+        cmd("install-browser", "Install", "", "download Chrome for Testing and ChromeDriver"),
+        cmd("list", "Sessions", "", "list browser sessions", 0, 0, "all"),
+        cmd("close-all", "Sessions", "", "close all browser sessions"),
+        cmd("kill-all", "Sessions", "", "forcefully stop all browser sessions"),
+    ]
+}
+
+@derive(std.Json)
+pub struct Invocation {
+    pub command: str,
+    pub args: Vec<str>,
+    pub options: Vec<Setting>,
+    pub session: str,
+    pub cwd: str,
+    pub raw: bool,
+    pub json: bool,
+    pub help: bool,
+}
+
+@derive(std.Json)
+pub struct Setting {
+    pub name: str,
+    pub value: str,
+}
+
+pub fn Invocation.flag(i: Invocation, name: str) -> bool {
+    for o in i.options {
+        if o.name == name { return true }
+    }
+    false
+}
+
+/// The last value given for `name`.
+pub fn Invocation.value(i: Invocation, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for o in i.options {
+        if o.name == name { found = .Some(o.value.clone()) }
+    }
+    found
+}
+
+/// Every value given for a repeatable option.
+pub fn Invocation.all(i: Invocation, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in i.options {
+        if o.name == name { out.push(o.value.clone()) }
+    }
+    out
+}
+
+pub fn Invocation.arg(i: Invocation, at: u64) -> str {
+    i.args.get_cloned(at) ?? ""
+}
+
+priv fn words(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in list.split(" ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+pub fn find_command(name: str) -> Option<Command> {
+    for c in commands() {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn takes_value(name: str) -> bool {
+    if name == "session" { return true }
+    for c in commands() {
+        for value in words(c.values) {
+            if value == name { return true }
+        }
+    }
+    false
+}
+
+/// The position of the command word, skipping options and their values.
+priv fn command_index(argv: Vec<str>) -> Option<u64> {
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if a == "--" { return if i + 1 < argv.len() { .Some(i + 1) } else { .None } }
+        if a == "-s" || (a.starts_with("--") && !a.contains("=") && takes_value(a[2..a.len()].clone())) {
+            i += 2
+            continue
+        }
+        if a.starts_with("-") && a.len() > 1 {
+            i += 1
+            continue
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn is_number(a: str) -> bool {
+    let bytes = std.bytes.of_str(a)
+    bytes.len() > 1 && bytes[0] == '-' && ((bytes[1] >= '0' && bytes[1] <= '9') || bytes[1] == '.')
+}
+
+/// Split argv into a command, positional arguments and options.
+pub fn parse(argv: Vec<str>) -> Invocation fails { Failure } {
+    let at = command_index(argv)
+    let name = if at is .Some(k) { argv[k].clone() } else { "" }
+    let spec = if name.is_empty() { Option<Command>.None } else { find_command(name) }
+    let flags: Vec<str> = []
+    let values: Vec<str> = []
+    if spec is .Some(c) {
+        flags = words(c.flags)
+        values = words(c.values)
+    }
+    let out = Invocation {
+        command: name.clone(), args: [], options: [], session: "", cwd: "",
+        raw: false, json: false, help: false,
+    }
+    let i: u64 = 0
+    let rest = false
+    while i < argv.len() {
+        let a = argv[i].clone()
+        i += 1
+        if at is .Some(k) && i - 1 == k { continue }
+        if rest || !a.starts_with("-") || a.len() == 1 || is_number(a) {
+            out.args.push(a)
+            continue
+        }
+        if a == "--" {
+            rest = true
+            continue
+        }
+        let key: str = if a.starts_with("--") { a[2..a.len()].clone() } else { a[1..a.len()].clone() }
+        let value: Option<str> = .None
+        if key.contains("=") {
+            let parts = std.text.splitn(key, "=", 2)
+            key = parts[0].clone()
+            value = .Some(parts[1].clone())
+        }
+        if key == "s" { key = "session" }
+        if key == "g" && name == "test" { key = "grep" }
+        if key == "h" { key = "help" }
+        if key == "v" { key = "version" }
+        if key == "raw" { out.raw = true }
+        else if key == "json" { out.json = true }
+        else if key == "help" { out.help = true }
+        else if key == "version" { out.options.push(Setting { name: "version", value: "true" }) }
+        else if key == "session" || values.contains(key.clone()) || (name == "install" && key == "skills") {
+            if value is .None {
+                if key == "skills" {
+                    value = .Some("claude")
+                } else if i < argv.len() {
+                    value = .Some(argv[i].clone())
+                    i += 1
+                } else {
+                    fail Failure { message: "option --$key needs a value" }
+                }
+            }
+            let v = value.clone() ?? ""
+            if key == "session" { out.session = v } else { out.options.push(Setting { name: key, value: v }) }
+        } else if flags.contains(key.clone()) {
+            if value is .Some(v) {
+                if v == "false" { continue }
+            }
+            out.options.push(Setting { name: key, value: "true" })
+        } else {
+            let where_ = if name.is_empty() { "" } else { " for $name" }
+            fail Failure { message: "unknown option $a$where_" }
+        }
+    }
+    out
+}
+
+/// Check the command exists and has a sensible number of arguments.
+pub fn validate(i: Invocation) fails { Failure } {
+    let .Some(c) = find_command(i.command) else {
+        fail Failure { message: "unknown command: ${i.command}. Run b-plus --help for the list." }
+    }
+    let n = i.args.len()
+    if n < c.min {
+        fail Failure { message: "missing argument. Usage: b-plus ${c.name} ${c.params}" }
+    }
+    if n > c.max {
+        fail Failure { message: "too many arguments. Usage: b-plus ${c.name} ${c.params}" }
+    }
+}
+
+fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+pub fn help_text() -> str {
+    let out = "b-plus $VERSION - browser automation and end-to-end tests\n\n"
+    out.push("Usage: b-plus <command> [args] [options]\n")
+    out.push("       b-plus -s=<session> <command> [args] [options]\n")
+    let group = ""
+    for c in commands() {
+        if c.group != group {
+            group = c.group.clone()
+            out.push("\n$group:\n")
+        }
+        let usage = if c.params.is_empty() { c.name.clone() } else { "${c.name} ${c.params}" }
+        out.push("  ${pad(usage, 38)} ${c.summary}\n")
+    }
+    out.push("\nGlobal options:\n")
+    out.push("  -s=<session>                           use a named session (or B_PLUS_CLI_SESSION)\n")
+    out.push("  --raw                                  print only the result\n")
+    out.push("  --json                                 print the response as JSON\n")
+    out.push("  --help [command]                       show help\n")
+    out.push("  --version                              show the version\n")
+    out.push("\nA <target> is a ref from the snapshot (e5), a CSS selector, XPath, or a\n")
+    out.push("locator such as getByRole('button', { name: 'Submit' }).\n")
+    out
+}
+
+pub fn command_help(name: str) -> str fails { Failure } {
+    let .Some(c) = find_command(name) else { fail Failure { message: "unknown command: $name" } }
+    let out = "b-plus ${c.name} ${c.params}\n\n  ${c.summary}\n"
+    if !c.details.is_empty() {
+        out.push(c.details)
+        return out
+    }
+    let options = words(c.flags)
+    let values = words(c.values)
+    if !options.is_empty() || !values.is_empty() {
+        out.push("\nOptions:\n")
+        for o in options { out.push("  --$o\n") }
+        for v in values { out.push("  --$v=<value>\n") }
+    }
+    out
+}

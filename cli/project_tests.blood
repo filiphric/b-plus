@@ -1,0 +1,133 @@
+namespace bpcli
+
+test "b-plus.toml fills in what it leaves out" {
+    let empty = parse_settings("")?
+    assert empty.timeout_s == 30
+    assert empty.action_timeout_s == 5
+    assert empty.workers == 0
+    assert empty.width == 1280
+    assert empty.server_command.is_empty()
+
+    let full = parse_settings("base_url = \"http://localhost:3000\"\nworkers = 4\nviewport = \"390x844\"\nheaded = true\n\n[web_server]\ncommand = \"npm run dev\"\nurl = \"http://localhost:3000\"\ncwd = \"..\"\ntimeout = 90\n")?
+    assert full.base_url == "http://localhost:3000"
+    assert full.workers == 4
+    assert full.width == 390 && full.height == 844
+    assert full.headed
+    assert full.server_command == "npm run dev"
+    assert full.server_cwd == ".."
+    assert full.server_timeout_s == 90
+}
+
+priv fn refused(text: str) -> str {
+    try {
+        let _ = parse_settings(text)?
+        ""
+    } catch { Failure { message } => message.clone() }
+}
+
+test "b-plus.toml mistakes are reported, not skipped" {
+    assert refused("timout = 3") == "b-plus.toml: unknown setting timout"
+    assert refused("workers = \"four\"") == "b-plus.toml: workers must be a whole number"
+    assert refused("workers = 0") == "b-plus.toml: workers must be at least 1"
+    assert refused("[web_server]\ncommand = \"x\"") == "b-plus.toml: web_server needs both command and url"
+    assert refused("base_url = ").starts_with("b-plus.toml:1: ")
+}
+
+priv fn found(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for suite in suites_in(source) { out.push("${suite.name}=${suite.call}") }
+    out
+}
+
+test "suite functions are found by their signature" {
+    let source = r##"namespace tests
+
+// fn commented(mut t: e2e.Suite) needs { e2e.Test } {}
+const PAGE: str = r#"
+fn in_a_string(mut t: e2e.Suite) needs { e2e.Test } {}
+"#
+
+pub fn todos(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("a } brace and a quote \" in a title") { page => try { page.goto("/")? } }
+}
+
+fn login(
+    mut t: e2e.Suite,
+) needs { e2e.Test } {}
+
+priv fn helper(mut t: e2e.Suite) needs { e2e.Test } {}
+pub fn sign_in(mut page: e2e.Page) {}
+pub fn counted(mut t: e2e.Suite) -> u64 { 0 }
+pub fn extra(mut t: e2e.Suite, n: u64) {}
+"##
+    assert found(source) == ["todos=tests.todos", "login=tests.login"]
+}
+
+test "a sub-namespace names its suites after itself" {
+    let source = "namespace tests.admin\n\npub fn users(mut t: e2e.Suite) needs { e2e.Test } {}\n"
+    assert found(source) == ["admin.users=tests.admin.users"]
+}
+
+test "the runner declares every suite" {
+    let suites: Vec<SuiteFn> = [SuiteFn { name: "todos", call: "tests.todos" }]
+    let source = runner_source(suites)
+    assert source.contains("t.suite(\"todos\")\n        tests.todos(mut t)")
+    assert source.contains("pub fn main() -> u8 needs { e2e.Test }")
+}
+
+test "the framework is copied without its tests, and stale files go" {
+    provide { std.sys.MemFs } {
+        for package in ["bplus", "trace", "recorder", "e2e"] {
+            std.sys.Fs.make_dir_all("/fw/$package")?
+            std.sys.Fs.write("/fw/$package/package.blood", std.bytes.of_str("Package { name: \"$package\" }"))?
+        }
+        std.sys.Fs.write("/fw/bplus/client.blood", std.bytes.of_str("namespace bplus"))?
+        std.sys.Fs.write("/fw/bplus/client_tests.blood", std.bytes.of_str("namespace bplus"))?
+        std.sys.Fs.make_dir_all("/app/.b-plus/lib/bplus")?
+        std.sys.Fs.write("/app/.b-plus/lib/bplus/gone.blood", std.bytes.of_str("old"))?
+
+        assert sync_framework("/fw", "/app")?
+        assert std.sys.Fs.read_text("/app/.b-plus/lib/bplus/client.blood")? == "namespace bplus"
+        assert !std.sys.Fs.exists("/app/.b-plus/lib/bplus/client_tests.blood")?
+        assert !std.sys.Fs.exists("/app/.b-plus/lib/bplus/gone.blood")?
+        // Nothing changed, so nothing needs to be locked or built again.
+        assert !sync_framework("/fw", "/app")?
+    }
+}
+
+test "the skill is copied with its references" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fw/skills/b-plus/references")?
+        std.sys.Fs.write("/fw/skills/b-plus/SKILL.md", std.bytes.of_str("skill"))?
+        std.sys.Fs.write("/fw/skills/b-plus/references/cli.md", std.bytes.of_str("commands"))?
+        copy_skill("/fw", "/app/.claude/skills/b-plus")?
+        assert std.sys.Fs.read_text("/app/.claude/skills/b-plus/SKILL.md")? == "skill"
+        assert std.sys.Fs.read_text("/app/.claude/skills/b-plus/references/cli.md")? == "commands"
+    }
+}
+
+test "a project is named after the folder its tests belong to" {
+    assert project_name("/code/shop/e2e") == "shop"
+    assert project_name("/code/shop/tests") == "shop"
+    assert project_name("/code/shop") == "shop"
+    assert project_name("/code/checkout-tests") == "checkout-tests"
+}
+
+test "a test project's build folder does not split browser sessions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/.b-plus")?
+        std.sys.Fs.make_dir_all("/app/e2e/.b-plus")?
+        std.sys.Fs.make_dir_all("/app/e2e/tests")?
+        std.sys.Fs.write("/app/e2e/$CONFIG", std.bytes.of_str(""))?
+        assert workspace_root("/app/e2e/tests") == "/app"
+        assert workspace_root("/app") == "/app"
+        std.sys.Fs.remove_tree("/app/.b-plus")?
+        assert workspace_root("/app/e2e") == ""
+    }
+}
+
+test "the script the window runs quotes its paths" {
+    let script = ui_script("/a b/b-plus", "/it's/e2e")
+    assert script.contains("'/a b/b-plus' __ui-build '/it'\\''s/e2e' >&2")
+    assert script.ends_with("exec '/it'\\''s/e2e/.b-plus/bin/tests' \"$$@\"\n")
+}

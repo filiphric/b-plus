@@ -1,0 +1,102 @@
+namespace viewer
+
+const KEYS: [(str, str); 11] = [
+    ("Run the same tests again", "R"),
+    ("Stop", "S"),
+    ("Next failure", "N"),
+    ("Next or previous step", "↓ ↑"),
+    ("Before or after a step", "← →"),
+    ("Play or pause", "space"),
+    ("Filter tests", "/"),
+    ("Marks on the page", "H"),
+    ("Network and console", "D"),
+    ("Test list", "F"),
+    ("Back to the whole test", "esc"),
+]
+
+priv fn shortcuts(mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(tint(BLACK, 0.8)), overlay: true })
+    let card = v.style(ui.Style { bg: .Some(rgb(PIT)), border: .Some(rgb(EDGE)), border_w: 1.0, radius: 14.0 })
+    let head = ink(mut v, TEXT, semibold(15.0))
+    let words = ink(mut v, SOFT, sans(13.0))
+    let cap = v.style(ui.Style { bg: .Some(rgb(HIGH)), radius: 6.0 })
+    let letter = ink(mut v, TEXT, medium(12.0))
+    v.col("shade", ui.Box { style: shade, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Shortcuts(false))
+        v.col("card", ui.Box { style: card, w: fixed(360.0), pad: inset(20.0, 12.0, 14.0, 14.0) }) { mut v =>
+            v.on_click(.Shortcuts(true))
+            v.row("head", ui.Box { h: fixed(36.0), align: .Center }) { mut v =>
+                v.text("t", "Keyboard shortcuts", head)
+                v.space()
+                round(mut v, "close", "Close", .Close, 26.0, false, .Shortcuts(false))
+            }
+            for i in 0..KEYS.len() {
+                v.row_ix(i, ui.Box { h: fixed(32.0), align: .Center, pad: inset(0.0, 0.0, 6.0, 0.0) }) { mut v =>
+                    v.text("t", KEYS[i].0, words)
+                    v.space()
+                    v.row("cap", ui.Box { style: cap, w: .Hug, h: fixed(22.0), min_w: 24.0, align: .Center, justify: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v => v.text("k", KEYS[i].1, letter) }
+                }
+            }
+        }
+    }
+}
+
+priv fn bind(mut v: ui.View<Msg>, letter: u32, move msg: Msg) {
+    v.key(.Char { ch: letter }, ui.Mods {}, msg.clone())
+    v.key(.Char { ch: letter - 32 }, ui.Mods { shift: true }, move msg)
+}
+
+priv fn keys(mut v: ui.View<Msg>, s: State) {
+    v.key(.Escape, ui.Mods {}, .Unpin)
+    if s.shortcuts { return }
+    v.key(.Down, ui.Mods {}, .Walk(1))
+    v.key(.Up, ui.Mods {}, .Walk(-1))
+    // The filter takes everything else.
+    if s.filter is .Some(_) { return }
+    v.key(.Char { ch: '?' }, ui.Mods { shift: true }, .Shortcuts(true))
+    v.key(.Char { ch: '/' }, ui.Mods {}, .Filter(""))
+    v.key(.Left, ui.Mods {}, .Before(true))
+    v.key(.Right, ui.Mods {}, .Before(false))
+    v.key(.Space, ui.Mods {}, .Play)
+    bind(mut v, 'r', .Again)
+    bind(mut v, 's', .Halt)
+    bind(mut v, 'n', .NextFailure)
+    bind(mut v, 'h', .Marks)
+    bind(mut v, 'd', .Lists)
+    bind(mut v, 'f', .Panel)
+}
+
+priv fn title(s: State) -> str {
+    let name = if s.run.name.is_empty() { s.name.clone() } else { s.run.name.clone() }
+    if name.is_empty() { "b-plus" } else { "$name - b-plus" }
+}
+
+pub fn draw(mut v: ui.View<Msg>, s: State) {
+    s.hover.set(0)
+    s.steps.row.set(ui.Id.none())
+    s.tests.row.set(ui.Id.none())
+    s.calls.row.set(ui.Id.none())
+    s.output.row.set(ui.Id.none())
+    let size = v.vp()
+    let ground = fill(mut v, BLACK)
+    let left = if s.panel { SIDE_W } else { 0.0 }
+    let right = if size.w < 1280.0 { 300.0 } else { 344.0 }
+    keys(mut v, s)
+    v.stack("root", ui.Box { style: ground, h: .Fill }) { mut v =>
+        v.col("window", ui.Box { h: .Fill }) { mut v =>
+            v.row("body", ui.Box { h: fixed(size.h - BAND_H) }) { mut v =>
+                if s.panel { side(mut v, s) }
+                stage(mut v, s, size.w - left - right, size.h - BAND_H)
+                steps(mut v, s, right)
+            }
+            band(mut v, s, size.w)
+        }
+        if !s.panel {
+            // Right of the window buttons where they are drawn over the page.
+            v.row("corner", ui.Box { w: .Hug, h: .Hug, pad: inset(if std.os.target() is .MacOs { 80.0 } else { 12.0 }, 4.0, 0.0, 0.0) }) { mut v =>
+                round(mut v, "panel", "Show the test list", .Panel, 24.0, false, .Panel)
+            }
+        }
+        if s.shortcuts { shortcuts(mut v) }
+    }
+}

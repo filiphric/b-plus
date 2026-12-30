@@ -1,0 +1,110 @@
+namespace recorder
+
+/// What the viewer asks a test program to do. It adds these options to the
+/// command it was given:
+///
+///   --list                                       print the tests as JSON
+///   --trace DIR [--suite NAME]... [--test NAME]...   run tests and record them
+///   --quit DIR                                   close the browser of a killed run
+///
+/// `--driver`, `--caps` and `--app` are the program's own and come first.
+pub struct Job {
+    pub list: bool = false,
+    pub dir: str = "",
+    pub quit: str = "",
+    /// Empty means all of them.
+    pub suites: Vec<str> = [],
+    pub titles: Vec<str> = [],
+    /// WebDriver server on this machine that starts the browser.
+    pub driver: str = "",
+    /// File with the capabilities of a new session.
+    pub caps: str = "",
+    /// Where the app under test runs.
+    pub app: str = "",
+}
+
+/// `.None` when the arguments ask for something else.
+pub fn Job.parse(args: Vec<str>) -> Option<Job> {
+    let j = Job {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        if name == "--list" {
+            j.list = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() { return .None }
+        let value = args[i + 1].clone()
+        match name {
+            "--trace" => { j.dir = value },
+            "--quit" => { j.quit = value },
+            "--suite" => j.suites.push(value),
+            "--test" => j.titles.push(value),
+            "--driver" => { j.driver = value },
+            "--caps" => { j.caps = value },
+            "--app" => { j.app = value },
+            _ => return .None,
+        }
+        i += 2
+    }
+    if j.list || !j.quit.is_empty() || !j.dir.is_empty() { .Some(j) } else { .None }
+}
+
+pub fn Job.wants(j: Job, t: trace.Planned) -> bool {
+    (j.suites.is_empty() || j.suites.contains(t.suite)) && (j.titles.is_empty() || j.titles.contains(t.title))
+}
+
+@derive(std.Json)
+priv struct Listing { name: str, tests: Vec<trace.Planned> }
+
+/// Do what the viewer asks. `body` runs one test, given its position in
+/// `tests`, and records its commands with `Recorder.step`. All tests share a
+/// browser. Returns the exit status: 0 when everything passed.
+pub fn Job.run(
+    j: Job, name: str, tests: Vec<trace.Planned>,
+    body: (u64, mut Recorder, mut bplus.Client) -> Result<(), bplus.Error>,
+) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio }
+    fails { bplus.Error } {
+    if j.list {
+        std.sys.Stdio.write_out(std.json.encode(Listing { name: name.clone(), tests: tests.clone() })) ?? return 1
+        return 0
+    }
+    if !j.quit.is_empty() { return if quit(j.quit) { 0 } else { 1 } }
+    let chosen: Vec<u64> = []
+    for i in 0..tests.len() { if j.wants(tests[i]) { chosen.push(i) } }
+    if chosen.is_empty() { fail bplus.Error { message: "no test matches" } }
+    let caps = std.sys.Fs.read_text(j.caps) ?? fail bplus.Error { message: "cannot read the capabilities in ${j.caps}" }
+    std.sys.Fs.make_dir_all(j.dir) ?? fail bplus.Error { message: "cannot create ${j.dir}" }
+    let session = start_session(j.driver, caps)?
+    defer finish_session(j.dir, session.url)
+    std.sys.Fs.write_atomic(std.path.join(j.dir, trace.SESSION), session.url) ?? fail bplus.Error { message: "cannot write to ${j.dir}" }
+    let page = bplus.Client.attach(session.ws)?
+    defer bplus.Client.close(move page)
+    page.select_first()?
+    let rec = Recorder.open(mut page, j.dir, Info {
+        name: name.clone(),
+        browser: session.browser.clone(),
+        browser_version: session.version.clone(),
+        base_url: j.app.clone(),
+        tests: [tests[i].clone() for i in chosen],
+    })?
+    let failures: u64 = 0
+    for i in chosen {
+        rec.start_test(mut page, tests[i].suite, tests[i].title)?
+        let error: Option<str> = match move body(i, mut rec, mut page) {
+            .Ok(_) => .None,
+            .Err(bplus.Error { message }) => .Some(message),
+        }
+        if error is .Some(_) { failures += 1 }
+        rec.end_test(mut page, error)?
+    }
+    rec.finish()?
+    if failures == 0 { 0 } else { 1 }
+}
+
+priv fn finish_session(dir: str, url: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    if end_session(url) { std.sys.Fs.remove(std.path.join(dir, trace.SESSION)) ?? {} }
+}

@@ -1,0 +1,166 @@
+namespace demo
+
+@derive(Copy)
+priv enum Action { Setup, Navigate, Reload, Present, Click, Edit, Type, Submit, Press, Expect }
+
+priv struct Step {
+    action: Action,
+    arg: str,
+    expected: str,
+}
+
+/// One test. It starts with data of its own and opens a page.
+priv struct Case {
+    suite: str,
+    title: str,
+    steps: Vec<Step>,
+}
+
+priv fn step(action: Action, arg: str = "", expected: str = "") -> Step {
+    Step { action, arg: arg.clone(), expected: expected.clone() }
+}
+
+priv fn case(suite: str, title: str, move steps: Vec<Step>) -> Case {
+    Case { suite: suite.clone(), title: title.clone(), steps }
+}
+
+priv fn seed(data: str) -> Step { step(.Setup, data) }
+priv fn visit(path: str) -> Step { step(.Navigate, path) }
+priv fn present(id: str) -> Step { step(.Present, "[data-test-id=$id]") }
+priv fn click(id: str) -> Step { step(.Click, "[data-test-id=$id]") }
+priv fn edit(id: str) -> Step { step(.Edit, "[data-test-id=$id]") }
+priv fn absent(id: str) -> Step { step(.Expect, "String(document.querySelectorAll('[data-test-id=$id]').length)", "0") }
+priv fn value(id: str, want: str) -> Step { step(.Expect, "document.querySelector('[data-test-id=$id]')?.value ?? ''", want) }
+priv fn text(id: str, want: str) -> Step { step(.Expect, "document.querySelector('[data-test-id=$id]')?.textContent.trim() ?? ''", want) }
+priv fn notice(want: str) -> Step { text("notification-message", want) }
+priv fn auth(want: str) -> Step { step(.Expect, "String(document.cookie.includes('auth_token='))", want) }
+
+priv fn cases() -> Vec<Case> {
+    let board = "board/1"
+    let detail = "board/1?card=1"
+    let email = "b@example.test"
+    let secret = "x9vn37k2qlf5"
+    let done = "String(document.querySelector('[data-test-id=card-checkbox]')?.checked)"
+    [
+        case("boards", "creates a second board", [
+            seed("board"), visit(""),
+            present("board-item"), click("create-board"), click("cancel"), absent("new-board-input"),
+            click("create-board"), edit("new-board-input"), step(.Type, "beta"), click("new-board-create"),
+            value("board-title", "beta"), click("home"),
+            step(.Expect, "String(document.querySelectorAll('[data-test-id=board-item]').length)", "2"),
+        ]),
+        case("boards", "renames and stars a board", [
+            seed("board"), visit(board),
+            value("board-title", "alpha"), edit("board-title"), step(.Press, "ControlOrMeta+a"), step(.Submit, "delta"),
+            value("board-title", "delta"), click("star"), step(.Present, "[data-test-id=star].fill-current"),
+            click("home"), present("starred-boards"), step(.Reload), present("starred-boards"),
+            step(.Expect, "document.querySelector('[data-test-id=board-item] h2')?.textContent ?? ''", "delta"),
+        ]),
+        case("boards", "deletes a board", [
+            seed("board"), visit(board),
+            click("board-options"), present("board-dropdown"),
+            step(.Click, "[data-test-id=board-dropdown] [data-test-id=cancel]"), absent("board-dropdown"),
+            click("board-options"), click("delete-board"), notice("Board was deleted"),
+            step(.Expect, "location.pathname", "/"), step(.Reload), present("first-board"),
+        ]),
+        case("lists", "creates a list", [
+            seed("board"), visit(board),
+            edit("add-list-input"), step(.Submit), absent("list"), step(.Type, "discard"),
+            step(.Press, "Escape"), absent("add-list-input"), click("create-list"),
+            edit("add-list-input"), step(.Submit, "review"), value("list-name", "review"),
+            step(.Reload), value("list-name", "review"),
+        ]),
+        case("lists", "renames a list", [
+            seed("list"), visit(board),
+            // This form PATCHes every keystroke. A notice for "q" cannot
+            // establish that "qa" is durable, so wait for the final server value.
+            value("list-name", "todo"), edit("list-name"), step(.Press, "ControlOrMeta+a"),
+            step(.Type, "q"), notice("List was renamed"), step(.Submit, "a"), value("list-name", "qa"),
+            step(.Expect, "fetch('/api/lists/1',{cache:'no-store',headers:{Accept:'application/json'}}).then(r=>r.json()).then(list=>list.name)", "qa"),
+            step(.Reload), value("list-name", "qa"),
+        ]),
+        case("lists", "deletes a list", [
+            seed("list"), visit(board),
+            value("list-name", "todo"), click("list-options"), present("list-dropdown"), click("delete-list"),
+            absent("list"), step(.Reload), present("add-list-input"), absent("list"),
+        ]),
+        case("cards", "cancels, then adds a card", [
+            seed("list"), visit(board),
+            click("new-card"), edit("new-card-input"), step(.Type, "discard"), step(.Press, "Escape"),
+            absent("new-card-input"), absent("card"), click("new-card"), edit("new-card-input"),
+            step(.Submit, "keep"), text("card-text", "keep"), step(.Reload), text("card-text", "keep"),
+        ]),
+        case("cards", "edits a card", [
+            seed("card"), visit(board),
+            text("card-text", "ship"), click("card-text"), value("card-detail-title", "ship"),
+            edit("card-detail-title"), step(.Press, "ControlOrMeta+a"), step(.Submit, "release"), notice("Card was renamed"),
+            edit("card-description"), step(.Submit, "ready"), notice("Description was changed"),
+            step(.Click, "[data-test-id=card-detail] [data-test-id=cancel]"), absent("card-detail"),
+            step(.Reload), text("card-text", "release"), click("card-text"), value("card-description", "ready"),
+        ]),
+        case("cards", "opens the deadline calendar", [
+            seed("card"), visit(detail),
+            value("card-detail-title", "ship"), text("card-list-name", "todo"),
+            click("calendar-button"), present("card-detail-deadline"), click("card-detail-title"),
+            absent("card-detail-deadline"), step(.Click, "[data-test-id=card-detail] [data-test-id=cancel]"),
+            absent("card-detail"), text("card-text", "ship"),
+        ]),
+        case("cards", "deletes a card", [
+            seed("card"), visit(detail),
+            value("card-detail-title", "ship"), click("card-detail-delete"), notice("Card was deleted"),
+            absent("card-detail"), absent("card"), step(.Reload), value("list-name", "todo"),
+            step(.Expect, "String(document.querySelector('[data-test-id=card-list]')?.textContent.includes('Loading'))", "false"),
+            absent("card"),
+        ]),
+        case("navigation", "finds a card with search", [
+            seed("card"), visit(""),
+            present("board-item"), step(.Press, "Meta+k"), edit("search-input"), step(.Type, "ship"),
+            text("result-item", "ship"),
+            step(.Expect, "document.querySelector('[data-test-id=result-item] a')?.getAttribute('href') ?? ''", "/board/1?card=1"),
+            step(.Press, "Escape"), absent("search-input"), present("board-item"),
+        ]),
+        case("navigation", "recovers from a missing board", [
+            seed("empty"), visit("board/99"),
+            present("board-list-error-message"), step(.Click, "[data-test-id=board-list-error-message] a"),
+            present("first-board"), step(.Expect, "location.pathname", "/"),
+        ]),
+        case("navigation", "reports a missing card", [
+            seed("list"), visit("board/1?card=99"),
+            notice("Card with id: 99 was not found"), present("error-icon"), absent("card-detail"),
+            value("list-name", "todo"), click("home"), present("board-item"),
+        ]),
+        case("navigation", "resets all data with the API tools", [
+            seed("card"), visit(""),
+            present("board-item"), step(.Press, "F2"), present("api-tools"), step(.Press, "Escape"),
+            absent("api-tools"), step(.Press, "F2"), step(.Click, "[data-test-id=api-tools] button:first-of-type"),
+            notice("All data was deleted"), step(.Reload), present("first-board"),
+        ]),
+        case("authentication", "signs up and logs out", [
+            seed("empty"), visit("signup"),
+            edit("signup-email"), step(.Type, email), edit("signup-password"), step(.Type, secret),
+            step(.Expect, "String(document.querySelector('[name=welcomeEmail]')?.checked)", "false"),
+            click("signup-submit"), text("logged-user", email), auth("true"), click("logged-user"),
+            notice("User was logged out"), present("login-menu"), auth("false"),
+        ]),
+        case("authentication", "logs in", [
+            seed("user"), visit(""),
+            present("first-board"), click("login-menu"), edit("login-email"), step(.Type, email),
+            edit("login-password"), step(.Submit, secret), text("logged-user", email), auth("true"),
+            step(.Reload), text("logged-user", email), auth("true"),
+        ]),
+        case("authentication", "rejects a wrong password", [
+            seed("user"), visit("login"),
+            edit("login-email"), step(.Type, email), edit("login-password"), step(.Type, "wrongpass"),
+            click("login-submit"), notice("Incorrect password"), present("error-icon"), auth("false"), absent("logged-user"),
+        ]),
+        case("journey", "takes a new card to done", [
+            seed("empty"), visit(""),
+            present("first-board"), edit("first-board"), step(.Submit, "bplus"), value("board-title", "bplus"),
+            edit("add-list-input"), step(.Submit, "todo"), value("list-name", "todo"),
+            click("new-card"), edit("new-card-input"), step(.Submit, "ship"), text("card-text", "ship"),
+            click("card-checkbox"), step(.Present, "[data-test-id=due-date].bg-green5"), step(.Expect, done, "true"),
+            step(.Reload), value("board-title", "bplus"), value("list-name", "todo"), text("card-text", "ship"),
+            step(.Expect, done, "true"),
+        ]),
+    ]
+}

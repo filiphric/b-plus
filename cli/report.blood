@@ -1,0 +1,107 @@
+namespace bpcli
+
+/// What one command prints. Sections follow playwright-cli's order.
+pub struct Report {
+    /// Lines before any section, such as the open banner.
+    pub lines: Vec<str> = [],
+    pub failed: str = "",
+    pub has_result: bool = false,
+    pub result: str = "",
+    pub code: Vec<str> = [],
+    pub tabs: Vec<str> = [],
+    pub show_page: bool = false,
+    pub url: str = "",
+    pub title: str = "",
+    pub console: str = "",
+    pub modal: Vec<str> = [],
+    pub snapshot_title: str = "",
+    pub snapshot: Vec<str> = [],
+    /// The page snapshot alone, for --raw.
+    pub yaml: str = "",
+    pub events: Vec<str> = [],
+}
+
+pub fn Report.answer(mut r: Report, text: str) {
+    r.has_result = true
+    r.result = text.clone()
+}
+
+pub fn Report.ran(mut r: Report, line: str) {
+    r.code.push(line.clone())
+}
+
+priv fn add_section(mut out: Vec<str>, title: str, lines: Vec<str>) {
+    if lines.is_empty() { return }
+    out.push("### $title")
+    for l in lines { out.push(l.clone()) }
+}
+
+priv fn markdown(r: Report) -> str {
+    let out: Vec<str> = []
+    for l in r.lines { out.push(l.clone()) }
+    if !r.failed.is_empty() {
+        out.push("### Error")
+        out.push(r.failed.clone())
+    }
+    if r.has_result {
+        out.push("### Result")
+        out.push(r.result.clone())
+    }
+    if !r.code.is_empty() {
+        out.push("### Ran b-plus code")
+        out.push("```")
+        for l in r.code { out.push(l.clone()) }
+        out.push("```")
+    }
+    add_section(mut out, "Open tabs", r.tabs)
+    if r.show_page {
+        out.push("### Page")
+        out.push("- Page URL: ${r.url}")
+        out.push("- Page Title: ${r.title}")
+        if !r.console.is_empty() { out.push("- Console: ${r.console}") }
+    }
+    add_section(mut out, "Modal state", r.modal)
+    if !r.snapshot_title.is_empty() {
+        out.push("### ${r.snapshot_title}")
+        for l in r.snapshot { out.push(l.clone()) }
+    }
+    add_section(mut out, "Events", r.events)
+    std.text.join(out, "\n")
+}
+
+priv fn json_field(mut fields: Vec<str>, name: str, value: str) {
+    if !value.is_empty() { fields.push("\"$name\":${std.json.encode(value)}") }
+}
+
+priv fn json_list(mut fields: Vec<str>, name: str, values: Vec<str>) {
+    if !values.is_empty() { fields.push("\"$name\":${std.json.encode(values)}") }
+}
+
+priv fn json(r: Report) -> str {
+    let fields: Vec<str> = []
+    json_field(mut fields, "error", r.failed)
+    if r.has_result { fields.push("\"result\":${std.json.encode(r.result)}") }
+    json_list(mut fields, "messages", r.lines)
+    json_list(mut fields, "code", r.code)
+    json_list(mut fields, "tabs", r.tabs)
+    if r.show_page {
+        let url = std.json.encode(r.url)
+        let title = std.json.encode(r.title)
+        fields.push("\"page\":{\"url\":$url,\"title\":$title}")
+    }
+    json_list(mut fields, "modal", r.modal)
+    let snapshot = if r.yaml.is_empty() { std.text.join(r.snapshot, "\n") } else { r.yaml.clone() }
+    json_field(mut fields, "snapshot", snapshot)
+    json_list(mut fields, "events", r.events)
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// The output `inv` asked for: markdown, `--raw` or `--json`.
+pub fn Report.render(r: Report, inv: Invocation) -> str {
+    if inv.json { return json(r) }
+    if !inv.raw { return markdown(r) }
+    if !r.failed.is_empty() { return "### Error\n${r.failed}" }
+    if r.has_result { return r.result.clone() }
+    if !r.yaml.is_empty() { return r.yaml.clone() }
+    std.text.join(r.lines, "\n")
+}

@@ -1,0 +1,247 @@
+namespace bpcli
+
+// What the daemon knows about its browser, kept current from BiDi events.
+
+pub struct ConsoleEntry {
+    /// "error", "warning", "info" or "debug".
+    pub level: str,
+    /// How it prints: ERROR, WARNING, LOG, INFO or DEBUG.
+    pub tag: str,
+    pub text: str,
+    pub location: str,
+}
+
+pub struct Exchange {
+    pub id: str,
+    pub redirect: u64,
+    pub context: str,
+    pub method: str,
+    pub url: str,
+    pub destination: str = "",
+    pub status: u64 = 0,
+    pub status_text: str = "",
+    pub failed: str = "",
+    pub mime: str = "",
+    pub request_headers: Vec<(str, str)> = [],
+    pub response_headers: Vec<(str, str)> = [],
+    pub done: bool = false,
+}
+
+pub struct Dialog {
+    pub context: str,
+    pub kind: str,
+    pub message: str,
+}
+
+pub struct Session {
+    pub config: Config,
+    pub browser: str,
+    pub tabs: Vec<str> = [],
+    pub current: str = "",
+    pub console: Vec<ConsoleEntry> = [],
+    /// Console entries already written to the log file.
+    pub logged: u64 = 0,
+    pub log_file: str = "",
+    pub log_lines: u64 = 0,
+    pub exchanges: Vec<Exchange> = [],
+    pub dialog: Option<Dialog> = .None,
+    /// The file input that opened a chooser, and its context.
+    pub chooser: str = "",
+    pub chooser_context: str = "",
+    pub loading: Set<str>,
+    /// Identifies the document the running command started on.
+    pub document: str = "",
+    /// Navigations seen so far, same-document ones included.
+    pub navigations: u64 = 0,
+    /// Downloads started, and files finished, since the last report.
+    pub downloads: Vec<str> = [],
+    pub saved: Vec<str> = [],
+    /// Contexts behind the f1, f2... ref prefixes.
+    pub frames: Vec<str> = [],
+    pub next_ref: u64 = 0,
+    pub revision: u64 = 0,
+    pub last_yaml: str = "",
+    pub last_url: str = "",
+    pub last_title: str = "",
+    pub offline: bool = false,
+    /// Where the last mousemove left the pointer, for the wheel.
+    pub pointer_x: i64 = 0,
+    pub pointer_y: i64 = 0,
+    pub closing: bool = false,
+    pub bad_events: u64 = 0,
+}
+
+priv const EXCHANGE_LIMIT: u64 = 5000
+
+priv fn console_entry(params: std.json.Cursor) -> ConsoleEntry fails { std.json.Bad } {
+    let kind = params.str_or("type", "")?
+    let level = params.str_or("level", "info")?
+    let method = params.str_or("method", "")?
+    let text = params.opt_str("text")? ?? ""
+    let location = ""
+    if params.opt_field("stackTrace")? is .Some(trace) {
+        let frames = trace.field("callFrames")?
+        if frames.next_elem()? is .Some(frame) {
+            let url = frame.str_or("url", "")?
+            let line = frame.u64_or("lineNumber", 0)?
+            if !url.is_empty() { location = "$url:$line" }
+        }
+    }
+    let (severity, tag) = if kind == "javascript" || level == "error" || method == "assert" {
+        ("error", "ERROR")
+    } else if level == "warn" || method == "warn" {
+        ("warning", "WARNING")
+    } else if level == "debug" || method == "debug" || method == "trace" {
+        ("debug", "DEBUG")
+    } else if method == "info" {
+        ("info", "INFO")
+    } else {
+        ("info", "LOG")
+    }
+    ConsoleEntry { level: severity, tag: tag, text, location }
+}
+
+priv fn headers(mut list: std.json.Cursor) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    while list.next_elem()? is .Some(h) {
+        let value = h.field("value")?
+        let text = value.opt_str("value")? ?? ""
+        out.push((h.field("name")?.as_str()?, text))
+    }
+    out
+}
+
+priv fn exchange_at(s: Session, id: str, redirect: u64) -> Option<u64> {
+    let at = s.exchanges.len()
+    while at > 0 {
+        at -= 1
+        if s.exchanges[at].id == id && s.exchanges[at].redirect == redirect { return .Some(at) }
+    }
+    .None
+}
+
+priv fn request_started(mut s: Session, params: std.json.Cursor) fails { std.json.Bad } {
+    let request = params.field("request")?
+    let id = request.field("request")?.as_str()?
+    let redirect = params.u64_or("redirectCount", 0)?
+    if exchange_at(s, id, redirect) is .Some(_) { return }
+    let sent = request.field("headers")?
+    if s.exchanges.len() >= EXCHANGE_LIMIT { s.exchanges = s.exchanges.slice(EXCHANGE_LIMIT / 10, s.exchanges.len()) }
+    s.exchanges.push(Exchange {
+        id,
+        redirect,
+        context: params.opt_str("context")? ?? "",
+        method: request.str_or("method", "GET")?,
+        url: request.str_or("url", "")?,
+        destination: request.str_or("destination", "")?,
+        request_headers: headers(mut sent)?,
+    })
+}
+
+priv fn request_finished(mut s: Session, params: std.json.Cursor, failure: str) fails { std.json.Bad } {
+    let id = params.field("request")?.field("request")?.as_str()?
+    let redirect = params.u64_or("redirectCount", 0)?
+    let .Some(at) = exchange_at(s, id, redirect) else { return }
+    s.exchanges[at].done = true
+    if !failure.is_empty() {
+        s.exchanges[at].failed = failure.clone()
+        return
+    }
+    let response = params.field("response")?
+    s.exchanges[at].status = response.u64_or("status", 0)?
+    s.exchanges[at].status_text = response.str_or("statusText", "")?
+    s.exchanges[at].mime = response.str_or("mimeType", "")?
+    let received = response.field("headers")?
+    s.exchanges[at].response_headers = headers(mut received)?
+}
+
+priv fn apply_event(mut s: Session, raw: str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let method = root.field("method")?.as_str()?
+    let params = root.field("params")?
+    if method == "log.entryAdded" {
+        s.console.push(console_entry(params)?)
+    } else if method == "network.beforeRequestSent" {
+        request_started(mut s, params)?
+    } else if method == "network.responseCompleted" {
+        request_finished(mut s, params, "")?
+    } else if method == "network.fetchError" {
+        let why = params.str_or("errorText", "failed")?
+        request_finished(mut s, params, why)?
+    } else if method == "browsingContext.userPromptOpened" {
+        let dialog = Dialog {
+            context: params.str_or("context", "")?,
+            kind: params.str_or("type", "alert")?,
+            message: params.str_or("message", "")?,
+        }
+        s.dialog = .Some(move dialog)
+    } else if method == "browsingContext.userPromptClosed" {
+        s.dialog = .None
+    } else if method == "browsingContext.contextCreated" {
+        if params.opt_str("parent")? is .None {
+            let context = params.field("context")?.as_str()?
+            if !s.tabs.contains(context.clone()) { s.tabs.push(context) }
+        }
+    } else if method == "browsingContext.contextDestroyed" {
+        let context = params.field("context")?.as_str()?
+        s.tabs.retain { t => t != context }
+        let _ = s.loading.remove(context)
+        if s.current == context {
+            s.current = if s.tabs.is_empty() { "" } else { s.tabs[s.tabs.len() - 1].clone() }
+        }
+    } else if method == "browsingContext.navigationStarted" {
+        let _ = s.loading.insert(params.field("context")?.as_str()?)
+        s.navigations += 1
+    } else if method == "browsingContext.load" || method == "browsingContext.navigationFailed" ||
+        method == "browsingContext.navigationAborted" {
+        s.arrived(params.field("context")?.as_str()?)
+    } else if method == "browsingContext.fragmentNavigated" || method == "browsingContext.historyUpdated" {
+        s.arrived(params.field("context")?.as_str()?)
+        s.navigations += 1
+    } else if method == "browsingContext.downloadWillBegin" {
+        let _ = s.loading.remove(params.field("context")?.as_str()?)
+        let name = params.opt_str("suggestedFilename")? ?? (params.opt_str("url")? ?? "a file")
+        s.downloads.push(name)
+    } else if method == "browsingContext.downloadEnd" {
+        let path = params.opt_str("filepath")? ?? ""
+        if !path.is_empty() { s.saved.push(path) }
+    } else if method == "input.fileDialogOpened" {
+        if params.opt_field("element")? is .Some(element) {
+            s.chooser = element.field("sharedId")?.as_str()?
+            s.chooser_context = params.str_or("context", "")?
+        }
+    }
+}
+
+/// `context` is no longer navigating.
+pub fn Session.arrived(mut s: Session, context: str) {
+    let _ = s.loading.remove(context)
+}
+
+/// Fold one raw BiDi event into the session.
+pub fn Session.apply(mut s: Session, raw: str) {
+    try { apply_event(mut s, raw)? } catch {
+        std.json.Bad { .. } => s.bad_events += 1,
+    }
+}
+
+/// Forget page activity, as a new navigation from the command line does.
+pub fn Session.reset_activity(mut s: Session) {
+    s.console.clear()
+    s.logged = 0
+    s.log_file = ""
+    s.log_lines = 0
+    s.exchanges.clear()
+    s.downloads.clear()
+    s.saved.clear()
+}
+
+pub fn Session.console_counts(s: Session) -> (u64, u64) {
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for e in s.console {
+        if e.level == "error" { errors += 1 }
+        if e.level == "warning" { warnings += 1 }
+    }
+    (errors, warnings)
+}

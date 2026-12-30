@@ -1,0 +1,227 @@
+namespace viewer
+
+/// Where the text of a step starts, right of the vein.
+const VEIN_W: f32 = 34.0
+
+/// The test the window shows, step by step.
+priv fn steps(mut v: ui.View<Msg>, s: State, w: f32) {
+    v.col("steps", ui.Box { w: fixed(w), h: .Fill }) { mut v =>
+        v.row("top", ui.Box { h: fixed(TOP), justify: .End, gap: 2.0, pad: inset(0.0, 4.0, 12.0, 0.0) }) { mut v =>
+            round(mut v, "lists", "Network and console", .Lists, 24.0, false, .Lists)
+            round(mut v, "keys", "Keyboard shortcuts", .Keys, 24.0, false, .Shortcuts(true))
+        }
+        let .Some(c) = s.choice() else { return }
+        test_head(mut v, s, c, w)
+        v.stack("room", ui.Box { h: .Fill }) { mut v =>
+            s.steps.list.set(v.scope_id().child("list"))
+            v.scroll("list", ui.Box { h: .Fill, pad: inset(4.0, 8.0, 8.0, 32.0) }) { mut v =>
+                if c is .Case { ix } { step_list(mut v, s, ix, w - 12.0) }
+            }
+            fades(mut v, 8.0, 28.0)
+        }
+    }
+}
+
+priv fn test_head(mut v: ui.View<Msg>, s: State, c: Choice, w: f32) {
+    let (suite, title) = s.label(c)
+    let alone = !s.busy() && s.offers(suite, title)
+    let room = w - 28.0 - if alone { 42.0 } else { 0.0 }
+    let quiet = ink(mut v, QUIET, sans(12.0))
+    let name = ink(mut v, TEXT, semibold(18.0))
+    let lines = flow_text(mut v, title, semibold(18.0), room)
+    v.row("head", ui.Box { pad: inset(12.0, 0.0, 16.0, 10.0) }) { mut v =>
+        v.col("words", ui.Box {}) { mut v =>
+            v.row("suite", ui.Box { h: fixed(18.0), align: .Center }) { mut v => v.text("t", fit(mut v, suite, sans(12.0), room), quiet) }
+            for i in 0..lines.len() { v.row_ix(i, ui.Box { h: fixed(24.0), align: .Center }) { mut v => v.text("t", lines[i], name) } }
+            v.row("outcome", ui.Box { h: fixed(22.0), align: .Center }) { mut v => outcome(mut v, s, c) }
+        }
+        if alone {
+            let ran = if c is .Case { ix } { s.run.cases[ix].commands > 0 } else { false }
+            runs(mut v, "run", "Run only this test", if ran { .Again } else { .Play }, 30.0, true, Scope { suites: [suite.clone()], title: title.clone() })
+        }
+    }
+}
+
+/// How the test went, in a line.
+priv fn outcome(mut v: ui.View<Msg>, s: State, c: Choice) {
+    let quiet = ink(mut v, QUIET, sans(13.0))
+    let red = ink(mut v, RED_TEXT, medium(13.0))
+    let .Case { ix } = c else {
+        v.text("t", "Not run", quiet)
+        return
+    }
+    let t = s.run.cases[ix]
+    let time = duration(s.run.spent(t))
+    let count = plural(t.commands, "step")
+    match t.status {
+        .Pending => v.text("t", if s.busy() { "Waiting" } else { "Not run" }, quiet),
+        .Running => {
+            v.text("how", "Running", red)
+            v.text("t", if t.commands > 0 { ", step ${t.commands}" } else { "" }, quiet)
+        },
+        .Passed => v.text("t", "Passed in $time, $count", quiet),
+        .Failed => {
+            v.text("how", "Failed", red)
+            v.text("t", " after $time, $count", quiet)
+        },
+        .Stopped => v.text("t", "Stopped after $time, $count", quiet),
+    }
+}
+
+priv fn step_list(mut v: ui.View<Msg>, s: State, at: u64, w: f32) {
+    let c = s.run.cases[at]
+    let broke = false
+    for i in 0..c.entries.len() {
+        let place = Place { first: i == 0, last: i + 1 == c.entries.len() }
+        match c.entries[i] {
+            .Command { ix } => {
+                if s.run.commands[ix].status is .Failed { broke = true }
+                step_row(mut v, s, ix, place, w)
+            },
+            .Note { ix } => note_row(mut v, ix, s.run.notes[ix], place, w),
+        }
+    }
+    // Something outside the steps, such as a check in plain code.
+    if !broke && !c.error.is_empty() {
+        let st = v.style(ui.Style { bg: .Some(rgb(RED_DEEP)), radius: 10.0 })
+        v.col("error", ui.Box { pad: inset(0.0, 8.0, 0.0, 0.0) }) { mut v =>
+            v.col("plate", ui.Box { style: st, pad: ui.Insets.all(12.0) }) { mut v => failure(mut v, c.error, w - 24.0) }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Place { first: bool, last: bool }
+
+/// What stands on the vein next to a step.
+@derive(Copy, Eq)
+priv enum Node { Bare, Dot, Check, Broken, Here, HereCheck, Now, Cut }
+
+priv fn node_of(c: Command, pinned: bool) -> Node {
+    match c.status {
+        .Failed => .Broken,
+        .Running => .Now,
+        .Stopped => .Cut,
+        _ => if c.kind is .Assert { if pinned { .HereCheck } else { .Check } } else if pinned { .Here } else { .Dot },
+    }
+}
+
+/// The line that connects the steps of a test. It leaves room for the node.
+priv fn vein(mut v: ui.View<Msg>, node: Node, at: Place) {
+    let st = fill(mut v, EDGE)
+    let free = match node { .Bare => 0.0, .Dot => 5.5, .Broken => 9.0, _ => 8.0 }
+    v.stack("vein", ui.Box { w: fixed(VEIN_W), h: .Fill }) { mut v =>
+        v.col("line", ui.Box { h: .Fill, pad: inset(14.25, 0.0, 0.0, 0.0) }) { mut v =>
+            if at.first { v.spacer("a", fixed(1.5), fixed(15.0 - free)) } else { v.rect("a", ui.Box { style: st, w: fixed(1.5), h: fixed(15.0 - free) }) }
+            v.spacer("node", fixed(1.5), fixed(free * 2.0))
+            if !at.last { v.rect("b", ui.Box { style: st, w: fixed(1.5), h: .Fill }) }
+        }
+        if node is .Now {
+            v.row("now", ui.Box { h: fixed(30.0), align: .Center, pad: inset(11.0, 0.0, 0.0, 0.0) }) { mut v => beacon(mut v, "i", 8.0) }
+        } else if !(node is .Bare) {
+            v.row("mark", ui.Box { h: fixed(30.0) }) { mut v =>
+                match node {
+                    .Dot => dot(mut v, 15.0, 15.0, 2.5, 0x7A7A7A),
+                    .Here => dot(mut v, 15.0, 15.0, 4.0, RED),
+                    .Check => plus(mut v, 15.0, 15.0, 4.5, 1.6, rgb(TEXT)),
+                    .HereCheck => plus(mut v, 15.0, 15.0, 5.5, 2.6, rgb(RED)),
+                    .Broken => {
+                        dot(mut v, 15.0, 15.0, 7.0, RED)
+                        block(mut v, 11.5, 14.1, 7.0, 1.8, rgb(WHITE))
+                    },
+                    _ => block(mut v, 12.5, 12.5, 5.0, 5.0, rgb(SOFT)),
+                }
+            }
+        }
+    }
+}
+
+priv fn dot(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, hex: u32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - r, y - r, r * 2.0, r * 2.0), fill: rgb(hex), radius: r })
+}
+
+priv fn step_row(mut v: ui.View<Msg>, s: State, ix: u64, at: Place, w: f32) {
+    let c = s.run.commands[ix]
+    let id = v.id_at("step", ix)
+    let pinned = s.pinned == .Some(ix)
+    let failed = c.status is .Failed
+    if v.hover_within(id) { s.hover.set(ix + 1) }
+    if pinned || (s.following() && ix + 1 == s.run.commands.len()) { s.steps.row.set(id) }
+    let st = if failed {
+        v.style(ui.Style { bg: .Some(rgb(RED_DEEP)), hover_bg: .Some(rgb(if pinned { RED_DEEP } else { RED_DEEPER })), border: .Some(tint(RED, if pinned { 0.45 } else { 0.0 })), border_w: 1.0, radius: 10.0, transition: .Snap })
+    } else { plate(mut v, pinned, 10.0) }
+    let tones = if failed { Tones { verb: WHITE, code: WHITE, plain: RED_SOFT } } else if pinned { Tones { verb: WHITE, code: WHITE, plain: SOFT } } else { Tones {} }
+    let time = if c.end_us > c.start_us { duration(c.end_us - c.start_us) } else { "" }
+    let quiet = ink(mut v, if failed { RED_TEXT } else { QUIET }, digits(12.0))
+    let room = w - VEIN_W - 10.0
+    let lines = flow(mut v, wording(c), room - v.measure_text(time, digits(12.0)) - 10.0)
+    v.row_at("step", ix, ui.Box { style: st }) { mut v =>
+        v.on_click(.Pin(ix))
+        v.describe(if pinned { ui.SELECTED } else { 0 }, "step ${c.number}")
+        vein(mut v, node_of(c, pinned), at)
+        v.col("body", ui.Box { pad: inset(0.0, 6.0, 10.0, 6.0) }) { mut v =>
+            v.row("line", ui.Box {}) { mut v =>
+                v.row("what", ui.Box {}) { mut v => phrase(mut v, "t", lines, tones) }
+                v.row("time", ui.Box { w: .Hug, h: fixed(18.0), align: .Center }) { mut v => v.text("t", time, quiet) }
+            }
+            if failed { v.spacer("gap", .Fill, fixed(8.0)); failure(mut v, c.error, room) }
+            else if pinned { facts(mut v, c, room) }
+        }
+    }
+}
+
+/// What a pinned step worked on.
+priv fn facts(mut v: ui.View<Msg>, c: Command, w: f32) {
+    let about: Vec<str> = []
+    if !c.target.is_empty() && c.target != c.message { about.push(c.target.clone()) }
+    if c.point is .Some(p) { about.push("pressed at ${p.x.round().to_u64()}, ${p.y.round().to_u64()}") }
+    if c.after is .Some(x) && x.boxes.len() > 1 { about.push("${x.boxes.len()} elements") }
+    if about.is_empty() { return }
+    v.spacer("gap", .Fill, fixed(3.0))
+    passage(mut v, "facts", std.text.join(about, "\n"), w, QUIET)
+}
+
+/// Why a step or a test failed. A comparison shows both values.
+priv fn failure(mut v: ui.View<Msg>, error: str, w: f32) {
+    let label = ink(mut v, RED_SOFT, sans(13.0))
+    let late = error.starts_with("timeout: ")
+    let text = if late { error["timeout: ".len()..].clone() } else { error.clone() }
+    let .Some(x) = verdict(text) else {
+        if late { v.row("late", ui.Box { h: fixed(20.0), align: .Center }) { mut v => v.text("t", "Timed out", label) } }
+        passage(mut v, "error", clip(text, 2000), w, RED_SOFT)
+        v.spacer("end", .Fill, fixed(4.0))
+        return
+    }
+    let font = mono(12.0)
+    let columns = ((w - 72.0) / v.measure_text("0", font)).to_u64()
+    for (key, name, value, hex) in [("want", "Expected", x.want, WHITE), ("got", "Got", x.got, RED_TEXT)] {
+        let words = ink(mut v, hex, font)
+        let lines = wrap(clip(if value.is_empty() { "nothing" } else { value }, 600), columns)
+        v.row(key, ui.Box {}) { mut v =>
+            v.row("name", ui.Box { w: fixed(72.0), h: fixed(20.0), align: .Center }) { mut v => v.text("t", name, label) }
+            v.col("value", ui.Box {}) { mut v =>
+                for i in 0..lines.len() { v.row_ix(i, ui.Box { h: fixed(20.0), align: .Center }) { mut v => v.text("t", lines[i], words) } }
+            }
+        }
+    }
+    v.spacer("gap2", .Fill, fixed(6.0))
+    if late { v.row("late", ui.Box { h: fixed(20.0), align: .Center }) { mut v => v.text("t", "Timed out waiting for", label) } }
+    passage(mut v, "reason", clip(x.reason, 400), w, RED_SOFT)
+    v.spacer("end", .Fill, fixed(4.0))
+}
+
+/// A request, a new address or an error, between the steps.
+priv fn note_row(mut v: ui.View<Msg>, ix: u64, n: Note, at: Place, w: f32) {
+    let font = mono(11.0)
+    let words = ink(mut v, if n.failed { RED_TEXT } else { QUIET }, font)
+    let room = w - VEIN_W - 10.0
+    let used = v.measure_text("${n.what}  ${n.end}", font) + 6.0
+    v.row_at("note", ix, ui.Box { h: fixed(20.0) }) { mut v =>
+        vein(mut v, .Bare, Place { first: at.first, last: false })
+        v.row("text", ui.Box { h: .Fill, align: .Center, gap: 7.0, pad: inset(0.0, 0.0, 10.0, 0.0) }) { mut v =>
+            v.text("what", n.what, words)
+            v.row("t", ui.Box {}) { mut v => v.text("t", fit(mut v, clip(n.text.replace("\n", " "), 200), font, room - used), words) }
+            if !n.end.is_empty() { v.text("end", fit(mut v, n.end, font, 90.0), words) }
+        }
+    }
+}

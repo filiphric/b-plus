@@ -1,0 +1,169 @@
+namespace bplus
+
+/// What a target string means.
+@derive(Copy)
+pub enum TargetKind { Ref, Locator, Xpath, Text, Css }
+
+pub struct Target {
+    pub kind: TargetKind,
+    /// The ref, locator expression, XPath, text or CSS selector.
+    pub spec: str,
+    /// For refs: 0 for the page, n for the frame behind the fn prefix.
+    pub frame: u64,
+}
+
+priv fn digits(bytes: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bytes.len() && std.text.is_ascii_digit(bytes[i]) { i += 1 }
+    i - from
+}
+
+/// The frame number of a ref like f2e15 (0 without a prefix), or None.
+priv fn ref_frame(text: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    let frame: u64 = 0
+    if bytes.len() > 0 && bytes[0] == 'f' {
+        let n = digits(bytes, 1)
+        if n == 0 || n > 6 { return .None }
+        for i in 1..1 + n { frame = frame * 10 + (bytes[i] - '0').to_u64() }
+        at = 1 + n
+    }
+    if at >= bytes.len() || bytes[at] != 'e' { return .None }
+    let n = digits(bytes, at + 1)
+    if n == 0 || at + 1 + n != bytes.len() { return .None }
+    .Some(frame)
+}
+
+priv fn starts_locator(text: str) -> bool {
+    for prefix in ["getByRole(", "getByText(", "getByLabel(", "getByPlaceholder(", "getByTestId(",
+        "getByAltText(", "getByTitle(", "locator("] {
+        if text.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn after(text: str, prefix: str) -> str {
+    let rest: str = text[prefix.len()..text.len()]
+    rest.clone()
+}
+
+pub fn parse_target(text: str) -> Target {
+    if ref_frame(text) is .Some(frame) {
+        return Target { kind: .Ref, spec: text.clone(), frame }
+    }
+    if starts_locator(text) { return Target { kind: .Locator, spec: text.clone(), frame: 0 } }
+    if text.starts_with("//") || text.starts_with("(//") { return Target { kind: .Xpath, spec: text.clone(), frame: 0 } }
+    if text.starts_with("xpath=") { return Target { kind: .Xpath, spec: after(text, "xpath="), frame: 0 } }
+    if text.starts_with("text=") { return Target { kind: .Text, spec: after(text, "text="), frame: 0 } }
+    if text.starts_with("css=") { return Target { kind: .Css, spec: after(text, "css="), frame: 0 } }
+    Target { kind: .Css, spec: text.clone(), frame: 0 }
+}
+
+/// Playwright-style locators over the shared role and name helpers.
+priv fn locator_library() -> str {
+    r#"
+  const matches = (value, expected, exact) => {
+    value = norm(value ?? '');
+    if (expected instanceof RegExp) return expected.test(value);
+    const want = norm(String(expected));
+    return exact ? value === want : value.toLowerCase().includes(want.toLowerCase());
+  };
+  const all = scope => {
+    const out = [];
+    const walk = node => {
+      for (let c = node.firstElementChild; c; c = c.nextElementSibling) {
+        out.push(c);
+        if (c.shadowRoot) walk(c.shadowRoot);
+        walk(c);
+      }
+    };
+    walk(scope);
+    return out;
+  };
+  const levelOf = e => /^H[1-6]$/.test(e.tagName) ? Number(e.tagName[1]) : Number(e.getAttribute('aria-level'));
+  const labelTexts = e => {
+    const out = [];
+    if (e.getAttribute('aria-label')) out.push(e.getAttribute('aria-label'));
+    const by = idRefs(e, e.getAttribute('aria-labelledby'));
+    if (by.length) out.push(by.map(x => x.textContent).join(' '));
+    for (const label of e.labels || []) out.push(label.textContent);
+    return out;
+  };
+  const textOf = e => e.tagName === 'INPUT' && ['button', 'submit'].includes(e.type) ? e.value : e.textContent;
+  const textHit = (e, text, exact) => !['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'TITLE'].includes(e.tagName) &&
+    matches(textOf(e), text, exact);
+  const smallestByText = (pool, text, exact) => pool.filter(e => textHit(e, text, exact) &&
+    ![...e.children, ...(e.shadowRoot?.children || [])].some(c => textHit(c, text, exact)));
+  const stateMatches = (e, o) => {
+    if (o.checked !== undefined && (e.checked ?? e.getAttribute('aria-checked') === 'true') !== o.checked) return false;
+    if (o.disabled !== undefined && (e.matches(':disabled') || e.getAttribute('aria-disabled') === 'true') !== o.disabled) return false;
+    if (o.selected !== undefined && (e.selected ?? e.getAttribute('aria-selected') === 'true') !== o.selected) return false;
+    if (o.pressed !== undefined && (e.getAttribute('aria-pressed') === 'true') !== o.pressed) return false;
+    if (o.expanded !== undefined && (e.getAttribute('aria-expanded') === 'true') !== o.expanded) return false;
+    return o.level === undefined || levelOf(e) === o.level;
+  };
+  const byAttribute = (pool, name, expected, exact) => pool.filter(e => e.hasAttribute(name) && matches(e.getAttribute(name), expected, exact));
+  const find = (scope, selector) => {
+    if (selector.startsWith('xpath=') || selector.startsWith('//') || selector.startsWith('(//')) {
+      const path = selector.replace(/^xpath=/, '');
+      const r = document.evaluate(scope === document ? path : '.' + path, scope, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+      return Array.from({length: r.snapshotLength}, (_, i) => r.snapshotItem(i));
+    }
+    return [...scope.querySelectorAll(selector.replace(/^css=/, ''))];
+  };
+  const locatorsIn = scopes => {
+    const pool = () => [...new Set(scopes.flatMap(all))];
+    return {
+      getByRole: (role, o = {}) => wrap(pool().filter(e => roleOf(e) === role && (o.includeHidden || !hiddenForAria(e)) &&
+        stateMatches(e, o) && (o.name === undefined || matches(nameOf(e), o.name, o.exact)))),
+      getByText: (text, o = {}) => wrap(smallestByText(pool(), text, o.exact)),
+      getByLabel: (text, o = {}) => wrap(pool().filter(e => labelTexts(e).some(t => matches(t, text, o.exact)))),
+      getByPlaceholder: (text, o = {}) => wrap(byAttribute(pool(), 'placeholder', text, o.exact)),
+      getByTestId: id => wrap(byAttribute(pool(), 'data-testid', id, true)),
+      getByAltText: (text, o = {}) => wrap(byAttribute(pool(), 'alt', text, o.exact)),
+      getByTitle: (text, o = {}) => wrap(byAttribute(pool(), 'title', text, o.exact)),
+      locator: selector => wrap([...new Set(scopes.flatMap(s => find(s, selector)))]),
+    };
+  };
+  const wrap = list => Object.assign(list, locatorsIn(list), {
+    first: () => wrap(list.slice(0, 1)),
+    last: () => wrap(list.slice(-1)),
+    nth: i => wrap(list.slice(i, i === -1 ? undefined : i + 1)),
+    filter: (arg = {}) => wrap(Array.prototype.filter.call(list, typeof arg === 'function' ? arg :
+      e => arg.hasText === undefined || matches(e.textContent, arg.hasText, false))),
+  });
+  const {getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, locator} = locatorsIn([document]);
+"#
+}
+
+/// The JavaScript function that returns what `t` matches, for b-plus queries.
+pub fn target_function(t: Target) -> str {
+    match t.kind {
+        .Ref => {
+            let id = std.json.encode(t.spec)
+            "() => { const e = globalThis.__bplusRefs?.get($id); return e?.isConnected ? [e] : []; }"
+        },
+        .Css => Query.css(t.spec).function,
+        .Xpath => {
+            let path = std.json.encode(t.spec)
+            "() => { const r = document.evaluate($path, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); return Array.from({length: r.snapshotLength}, (_, i) => r.snapshotItem(i)); }"
+        },
+        .Text => {
+            let helpers = aria_helpers()
+            let library = locator_library()
+            let text = std.json.encode(t.spec)
+            "() => {\n$helpers\n$library\n  return getByText($text);\n}"
+        },
+        .Locator => {
+            let helpers = aria_helpers()
+            let library = locator_library()
+            "() => {\n$helpers\n$library\n  return ${t.spec};\n}"
+        },
+    }
+}
+
+/// A query for Playwright-style text: CSS, `text=`, XPath or `getByRole(...)`.
+pub fn Query.target(text: str) -> Query {
+    Query { function: target_function(parse_target(text)), label: text.clone() }
+}

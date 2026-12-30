@@ -1,0 +1,53 @@
+namespace e2e
+
+/// How one test went.
+@derive(std.Json)
+pub struct Outcome {
+    pub suite: str,
+    pub title: str,
+    /// "passed", "failed" or "skipped".
+    pub status: str,
+    pub ms: u64 = 0,
+    pub error: str = "",
+    /// A picture taken when the test failed, or "".
+    pub screenshot: str = "",
+}
+
+/// What a runner writes for `b-plus test` to sum up.
+@derive(std.Json)
+pub struct Results { pub results: Vec<Outcome> = [] }
+
+priv fn duration(ms: u64) -> str {
+    if ms < 1000 { "${ms}ms" } else { "${ms / 1000}.${ms % 1000 / 100}s" }
+}
+
+priv fn paint(text: str, code: str, color: bool) -> str {
+    if !color { return text.clone() }
+    let esc = std.text.from_scalar(27)
+    "$esc[${code}m$text$esc[0m"
+}
+
+/// The lines a finished test prints.
+priv fn outcome_lines(o: Outcome, color: bool) -> str {
+    let name = "${o.suite} › ${o.title}"
+    let out = match o.status {
+        "passed" => "  ${paint("✓", "32", color)}  $name ${paint("(${duration(o.ms)})", "2", color)}\n",
+        "skipped" => "  ${paint("-", "33", color)}  $name ${paint("(skipped)", "2", color)}\n",
+        _ => "  ${paint("✘", "31", color)}  $name ${paint("(${duration(o.ms)})", "2", color)}\n",
+    }
+    if !o.error.is_empty() {
+        for line in o.error.lines() { out.push("     ${paint(line, "31", color)}\n") }
+    }
+    if !o.screenshot.is_empty() { out.push("     screenshot: ${o.screenshot}\n") }
+    out
+}
+
+fn print_outcome(o: Outcome) needs { std.sys.Env, std.sys.Stdio } {
+    let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    std.sys.Stdio.write_out(outcome_lines(o, color)) ?? ()
+}
+
+fn write_report(path: str, results: Vec<Outcome>) needs { std.sys.Fs, std.sys.Stdio } {
+    let report = Results { results: results.clone() }
+    std.sys.Fs.write_atomic(path, std.json.encode(report)) ?? std.sys.Stdio.eprintln("b-plus: cannot write $path")
+}

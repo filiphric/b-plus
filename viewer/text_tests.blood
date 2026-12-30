@@ -1,0 +1,81 @@
+namespace viewer
+
+/// Spans on one line: `Click` for a verb, `<add>` for code.
+priv fn spelled(spans: Vec<Span>) -> str {
+    let out: Vec<str> = []
+    for s in spans { out.push(match s.voice { .Verb => "[${s.text}]", .Code => "<${s.text}>", .Plain => s.text.clone() }) }
+    std.text.join(out, " ")
+}
+
+priv fn step(kind: trace.Kind, name: str, message: str) -> Command { Command { case_ix: 0, number: 1, kind, name: name.clone(), message: message.clone() } }
+
+test "a command reads like a sentence" {
+    assert spelled(wording(step(.Action, "click", "add-card"))) == "[Click] <add-card>"
+    assert spelled(wording(step(.Action, "reload", ""))) == "[Reload]"
+    assert spelled(wording(step(.Assert, "check", "**card** is gone"))) == "<card> is gone"
+    assert spelled(wording(step(.Assert, "check", "**card** appears **2** times"))) == "<card> appears <2> times"
+    assert spelled(wording(step(.Assert, "check", "the total is right"))) == "the total is right"
+    assert spelled(wording(step(.Assert, "check", ""))) == "[Check]"
+}
+
+test "an error that compares comes apart" {
+    let .Some(v) = verdict("count expected '3', got '2'") else { fail std.NotFound {} }
+    assert v == Verdict { reason: "count", want: "3", got: "2" }
+    let .Some(quoted) = verdict("x['a'] expected 'it's', got ''") else { fail std.NotFound {} }
+    assert quoted == Verdict { reason: "x['a']", want: "it's", got: "" }
+    assert verdict("no element matches .gone") is .None
+    assert verdict("x expected 'a', got '") is .None
+    assert verdict("got '2'") is .None
+    assert verdict("") is .None
+}
+
+test "text wraps at words and long words are cut" {
+    assert wrap("expected .card not to exist", 80) == ["expected .card not to exist"]
+    assert wrap("expected .card not to exist", 16) == ["expected .card", "not to exist"]
+    assert wrap("[data-test-id=first-board]", 10) == ["[data-test", "-id=first-", "board]"]
+    assert wrap("one\n\ntwo", 20) == ["one", "", "two"]
+    assert wrap("", 10) == [""]
+}
+
+test "a step breaks between its parts, then between words" {
+    let scene = ui.Scene.open<Msg>(64, 800.0, 600.0)
+    let drawn = std.cell.Cell.new(false)
+    let _ = scene.step_with(State {}, mut ui.FakeShell {}, ui.OutlineText {}, { _, mut v =>
+        let spans = wording(step(.Assert, "check", "**notification** reads **Card was renamed**"))
+        let whole = v.measure_text("notification", mono(12.0)) + SPAN_GAP + v.measure_text("reads", sans(13.0)) + 1.0
+        assert flow(mut v, spans, 1000.0).len() == 1
+        let two = flow(mut v, spans, whole)
+        assert two.len() == 2
+        assert (spelled(two[0]), spelled(two[1])) == ("<notification> reads", "<Card was renamed>")
+        let room = v.measure_text("notification", mono(12.0)) + 1.0
+        let more: Vec<str> = [spelled(l) for l in flow(mut v, spans, room)]
+        assert std.text.join(more, " / ") == "<notification> / reads <Card> / <was renamed>"
+        // A word without room is cut, and nothing is lost.
+        let bits: str = ""
+        for l in flow(mut v, spans, 30.0) { for s in l { bits.push(s.text) } }
+        assert bits.replace(" ", "") == "notificationreadsCardwasrenamed"
+        drawn.set(true)
+    })
+    assert drawn.get()
+}
+
+test "long lines are cut by characters, not bytes" {
+    assert clip("žluťoučký", 20) == "žluťoučký"
+    assert clip("žluťoučký", 5) == "žluť…"
+    assert clip("abc", 0) == ""
+    assert lower("ŽLUŤ 2") == "žluť 2"
+    assert capital("éclair") == "Éclair"
+    assert verb("set_content") == "Set content"
+}
+
+test "times read like a duration and an age" {
+    assert duration(42_900) == "42ms"
+    assert duration(1_450_000) == "1.4s"
+    assert duration(125_000_000) == "2m 5s"
+    assert ago(10_000, 9_000) == "just now"
+    assert ago(400_000, 100_000) == "5 minutes ago"
+    assert ago(3_700_000, 0) == "1 hour ago"
+    assert ago(1_000, 2_000) == "just now"
+    assert plural(1, "test") == "1 test"
+    assert plural(0, "test") == "0 tests"
+}

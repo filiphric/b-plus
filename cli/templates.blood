@@ -1,0 +1,164 @@
+namespace bpcli
+
+// The files `b-plus init` writes.
+
+priv const CONFIG_TEMPLATE: str = r#"# Settings for `b-plus test`. Everything here is optional.
+
+# page.goto("/login") opens this URL with /login.
+# base_url = "http://localhost:3000"
+
+# Suites run at the same time. Default: half the CPU cores.
+# workers = 4
+
+# Seconds per test, and per action or assertion.
+# timeout = 30
+# action_timeout = 5
+
+# viewport = "1280x720"
+# headed = false
+
+# Start your app before the tests. A server that already answers is used as is,
+# and its url is the base_url unless you set one.
+# [web_server]
+# command = "npm run dev"
+# url = "http://localhost:3000"
+# cwd = ".."          # where the command runs, relative to this file
+# timeout = 60        # seconds to wait for url
+"#
+
+priv const WORKSPACE_TEMPLATE: str = r#"Workspace {
+    members: ["tests", ".b-plus/lib/*", ".b-plus/runner"]
+    toolchain: "0.0.22"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+"#
+
+priv const TESTS_PACKAGE_TEMPLATE: str = r#"Package {
+    name: "tests"
+    deps: [
+        Dep { name: "bplus", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "e2e", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}
+"#
+
+priv const EXAMPLE_TEMPLATE: str = r##"namespace tests
+
+// Each function taking an e2e.Suite is a test file, like a Playwright spec.
+// `b-plus test` runs them; `b-plus test --ui` shows every step.
+
+pub fn example(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("shows the page") { page => try {
+        page.set_content(TODO_PAGE)?
+        page.expect_title("Todos")?
+        page.expect_text("h1", "Todos")?
+    } }
+
+    t.test("adds a todo") { page => try {
+        page.set_content(TODO_PAGE)?
+        page.fill("getByPlaceholder('What needs doing?')", "buy milk")?
+        page.click("getByRole('button', { name: 'Add' })")?
+        page.expect_count("getByRole('listitem')", 1)?
+        page.expect_text("getByRole('listitem')", "buy milk")?
+    } }
+}
+
+// A page to test, so this example needs no server. For your app, set base_url
+// in b-plus.toml and start a test with page.goto("/")?
+const TODO_PAGE: str = r#"<!doctype html>
+<title>Todos</title>
+<h1>Todos</h1>
+<form>
+  <input placeholder="What needs doing?">
+  <button>Add</button>
+</form>
+<ul></ul>
+<script>
+  document.querySelector('form').onsubmit = event => {
+    event.preventDefault();
+    const input = document.querySelector('input');
+    const item = document.createElement('li');
+    item.textContent = input.value;
+    document.querySelector('ul').append(item);
+    input.value = '';
+  };
+</script>
+"#
+"##
+
+priv const IGNORE_TEMPLATE: str = ".b-plus/\n.blood/\ntest-results/\n"
+
+/// True when `dir` is missing or holds nothing.
+priv fn empty_or_missing(dir: str) -> bool needs { std.sys.Fs } {
+    if !exists(dir) { return true }
+    try { std.sys.Fs.list(dir)?.is_empty() } catch { std.sys.IoError { .. } => false }
+}
+
+/// `init [dir]`: set up a test project, in e2e/ unless told otherwise.
+pub fn init_project(inv: Invocation) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure } {
+    let wanted = if inv.args.is_empty() { "e2e" } else { inv.arg(0) }
+    let root = if wanted == "." { inv.cwd.clone() } else { resolve_path(inv.cwd, wanted) }
+    let shown = shown_path(inv.cwd, root)
+    let here = root == inv.cwd
+    let prefix = if here { "" } else { "$shown/" }
+    if exists(std.path.join(root, CONFIG)) {
+        fail Failure { message: "${prefix}$CONFIG is here already: this project is set up" }
+    }
+    if !here && !empty_or_missing(root) {
+        fail Failure { message: "$shown/ is not empty. Pick another directory: b-plus init b-plus-tests" }
+    }
+    for path in ["workspace.blood", "tests"] {
+        if exists(std.path.join(root, path)) {
+            fail Failure { message: "${prefix}$path exists already. Pick another directory: b-plus init e2e" }
+        }
+    }
+    let files: Vec<(str, str)> = [
+        (CONFIG, CONFIG_TEMPLATE),
+        ("workspace.blood", WORKSPACE_TEMPLATE),
+        ("tests/package.blood", TESTS_PACKAGE_TEMPLATE),
+        ("tests/example.blood", EXAMPLE_TEMPLATE),
+    ]
+    for file in files { let _ = write_text(std.path.join(root, file.0), file.1)? }
+    add_ignores(std.path.join(root, ".gitignore"))?
+
+    say("Created ${if here { "a test project here" } else { shown }}:")
+    say("  ${pad("${prefix}$CONFIG", 30)} settings")
+    say("  ${pad("${prefix}tests/example.blood", 30)} your first tests")
+    // The framework goes in now too, so editors find it before the first run.
+    let ready = try {
+        let (_, relock) = prepare_project(framework_root()?, root)?
+        if relock { run_blood(root, ["pkg", "lock"])? }
+    }
+    if ready is .Err(failed) { say("\n${failed.message}") }
+    say("\nNext:")
+    say("  b-plus test                run the tests")
+    if !viewer_binary()?.is_empty() { say("  b-plus test --ui           watch them step by step") }
+    say("  b-plus install --skills    teach your coding agent b-plus")
+    0
+}
+
+/// Append the generated directories to .gitignore, once.
+priv fn add_ignores(path: str) needs { std.sys.Fs } fails { Failure } {
+    let text = if exists(path) { read_ignore(path)? } else { "" }
+    let lines = text.lines()
+    let missing: str = ""
+    for line in IGNORE_TEMPLATE.lines() {
+        if !lines.contains(line) { missing.push("$line\n") }
+    }
+    if missing.is_empty() { return }
+    let joined = if text.is_empty() || text.ends_with("\n") { "$text$missing" } else { "$text\n$missing" }
+    let _ = write_text(path, joined)?
+}
+
+priv fn read_ignore(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot read $path: ${io_reason(kind)}" },
+        std.Malformed { .. } => fail Failure { message: "$path is not UTF-8 text" },
+    }
+}

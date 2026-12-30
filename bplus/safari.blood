@@ -1,0 +1,47 @@
+namespace bplus
+
+// Safari 26.6 exposes BiDi navigation and evaluation but no input domain.
+// Keep native input by sending W3C Actions to the same SafariDriver session.
+priv fn safari_request(mut c: Client, path: str, body: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let url = c.safari_session.clone()
+    url.push(path)
+    let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.LiteralLookup, http.ClientFetch(config) } {
+        let response = try { http.Client.post(url, .Json { data: body.clone() })? } catch {
+            e => fail Error { message: "SafariDriver $path: $e" },
+        }
+        if !response.is_ok() {
+            let text = response.text() ?? "invalid response"
+            fail Error { message: "SafariDriver $path: $text" }
+        }
+        c.sequence += 1
+        response.text() ?? fail Error { message: "SafariDriver response is not text" }
+    }
+}
+
+// Experimental Safari encodes a remote string a second time inside an object.
+priv fn remote_text(value: std.json.Cursor) -> str fails { std.json.Bad, Error } {
+    let kind = value.field("type")?.as_str()?
+    let text = value.field("value")?.as_str()?
+    if kind == "string" { return text }
+    if kind == "object" { return std.json.decode<str>(text)? }
+    fail Error { message: "expected a string, received $kind" }
+}
+
+priv fn safari_post(mut c: Client, path: str, body: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let _ = safari_request(mut c, path, body)?
+}
+
+priv fn safari_click(mut c: Client, result: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let parts = result.split(":")
+    if parts.len() != 3 { fail Error { message: "invalid click point" } }
+    let x = std.num.parse_u64(parts[1]) ?? fail Error { message: "invalid x" }
+    let y = std.num.parse_u64(parts[2]) ?? fail Error { message: "invalid y" }
+    click_origin(mut c, r#""viewport""#, x, y)?
+}

@@ -1,0 +1,41 @@
+namespace demo
+
+/// Resets the app and fills it with the data a test starts from. It runs on a
+/// blank page that only `scripts/ui.sh` serves, so it cannot hit another app and
+/// no script of the previous test is still at work.
+priv fn fixture_atom() -> str {
+    """
+    async seed => {
+      if (location.protocol !== 'http:' || location.hostname !== '127.0.0.1' ||
+          location.pathname !== '/__bplus-fixture.html' || document.title !== 'b-plus fixture')
+        throw Error('Expected the disposable workshop fixture');
+      const post = async (path, body) => {
+        const response = await fetch('/api/' + path, { method: 'POST', redirect: 'error',
+          headers: {'Content-Type':'application/json','Accept':'application/json'}, body: JSON.stringify(body) });
+        if (!response.ok) throw Error(path + ' returned ' + response.status);
+        if (path === 'reset') {
+          if (response.status !== 204) throw Error('Expected an empty reset response');
+          return;
+        }
+        const data = await response.json();
+        if ((data.user?.id ?? data.id) !== 1) throw Error('Bad fixture ID for ' + path);
+      };
+      localStorage.clear();
+      sessionStorage.clear();
+      document.cookie = 'auth_token=; Max-Age=0; Path=/';
+      await post('reset', {});
+      if (seed === 'empty') return 'ready';
+      if (seed === 'user') {
+        await post('signup', {email:'b@example.test', password:'x9vn37k2qlf5', welcomeEmail:false});
+        return 'ready';
+      }
+      await post('boards', {name:'alpha'});
+      if (seed === 'board') return 'ready';
+      await post('lists', {boardId:1, name:'todo', order:0});
+      if (seed === 'list') return 'ready';
+      if (seed !== 'card') throw Error('Unexpected seed ' + seed);
+      await post('cards', {boardId:1, listId:1, name:'ship', order:0});
+      return 'ready';
+    }
+    """
+}

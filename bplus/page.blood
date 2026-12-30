@@ -1,0 +1,279 @@
+namespace bplus
+
+/// Select the first top-level context in a dedicated session.
+pub fn Client.select_first(mut c: Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let raw = c.command("browsingContext.getTree", r#"{"maxDepth":0}"#)?
+    let id = try {
+        std.json.Cursor.new(raw).field("result")?.field("contexts")?.index(0)?.field("context")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "no top-level browser context" },
+    }
+    c.target = std.json.encode(id)
+}
+
+priv fn target(c: Client) -> str fails { Error } {
+    if c.target.is_empty() { fail Error { message: "call select_first() before page commands" } }
+    c.target.clone()
+}
+
+/// The top-level browsing context page commands act on.
+pub fn Client.context(c: Client) -> str fails { Error } {
+    let encoded = target(c)?
+    try { std.json.Cursor.new(encoded).as_str()? } catch {
+        std.json.Bad { .. } => fail Error { message: "invalid browsing context" },
+    }
+}
+
+/// Act on another top-level browsing context from now on.
+pub fn Client.select(mut c: Client, context: str) {
+    c.target = std.json.encode(context)
+}
+
+pub fn Client.navigate(mut c: Client, url: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let dest = std.json.encode(url)
+    let _ = c.command("browsingContext.navigate", """
+        {"context":$ctx,"url":$dest,"wait":"complete"}
+        """)?
+}
+
+pub fn Client.reload(mut c: Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let _ = c.command("browsingContext.reload", """
+        {"context":$ctx,"wait":"complete"}
+        """)?
+}
+
+priv fn node_id(raw: str, css: str) -> Option<str> fails { Error, std.json.Bad } {
+    let nodes = std.json.Cursor.new(raw).field("result")?.field("nodes")?
+    let .Some(first) = nodes.next_elem()? else { return .None }
+    let id = first.field("sharedId")?.as_str()?
+    if nodes.next_elem()? is .Some(_) {
+        fail Error { message: "multiple elements match $css" }
+    }
+    .Some(id)
+}
+
+/// Resolve a unique CSS match. A match indicates presence only.
+pub fn Client.locate(mut c: Client, css: str, timeout_ms: u64 = 5000) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let sel = std.json.encode(css)
+    let params = """
+        {"context":$ctx,"locator":{"type":"css","value":$sel},"maxNodeCount":2}
+        """
+    let start = std.sys.Clock.now()
+    loop {
+        let raw = c.command("browsingContext.locateNodes", params)?
+        let found = try { node_id(raw, css)? } catch {
+            std.json.Bad { .. } => fail Error { message: "invalid locateNodes result for $css" },
+            _ => ?,
+        }
+        if found is .Some(id) { return id }
+        if (std.sys.Clock.now() - start) / 1_000_000 >= timeout_ms {
+            fail Error { message: "timeout waiting for $css" }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Low-level pointer command for a previously resolved node. No checks.
+pub fn Client.click_node(mut c: Client, shared_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let id = std.json.encode(shared_id)
+    let origin = """
+        {"type":"element","element":{"sharedId":$id}}
+        """
+    click_origin(mut c, origin, 0, 0)?
+}
+
+priv fn click_origin(mut c: Client, origin: str, x: u64, y: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let ctx = target(c)?
+    let pointer = """
+        {"type":"pointerMove","x":$x,"y":$y,"duration":0,"origin":$origin}
+        """
+    let actions = """
+        [$pointer,{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]
+        """
+    if !c.safari_session.is_empty() {
+        let payload = """
+            {"actions":[{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":$actions}]}
+            """
+        return safari_post(mut c, "/actions", payload)?
+    }
+    let params = """
+        {"context":$ctx,"actions":[{"type":"pointer","id":"mouse","actions":$actions}]}
+        """
+    let _ = c.command("input.performActions", params)?
+}
+
+priv fn key_actions(text: str, enter: bool) -> str {
+    let actions: Vec<str> = []
+    for cp in text.chars() {
+        let key = std.json.encode(std.text.from_scalar(cp))
+        actions.push("""
+        {"type":"keyDown","value":$key},{"type":"keyUp","value":$key}
+        """)
+    }
+    if enter {
+        actions.push(r#"{"type":"keyDown","value":"\uE007"},{"type":"keyUp","value":"\uE007"}"#)
+    }
+    std.text.join(actions, ",")
+}
+
+/// Send paired key events to the focused element in one BiDi command.
+pub fn Client.keys(mut c: Client, text: str, enter: bool = false)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    send_keys(mut c, key_actions(text, enter))?
+}
+
+/// Hold one WebDriver modifier while sending a key, releasing both in order.
+pub fn Client.chord(mut c: Client, modifier: str, key: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let mod_key = std.json.encode(modifier)
+    let pair = key_actions(key, false)
+    if pair.is_empty() { fail Error { message: "expected a key" } }
+    send_keys(mut c, """
+        {"type":"keyDown","value":$mod_key},$pair,{"type":"keyUp","value":$mod_key}
+        """)?
+}
+
+priv fn send_keys(mut c: Client, actions: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error } {
+    let ctx = target(c)?
+    if !c.safari_session.is_empty() {
+        let payload = """
+            {"actions":[{"type":"key","id":"keyboard","actions":[$actions]}]}
+            """
+        return safari_post(mut c, "/actions", payload)?
+    }
+    let params = """
+        {"context":$ctx,"actions":[{"type":"key","id":"keyboard","actions":[$actions]}]}
+        """
+    let _ = c.command("input.performActions", params)?
+}
+
+pub fn Client.evaluate_string(mut c: Client, expression: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let ctx = target(c)?
+    let expr = std.json.encode(expression)
+    let params = """
+        {"target":{"context":$ctx},"expression":$expr,"awaitPromise":true}
+        """
+    let raw = c.command("script.evaluate", params)?
+    try {
+        let result = std.json.Cursor.new(raw).field("result")?
+        if result.field("type")?.as_str()? == "exception" {
+            let detail = result.field("exceptionDetails")?.field("text")?.as_str()?
+            fail Error { message: "script exception: $detail" }
+        }
+        remote_text(result.field("result")?)?
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "expected a string from $expression" },
+        _ => ?,
+    }
+}
+
+pub fn Client.poll_string(mut c: Client, expression: str, expected: str, timeout_ms: u64 = 5000)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let start = std.sys.Clock.now()
+    loop {
+        let got = c.evaluate_string(expression)?
+        if got == expected { return }
+        if (std.sys.Clock.now() - start) / 1_000_000 >= timeout_ms {
+            fail Error { message: "$expression expected '$expected', got '$got'" }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+// Observe browser mutations as they happen, including React commits. The timer
+// also covers changes to DOM properties that do not generate mutations.
+pub fn wait_atom() -> str {
+    """
+    (read, expected, ms) => {
+      const first = read();
+      if (first === expected || !ms) return first;
+      // Serial reads avoid overlapping network requests for async assertions.
+      if (first && typeof first.then === 'function') {
+        return new Promise((resolve, reject) => {
+          let timer, done = false;
+          const deadline = setTimeout(() => {
+            done = true;
+            clearTimeout(timer);
+            reject(Error('async assertion timed out'));
+          }, ms);
+          async function check(pending) {
+            try {
+              const actual = await (pending ?? read());
+              if (done) return;
+              if (actual === expected) {
+                clearTimeout(deadline);
+                resolve(actual);
+              } else timer = setTimeout(check, 16);
+            } catch (e) {
+              clearTimeout(deadline);
+              reject(e);
+            }
+          }
+          check(first);
+        });
+      }
+      return new Promise((resolve, reject) => {
+        const observer = new MutationObserver(check);
+        const deadline = setTimeout(() => check(true), ms);
+        const timer = setInterval(check, 16);
+        function stop() {
+          clearTimeout(deadline);
+          clearInterval(timer);
+          observer.disconnect();
+        }
+        function check(expired) {
+          try {
+            const actual = read();
+            if (actual === expected || expired === true) {
+              stop();
+              resolve(actual);
+            }
+          } catch (e) {
+            stop();
+            reject(e);
+          }
+        }
+        observer.observe(document, {subtree:true, childList:true, attributes:true, characterData:true});
+        check();
+      });
+    }
+    """
+}
+
+pub fn Client.expect_string(mut c: Client, expression: str, expected: str, timeout_ms: u64 = 5000)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let want = std.json.encode(expected)
+    let atom = wait_atom()
+    let got = c.evaluate_string("($atom)(()=>($expression),$want,$timeout_ms)")?
+    if got != expected { fail Error { message: "timeout: $expression expected '$expected', got '$got'" } }
+}
+
+pub fn Client.wait_present(mut c: Client, css: str, timeout_ms: u64 = 5000)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let sel = std.json.encode(css)
+    c.expect_string("String(document.querySelectorAll($sel).length)", "1", timeout_ms)?
+}

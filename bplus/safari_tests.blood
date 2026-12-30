@@ -1,0 +1,24 @@
+namespace bplus
+
+test "BiDi and experimental Safari remote strings decode once" {
+    let source = "alpha \"quoted\" café"
+    let encoded = std.json.encode(source)
+    let twice = std.json.encode(encoded)
+    let standard = "{\"type\":\"string\",\"value\":$encoded}"
+    let safari = "{\"type\":\"object\",\"value\":$twice}"
+    assert remote_text(std.json.Cursor.new(standard))? == source
+    assert remote_text(std.json.Cursor.new(safari))? == source
+}
+
+test "unexpected remote types fail string assertions" {
+    for raw in [r#"{"type":"undefined"}"#, r#"{"type":"number","value":2}"#,
+                r#"{"type":"object","value":"true"}"#, r#"{"type":"function","value":"a"}"#] {
+        let rejected = try {
+            let _ = remote_text(std.json.Cursor.new(raw))?
+            false
+        } catch {
+            Error { .. } | std.json.Bad { .. } => true,
+        }
+        assert rejected
+    }
+}

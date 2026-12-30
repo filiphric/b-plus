@@ -1,0 +1,24 @@
+namespace recorder
+
+test "a job is what the viewer adds after the program's own options" {
+    let .Some(j) = Job.parse(["--driver", "http://127.0.0.1:1", "--caps", "caps.json", "--app", "http://127.0.0.1:2/", "--trace", "out", "--suite", "boards", "--suite", "cards", "--test", "adds a card"]) else { fail std.NotFound {} }
+    assert j.driver == "http://127.0.0.1:1"
+    assert j.caps == "caps.json"
+    assert j.app == "http://127.0.0.1:2/"
+    assert j.dir == "out"
+    assert j.wants(trace.Planned { suite: "cards", title: "adds a card" })
+    assert !j.wants(trace.Planned { suite: "cards", title: "edits a card" })
+    assert !j.wants(trace.Planned { suite: "lists", title: "adds a card" })
+
+    assert Job.parse(["--list"]) is .Some(Job { list: true, .. })
+    let .Some(all) = Job.parse(["--trace", "out"]) else { fail std.NotFound {} }
+    assert all.wants(trace.Planned { suite: "lists", title: "creates a list" })
+}
+
+test "other arguments are not a job" {
+    assert Job.parse([]) is .None
+    assert Job.parse(["ws://127.0.0.1:1/session/2", "http://127.0.0.1:3/"]) is .None
+    assert Job.parse(["--driver", "http://127.0.0.1:1"]) is .None
+    assert Job.parse(["--trace"]) is .None
+    assert Job.parse(["--trace", "out", "--verbose", "yes"]) is .None
+}

@@ -1,0 +1,45 @@
+namespace bpcli
+
+// What the generated code and the command output say about a target.
+
+/// Count the matches and describe a single one with a short unique CSS selector.
+pub fn describe_atom(query: str) -> str {
+    let finder = r#"
+  const cssFor = el => {
+    const root = el.getRootNode();
+    const unique = s => root.querySelectorAll(s).length === 1 && root.querySelector(s) === el;
+    const quote = v => "'" + v.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\a ') + "'";
+    for (const attr of ['data-testid', 'data-test-id', 'data-test', 'data-cy']) {
+      const v = el.getAttribute(attr);
+      if (v && unique('[' + attr + '=' + quote(v) + ']')) return '[' + attr + '=' + quote(v) + ']';
+    }
+    if (el.id && unique('#' + CSS.escape(el.id))) return '#' + CSS.escape(el.id);
+    const tag = CSS.escape(el.localName);
+    for (const attr of ['name', 'aria-label', 'placeholder', 'alt', 'title', 'type', 'href']) {
+      const v = el.getAttribute(attr);
+      if (v && v.length < 80 && unique(tag + '[' + attr + '=' + quote(v) + ']')) return tag + '[' + attr + '=' + quote(v) + ']';
+    }
+    if (unique(tag)) return tag;
+    const parts = [];
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+      if (n !== el && n.id && root.querySelectorAll('#' + CSS.escape(n.id)).length === 1) {
+        parts.unshift('#' + CSS.escape(n.id));
+        break;
+      }
+      let part = CSS.escape(n.localName);
+      const siblings = n.parentElement ? [...n.parentElement.children].filter(c => c.localName === n.localName) : [];
+      if (siblings.length > 1) part += ':nth-of-type(' + (siblings.indexOf(n) + 1) + ')';
+      parts.unshift(part);
+      if (unique(parts.join(' > '))) break;
+    }
+    return parts.join(' > ');
+  };
+"#
+    "() => {\n$finder\n  const found = ($query)();\n  return found.length + '\\n' + (found.length === 1 ? cssFor(found[0]) : '');\n}"
+}
+
+/// A Blood string literal for generated code. `$` would interpolate.
+pub fn quoted(text: str) -> str {
+    let encoded = std.json.encode(text)
+    encoded.replace("$$", "$$$$")
+}

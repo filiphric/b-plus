@@ -1,0 +1,153 @@
+namespace viewer
+
+@derive(Copy, Eq)
+priv enum Icon { Play, Pause, Stop, Again, Search, Close, Back, Next, Marks, Panel, Lists, Keys }
+
+/// Strokes on a grid of their own. No fonts or image files, so every platform
+/// shows the same shapes.
+priv struct Pen { k: f32, style: ui.canvas.StrokeStyle }
+
+priv fn pen(k: f32, width: f32, hex: u32, caps: u32 = ui.CAP_ROUND) -> Pen {
+    Pen { k, style: ui.canvas.StrokeStyle { width: width * k, ink: rgb(hex), caps } }
+}
+
+priv fn Pen.line(p: Pen, mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32) {
+    c.line(ui.canvas.Pt.new(x0 * p.k, y0 * p.k), ui.canvas.Pt.new(x1 * p.k, y1 * p.k), p.style)
+}
+
+priv fn Pen.arc(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, a: f32, b: f32) {
+    c.arc(ui.canvas.Pt.new(x * p.k, y * p.k), r * p.k, a, b, p.style)
+}
+
+priv fn Pen.plus(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, arm: f32) {
+    p.line(mut c, x - arm, y, x + arm, y)
+    p.line(mut c, x, y - arm, x, y + arm)
+}
+
+priv fn Pen.box(p: Pen, mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    p.line(mut c, x + r, y, x + w - r, y)
+    p.line(mut c, x + r, y + h, x + w - r, y + h)
+    p.line(mut c, x, y + r, x, y + h - r)
+    p.line(mut c, x + w, y + r, x + w, y + h - r)
+    p.arc(mut c, x + r, y + r, r, 3.1416, 4.7124)
+    p.arc(mut c, x + w - r, y + r, r, 4.7124, 6.2832)
+    p.arc(mut c, x + w - r, y + h - r, r, 0.0, 1.5708)
+    p.arc(mut c, x + r, y + h - r, r, 1.5708, 3.1416)
+}
+
+/// A filled circle.
+priv fn disc(mut c: ui.canvas.Ctx, k: f32, x: f32, y: f32, r: f32, hex: u32) {
+    c.arc(ui.canvas.Pt.new(x * k, y * k), r * k / 2.0, 0.0, 6.2832, ui.canvas.StrokeStyle { width: r * k, ink: rgb(hex) })
+}
+
+/// The b-plus mark: a capital B. Its stem and middle bar cross in a plus that sticks
+/// out on the left. `size` is the height, sharpest in steps of 14.
+/// assets/icon.svg has the same shape.
+priv fn mark(mut v: ui.View<Msg>, key: str, size: f32) {
+    let k = size / 42.0
+    v.canvas_static(key, ui.Size { w: 36.0 * k, h: size }) { mut c =>
+        // The letter leaves out what the plus covers. White under red would shine through at the edges.
+        let letter = pen(k, 6.0, TEXT, 0)
+        letter.line(mut c, 12.0, 3.0, 12.0, 9.0)
+        letter.line(mut c, 12.0, 33.0, 12.0, 39.0)
+        letter.line(mut c, 9.0, 3.0, 24.5, 3.0)
+        letter.line(mut c, 9.0, 39.0, 24.5, 39.0)
+        letter.arc(mut c, 24.0, 12.0, 9.0, -1.5708, 1.5708)
+        letter.arc(mut c, 24.0, 30.0, 9.0, -1.5708, 1.5708)
+        pen(k, 6.0, RED, 0).plus(mut c, 12.0, 21.0, 12.0)
+    }
+}
+
+/// How a test went: a plus, a minus, or an empty cell that waits.
+priv fn cell(mut v: ui.View<Msg>, key: str, status: Status, size: f32) {
+    let k = size / 14.0
+    if status is .Running {
+        v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+            pen(k, 1.5, EDGE).arc(mut c, 7.0, 7.0, 6.2, 0.0, 6.2832)
+            let turn = Pen { k, style: ui.canvas.StrokeStyle { width: 1.5 * k, ink: rgb(RED), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 5.0 } } }
+            turn.arc(mut c, 7.0, 7.0, 6.2, 0.0, 1.9)
+            pen(k, 1.5, RED_TEXT).plus(mut c, 7.0, 7.0, 2.4)
+        }
+        return
+    }
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        match status {
+            .Passed => {
+                disc(mut c, k, 7.0, 7.0, 7.0, HIGH)
+                pen(k, 1.5, TEXT).plus(mut c, 7.0, 7.0, 3.0)
+            },
+            .Failed => {
+                disc(mut c, k, 7.0, 7.0, 7.0, RED)
+                pen(k, 1.8, WHITE).line(mut c, 4.0, 7.0, 10.0, 7.0)
+            },
+            .Stopped => {
+                pen(k, 1.5, FAINT).arc(mut c, 7.0, 7.0, 6.2, 0.0, 6.2832)
+                pen(k, 4.0, SOFT, 0).line(mut c, 5.0, 7.0, 9.0, 7.0)
+            },
+            _ => pen(k, 1.5, EDGE).arc(mut c, 7.0, 7.0, 6.2, 0.0, 6.2832),
+        }
+    }
+}
+
+priv fn icon(mut v: ui.View<Msg>, key: str, kind: Icon, size: f32, hex: u32) {
+    let k = size / 16.0
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => strokes(mut c, kind, k, hex) }
+}
+
+priv fn strokes(mut c: ui.canvas.Ctx, kind: Icon, k: f32, hex: u32) {
+    let p = pen(k, 1.6, hex)
+    let main = rgb(hex)
+    let solid: u32 = 0
+    match kind {
+        .Play => c.tri_solid(ui.canvas.Pt.new(4.0 * k, 2.4 * k), ui.canvas.Pt.new(13.6 * k, 8.0 * k), ui.canvas.Pt.new(4.0 * k, 13.6 * k), main, solid),
+        .Pause => {
+            let bar = pen(k, 3.0, hex, 0)
+            bar.line(mut c, 5.2, 3.0, 5.2, 13.0)
+            bar.line(mut c, 10.8, 3.0, 10.8, 13.0)
+        },
+        .Stop => pen(k, 9.0, hex, 0).line(mut c, 3.5, 8.0, 12.5, 8.0),
+        .Again => {
+            p.arc(mut c, 8.0, 8.4, 5.2, 0.2, 5.3)
+            p.line(mut c, 10.9, 4.1, 10.9, 0.9)
+            p.line(mut c, 10.9, 4.1, 7.7, 4.1)
+        },
+        .Search => {
+            p.arc(mut c, 7.0, 7.0, 4.6, 0.0, 6.2832)
+            p.line(mut c, 10.5, 10.5, 14.0, 14.0)
+        },
+        .Close => {
+            p.line(mut c, 4.0, 4.0, 12.0, 12.0)
+            p.line(mut c, 12.0, 4.0, 4.0, 12.0)
+        },
+        .Back => {
+            p.line(mut c, 10.0, 3.6, 5.6, 8.0)
+            p.line(mut c, 5.6, 8.0, 10.0, 12.4)
+        },
+        .Next => {
+            p.line(mut c, 6.0, 3.6, 10.4, 8.0)
+            p.line(mut c, 10.4, 8.0, 6.0, 12.4)
+        },
+        .Marks => {
+            for corner in [(2.0f32, 2.0f32, 1.0f32, 1.0f32), (14.0, 2.0, -1.0, 1.0), (14.0, 14.0, -1.0, -1.0), (2.0, 14.0, 1.0, -1.0)] {
+                let (x, y, dx, dy) = corner
+                p.line(mut c, x, y, x + 3.4 * dx, y)
+                p.line(mut c, x, y, x, y + 3.4 * dy)
+            }
+            p.plus(mut c, 8.0, 8.0, 2.6)
+        },
+        .Panel => {
+            p.box(mut c, 1.5, 2.5, 13.0, 11.0, 2.5)
+            p.line(mut c, 6.0, 2.5, 6.0, 13.5)
+        },
+        .Lists => {
+            p.box(mut c, 1.5, 2.5, 13.0, 11.0, 2.5)
+            p.line(mut c, 1.5, 9.0, 14.5, 9.0)
+            p.line(mut c, 8.0, 9.0, 8.0, 13.5)
+        },
+        .Keys => {
+            p.box(mut c, 1.0, 3.5, 14.0, 9.0, 2.0)
+            for x in [4.0f32, 6.7, 9.3, 12.0] { p.line(mut c, x, 6.6, x, 6.6) }
+            p.line(mut c, 5.2, 9.6, 10.8, 9.6)
+        },
+    }
+}

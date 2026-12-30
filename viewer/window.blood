@@ -1,0 +1,32 @@
+namespace viewer
+
+/// How often a growing trace is read.
+const POLL_MS: i64 = 25
+/// How long each picture of a hovered command stays.
+const TURN_MS: i64 = 800
+
+priv fn shell(s: State, mut sh: ui.app.Shell<u8, Msg>) {
+    sh.window_with(WINDOW, title(s), ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(1100.0, 600.0)) },
+    })
+    sh.on_close(.Quit)
+    // Ages like "5 minutes ago" move on without any input.
+    sh.every("poll", std.time.millis(if s.busy() { POLL_MS } else { 30_000 }), .Poll)
+    if s.playing {
+        sh.every("play", std.time.millis(33), .Beat)
+    } else if s.hover.get() > 0 && s.scene() is .Some(Scene { sides: true, .. }) {
+        // A timer per command, so every hover starts with a full turn.
+        sh.every("turn ${s.hover.get()}", std.time.millis(TURN_MS), .Beat)
+    }
+}
+
+/// Run the window until the user closes it.
+priv fn window(mut state: State, o: Options)
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let r = ui.app.Runner.open<u8, Msg>()
+    defer r.close()
+    let desk = Desk { runner: o.runner.clone(), runs: o.runs.clone() }
+    while r.next(mut state, { s, mut sh => shell(s, mut sh) }, { _, s, mut v => draw(mut v, s) },
+        { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) }) { desk.turn(mut r, mut state) }
+    desk.close(state.dir)
+}

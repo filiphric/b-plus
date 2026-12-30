@@ -1,0 +1,24 @@
+namespace trace
+
+test "events survive a round trip" {
+    let shot = Snapshot { file: "1.jpg", width: 1280, height: 700, url: "http://x/", boxes: [Box { x: 1.5, y: 2.0, w: 3.0, h: 4.0 }] }
+    let line = std.json.encode(Event.StepEnd { at: 12, id: 3, error: .Some("boom"), after: .Some(move shot) })
+    assert line.contains("\"type\":\"StepEnd\"")
+    let .Some(back) = decode_line(line) else { fail std.NotFound {} }
+    let .StepEnd { at, id, error, before, after, point } = back else { fail std.NotFound {} }
+    assert at == 12
+    assert id == 3
+    assert error == .Some("boom")
+    assert before is .None
+    assert point is .None
+    let .Some(shot) = after else { fail std.NotFound {} }
+    assert shot.file == "1.jpg"
+    assert shot.boxes[0] == Box { x: 1.5, y: 2.0, w: 3.0, h: 4.0 }
+}
+
+test "unknown and broken lines are skipped" {
+    assert decode_line("") is .None
+    assert decode_line("{") is .None
+    assert decode_line(r#"{"type":"Hologram","at":1}"#) is .None
+    assert decode_line(r#"{"type":"TestEnd","at":1,"mood":"good"}"#) is .Some(.TestEnd { .. })
+}

@@ -1,0 +1,63 @@
+namespace demo
+
+test "every test starts with its own data, uses real input and checks a result" {
+    let seeds: Vec<str> = ["empty", "user", "board", "list", "card"]
+    let seen: Vec<str> = []
+    for c in cases() {
+        let name = "${c.suite} ${c.title}"
+        assert !seen.contains(name)
+        seen.push(name)
+        assert c.steps[0].action is .Setup && seeds.contains(c.steps[0].arg)
+        assert c.steps[1].action is .Navigate
+        let input = false
+        let checked = false
+        for s in c.steps {
+            if s.action is .Click || s.action is .Edit || s.action is .Press { input = true }
+            if input && (s.action is .Expect || s.action is .Present) { checked = true }
+        }
+        assert input && checked
+    }
+    assert seen.len() == 18
+}
+
+test "every step reads as a sentence" {
+    for c in cases() {
+        for s in c.steps {
+            let step = describe(s, "input")
+            // A raw script means that `explain` does not know the check.
+            for code in ["document.", "location.", "fetch(", "data-test-id"] { assert !step.message.contains(code) }
+            if step.pointer { assert step.target == s.arg }
+        }
+    }
+}
+
+test "names are short, the full selector stays the target" {
+    let c = describe(click("board-title"), "")
+    assert c.name == "click" && c.message == "board-title" && c.target == "[data-test-id=board-title]"
+    assert short("[data-test-id=board-dropdown] [data-test-id=cancel]") == "board-dropdown cancel"
+    assert short("[data-test-id=star].fill-current") == "star.fill-current"
+    assert short("[name=welcomeEmail]") == "[name=welcomeEmail]"
+    assert short("[data-test-id=broken") == "[data-test-id=broken"
+}
+
+test "checks name their element and value" {
+    let (text, css) = explain("document.querySelector('[data-test-id=board-title]')?.value ?? ''", "bplus")
+    assert text == "**board-title** reads **bplus**"
+    assert css == "[data-test-id=board-title]"
+    let (text, css) = explain("String(document.querySelectorAll('.card').length)", "0")
+    assert text == "**.card** is gone"
+    assert css == ".card"
+    let (text, _) = explain("String(document.querySelectorAll('.card').length)", "3")
+    assert text == "**.card** appears **3** times"
+    let (text, css) = explain("location.pathname", "/board/1")
+    assert text == "the path is **/board/1**"
+    assert css.is_empty()
+    let (text, _) = explain("document.querySelector('p')?.value ?? ''", "")
+    assert text == "**p** reads **nothing**"
+}
+
+test "typed text is quoted" {
+    assert describe(step(.Type, "beta"), "x").message == "“beta”"
+    assert describe(step(.Submit, "delta"), "x").message == "“delta” ↵"
+    assert describe(step(.Submit), "x").name == "press"
+}

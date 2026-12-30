@@ -1,0 +1,277 @@
+namespace viewer
+
+const BAND_H: f32 = 116.0
+const PULSE_GAP: f32 = 7.0
+const SUITE_GAP: f32 = 16.0
+/// Narrower bars than this melt together.
+const FINEST: f32 = 3.0
+/// Where the bars stand and how tall they get.
+const GROUND: f32 = 78.0
+const TALLEST: f32 = 50.0
+
+/// A bar of the pulse: one step, or several when there is no room for each.
+@derive(Copy)
+pub struct Bar {
+    pub x: f32,
+    pub w: f32,
+    pub case_ix: Option<u64>,
+    /// The first step it stands for. `.None` when that has not run.
+    pub first: Option<u64>,
+    pub steps: u64 = 1,
+    pub peak_us: u64 = 0,
+    pub failed: bool = false,
+}
+
+/// A name below the bars, for one test or for all tests of a suite.
+pub struct Label { pub x: f32, pub room: f32, pub text: str, pub case_ix: Option<u64>, pub cases: u64 = 1 }
+
+pub fn Label.covers(l: Label, case_ix: Option<u64>) -> bool {
+    if l.case_ix is .Some(first) && case_ix is .Some(ix) { ix >= first && ix < first + l.cases } else { false }
+}
+
+pub struct Pulse { pub bars: Vec<Bar>, pub labels: Vec<Label> }
+
+/// A test on the pulse with the number of steps it has, or probably will have.
+priv struct Slot { suite: str, title: str, case_ix: Option<u64>, first: u64, done: u64, steps: u64 }
+
+/// Tests that have not run yet take the room they took in one of the last runs.
+priv fn slots(s: State) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    if s.run.cases.is_empty() { for t in s.plan { out.push(Slot { suite: t.suite.clone(), title: t.title.clone(), case_ix: .None, first: 0, done: 0, steps: 0 }) } }
+    for i in 0..s.run.cases.len() {
+        let c = s.run.cases[i]
+        let over = c.status is .Passed | .Failed
+        out.push(Slot { suite: c.suite.clone(), title: c.title.clone(), case_ix: .Some(i), first: c.first, done: c.commands, steps: if over { c.commands } else { 0 } })
+    }
+    let sum: u64 = 0
+    let known: u64 = 0
+    for i in 0..s.history.len() {
+        if i == 3 { break }
+        let p = s.history[i]
+        let at: u64 = 0
+        for t in mut out {
+            if t.steps > 0 { continue }
+            for k in 0..p.tests.len() {
+                let past = p.tests[(at + k) % p.tests.len()]
+                if past.title == t.title && past.suite == t.suite {
+                    if past.status is .Passed { t.steps = past.commands }
+                    at = at + k + 1
+                    break
+                }
+            }
+        }
+    }
+    for t in out { if t.steps > 0 { sum += t.steps; known += 1 } }
+    let usual = if known > 0 { sum / known } else { 10 }
+    for t in mut out {
+        if t.steps == 0 { t.steps = usual }
+        if t.steps < t.done { t.steps = t.done }
+        if t.steps == 0 { t.steps = 1 }
+    }
+    out
+}
+
+/// Lay every step of the run out on a line. Equal widths keep quick steps
+/// visible, how long one took is its height.
+pub fn pulse(s: State, w: f32) -> Pulse {
+    let slots = slots(s)
+    let p = Pulse { bars: [], labels: [] }
+    if slots.is_empty() || w <= 0.0 { return p }
+    let total: u64 = 0
+    let gaps: f32 = 0.0
+    for i in 0..slots.len() {
+        total += slots[i].steps
+        if i > 0 { gaps += if slots[i].suite == slots[i - 1].suite { PULSE_GAP } else { SUITE_GAP } }
+    }
+    let squeeze = if gaps > w * 0.3 { w * 0.3 / gaps } else { 1.0 }
+    if PULSE_GAP * squeeze < 2.0 { squeeze = 0.0 }
+    let pitch = ((w - gaps * squeeze) / total.to_f32()).min(56.0)
+    let x: f32 = 0.0
+    let starts: Vec<f32> = []
+    for i in 0..slots.len() {
+        let t = slots[i]
+        if i > 0 { x += squeeze * if t.suite == slots[i - 1].suite { PULSE_GAP } else { SUITE_GAP } }
+        starts.push(x)
+        for k in 0..t.steps {
+            let ran = k < t.done
+            let step = t.first + k
+            let took: u64 = 0
+            let failed = false
+            if ran {
+                let c = s.run.commands[step]
+                let end = if c.status is .Running { s.run.elapsed_us } else { c.end_us }
+                took = if end > c.start_us { end - c.start_us } else { 0 }
+                failed = c.status is .Failed
+            }
+            let last = p.bars.len()
+            // The start of a test starts a bar, unless tests melt together too.
+            if last > 0 && !(k == 0 && squeeze > 0.0) && x + pitch - p.bars[last - 1].x <= FINEST && (p.bars[last - 1].first is .Some(_)) == ran {
+                p.bars[last - 1].steps += 1
+                p.bars[last - 1].w = x + pitch - p.bars[last - 1].x
+                if took > p.bars[last - 1].peak_us { p.bars[last - 1].peak_us = took }
+                if failed { p.bars[last - 1].failed = true }
+            } else {
+                p.bars.push(Bar { x, w: pitch, case_ix: t.case_ix, first: if ran { .Some(step) } else { .None }, peak_us: took, failed })
+            }
+            x += pitch
+        }
+    }
+    // A small gap between narrow bars, more air between wide ones.
+    for b in mut p.bars { b.w = b.w - (b.w * 0.35).min(3.0) - (b.w - 16.0).max(0.0) * 0.4 }
+    label(mut p, s, slots, starts, x, pitch)
+    p
+}
+
+/// Names below the bars: the finest that fit, steps, tests or suites.
+priv fn label(mut p: Pulse, s: State, slots: Vec<Slot>, starts: Vec<f32>, end: f32, pitch: f32) {
+    if pitch >= 48.0 {
+        for b in p.bars {
+            let .Some(ix) = b.first else { continue }
+            let c = s.run.commands[ix]
+            p.labels.push(Label { x: b.x, room: pitch - 6.0, text: if c.kind is .Assert { "Check" } else { verb(c.name) }, case_ix: b.case_ix })
+        }
+        return
+    }
+    let narrowest = end
+    for i in 0..slots.len() { narrowest = narrowest.min((if i + 1 < slots.len() { starts[i + 1] } else { end }) - starts[i]) }
+    let by_test = narrowest >= 96.0
+    for i in 0..slots.len() {
+        if i > 0 && !by_test && slots[i].suite == slots[i - 1].suite { continue }
+        let next = i + 1
+        while !by_test && next < slots.len() && slots[next].suite == slots[i].suite { next += 1 }
+        let room = (if next < slots.len() { starts[next] } else { end }) - starts[i] - 8.0
+        if room >= 24.0 {
+            p.labels.push(Label { x: starts[i], room, text: if by_test { slots[i].title.clone() } else { slots[i].suite.clone() }, case_ix: slots[i].case_ix, cases: next - i })
+        }
+    }
+}
+
+/// Where a moment of a step is on the line.
+pub fn Pulse.x_of(p: Pulse, ix: u64, part: f32) -> Option<f32> {
+    for b in p.bars {
+        if b.first is .Some(first) && ix >= first && ix < first + b.steps { return .Some(b.x + b.w * ((ix - first).to_f32() + part) / b.steps.to_f32()) }
+    }
+    .None
+}
+
+/// The step at a place on the line, and how far into it. Bars too narrow to aim
+/// inside of stand for the end of their step.
+pub fn Pulse.step_at(p: Pulse, x: f32) -> Option<(u64, f32)> {
+    let found: Option<(u64, f32)> = .None
+    for b in p.bars {
+        let .Some(first) = b.first else { continue }
+        if found is .Some(_) && b.x > x + 1.0 { break }
+        let part = ((x - b.x) / b.w).max(0.0).min(0.999) * b.steps.to_f32()
+        let inside = part.floor()
+        found = .Some((first + inside.to_u64(), if b.w / b.steps.to_f32() < 8.0 { 1.0 } else { part - inside }))
+    }
+    found
+}
+
+/// The result, the play button and the pulse, along the bottom.
+priv fn band(mut v: ui.View<Msg>, s: State, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(PIT)), radius: 14.0 })
+    v.row("band", ui.Box { h: fixed(BAND_H), pad: inset(8.0, 0.0, 8.0, 8.0) }) { mut v =>
+        v.row("plate", ui.Box { style: st, h: .Fill }) { mut v =>
+            result(mut v, s)
+            v.row("play", ui.Box { w: fixed(56.0), h: .Fill, align: .Center }) { mut v => play_button(mut v, s) }
+            line_of_steps(mut v, s, w - 16.0 - 276.0 - 56.0 - 24.0)
+        }
+    }
+}
+
+priv fn play_button(mut v: ui.View<Msg>, s: State) {
+    let ready = !s.busy() && !s.run.commands.is_empty()
+    let st = v.style(ui.Style { bg: .Some(rgb(if s.playing { TEXT } else { RAISED })), hover_bg: .Some(rgb(if s.playing { WHITE } else if ready { HIGH } else { RAISED })), corners: .Circle, transition: .Snap })
+    v.row("button", ui.Box { style: st, w: fixed(36.0), h: fixed(36.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Play)
+        v.describe(0, if s.playing { "Pause" } else { "Play" })
+        icon(mut v, "i", if s.playing { .Pause } else { .Play }, 15.0, if s.playing { BLACK } else if ready { TEXT } else { FAINT })
+    }
+}
+
+/// +16 -2, and how long that took.
+priv fn result(mut v: ui.View<Msg>, s: State) {
+    let t = s.run.totals()
+    let quiet = ink(mut v, QUIET, digits(13.0))
+    v.col("result", ui.Box { w: fixed(276.0), h: .Fill, pad: inset(17.0, 14.0, 0.0, 0.0) }) { mut v =>
+        v.row("score", ui.Box { w: .Hug, h: fixed(50.0), align: .Center }) { mut v =>
+            if t.failed > 0 { v.on_click(.NextFailure); v.describe(0, "Next failure") }
+            if !s.run.cases.is_empty() { score(mut v, "t", t, 44.0) } else if !s.plan.is_empty() {
+                let count = ink(mut v, TEXT, bold(44.0))
+                v.text("tests", "${s.plan.len()}", count)
+            }
+        }
+        v.row("line", ui.Box { h: fixed(24.0), align: .Center }) { mut v => v.text("t", summary(s, t), quiet) }
+    }
+}
+
+pub fn summary(s: State, t: Totals) -> str {
+    let all = s.run.cases.len()
+    let done = t.passed + t.failed
+    match s.live {
+        .Starting => return "0 of ${plural(all, "test")}",
+        .Stopping => return if s.next is .Some(_) { "Restarting" } else { "Stopping" },
+        .Running => {
+            let ms = if s.now_ms > s.run.started_ms { s.now_ms - s.run.started_ms } else { 0 }
+            return "$done of ${plural(all, "test")}, ${duration(ms * 1000)}"
+        },
+        .Idle => {},
+    }
+    if all == 0 {
+        if s.plan.is_empty() { return "" }
+        let suites: Vec<str> = []
+        for p in s.plan { if !suites.contains(p.suite) { suites.push(p.suite.clone()) } }
+        return "${if s.plan.len() == 1 { "test" } else { "tests" }} in ${plural(suites.len(), "suite")}"
+    }
+    if s.run.commands.is_empty() { return "Did not start" }
+    let when = ago(s.now_ms, s.run.started_ms)
+    if done < all { "Stopped after ${duration(s.run.elapsed_us)}, ${all - done} not run" } else { "${plural(all, "test")} in ${duration(s.run.elapsed_us)}, $when" }
+}
+
+/// Bars for the steps, the play head, and the names below.
+priv fn line_of_steps(mut v: ui.View<Msg>, s: State, w: f32) {
+    let p = pulse(s, w)
+    let head = s.head()
+    // Where the pointer is, here or on a step. The head stays where it was.
+    let ghost = if s.focus() == s.pinned { Option<u64>.None } else { s.focus() }
+    let here = s.case()
+    let font = sans(11.0)
+    v.row("pulse", ui.Box { w: fixed(w), h: .Fill }) { mut v =>
+        v.on_drag { e => if p.step_at(e.x - e.rect.x) is .Some((ix, part)) { .Some(.Seek { ix, part }) } else { .None } }
+        for b in p.bars {
+            let mine = here is .Some(at) && b.case_ix == .Some(at)
+            let .Some(first) = b.first else {
+                bar(mut v, b, 2.5, if mine { FAINT } else { EDGE })
+                continue
+            }
+            let under = (head is .Some((ix, _)) && ix >= first && ix < first + b.steps) || (ghost is .Some(ix) && ix >= first && ix < first + b.steps)
+            // A run that goes on lights up as a whole, later only one test does.
+            let played = (mine || s.following()) && if head is .Some((ix, _)) { first <= ix } else { true }
+            let running = s.live is .Running && first + b.steps == s.run.commands.len()
+            let hex = if b.failed || running { RED } else if under { WHITE } else if played { 0xCFCFCF } else if mine { 0x6A6A6A } else { 0x3D3D3D }
+            bar(mut v, b, 4.0 + TALLEST * (b.peak_us.to_f32() / 500_000.0).sqrt().min(1.0), hex)
+        }
+        if ghost is .Some(ix) && p.x_of(ix, 1.0) is .Some(x) { block(mut v, x.round() - 0.5, 16.0, 1.0, GROUND - 14.0, rgb(QUIET)) }
+        if head is .Some((ix, part)) && p.x_of(ix, part) is .Some(x) {
+            let at = (v.spring("head", x, ui.motion.SNAP) * 2.0).round() / 2.0
+            block(mut v, at - 0.75, 12.0, 1.5, GROUND - 6.0, rgb(RED_TEXT))
+            plus(mut v, at, 12.0, 5.5, 2.4, rgb(RED_TEXT))
+        }
+        for l in p.labels {
+            let text = fit(mut v, l.text, font, l.room)
+            // Three letters say nothing.
+            if text != l.text && l.room < 60.0 { continue }
+            let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(l.x, GROUND + 5.0, l.room, 16.0), color: rgb(if l.covers(here) { TEXT } else { QUIET }), font })
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Move => if p.step_at(e.x) is .Some((ix, _)) { .Send(.Peek(ix + 1)) } else { .Pass },
+        .Leave => .Send(.Peek(0)),
+        _ => .Pass,
+    } }
+}
+
+priv fn bar(mut v: ui.View<Msg>, b: Bar, h: f32, hex: u32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(b.x, GROUND - h, b.w, h), fill: rgb(hex), radius: (b.w / 4.0).min(1.5) })
+}

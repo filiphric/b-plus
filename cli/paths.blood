@@ -1,0 +1,114 @@
+namespace bpcli
+
+fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+/// Per-user directory for sessions, profiles and downloaded browsers.
+pub fn cache_root() -> str needs { std.sys.Env } fails { Failure } {
+    let custom = env("BPLUS_CACHE_DIR")
+    if !custom.is_empty() { return custom }
+    let home = env("HOME")
+    if home.is_empty() { fail Failure { message: "HOME is not set" } }
+    if std.os.target() is .MacOs { return std.path.join(home, "Library/Caches/b-plus") }
+    let xdg = env("XDG_CACHE_HOME")
+    if !xdg.is_empty() { return std.path.join(xdg, "b-plus") }
+    std.path.join(home, ".cache/b-plus")
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The nearest directory at or above `cwd` holding a .b-plus marker, else "".
+/// The .b-plus of a test project holds its build and marks nothing, so `open` in
+/// the app and `snapshot` in its e2e/ reach the same browser.
+pub fn workspace_root(cwd: str) -> str needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    while !dir.is_empty() {
+        if exists(std.path.join(dir, ".b-plus")) && !exists(std.path.join(dir, CONFIG)) { return dir }
+        let parent = std.path.parent(dir) ?? ""
+        if parent == dir { break }
+        dir = parent
+    }
+    ""
+}
+
+/// A short stable name for a path (FNV-1a).
+@overflow(wrap)
+pub fn hash_hex(s: str) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(s) { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    let digits = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.new()
+    for i in 0..12 {
+        let shift: u64 = i * 4
+        out.push_byte(digits[(h >> shift) & 15])
+    }
+    out.to_str() ?? "0"
+}
+
+/// Where this workspace's session files live.
+pub fn daemon_dir(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let root = workspace_root(cwd)
+    let key = if root.is_empty() { "global" } else { hash_hex(root) }
+    std.path.join(std.path.join(cache_root()?, "daemon"), key)
+}
+
+pub fn session_file(dir: str, session: str) -> str { std.path.join(dir, "$session.json") }
+pub fn session_log(dir: str, session: str) -> str { std.path.join(dir, "$session.log") }
+pub fn driver_log(dir: str, session: str) -> str { std.path.join(dir, "$session.driver.log") }
+
+/// Unix socket paths are limited to about 104 bytes, so long ones move to /tmp.
+pub fn socket_path(dir: str, session: str) -> str {
+    let path = std.path.join(dir, "$session.sock")
+    if path.len() <= 100 { return path }
+    "/tmp/b-plus-${hash_hex(path)}.sock"
+}
+
+pub fn valid_session(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with(".") { return false }
+    for b in std.bytes.of_str(name) {
+        let ok = std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct SessionInfo {
+    pub name: str,
+    pub workspace: str,
+    pub browser: str,
+    pub headed: bool,
+    pub persistent: bool,
+    pub profile: str,
+    pub socket: str,
+    pub daemon_pid: u64,
+    pub driver_pid: u64,
+    pub version: str,
+}
+
+pub fn read_info(path: str) -> Option<SessionInfo> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    try { .Some(std.json.decode<SessionInfo>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Every session recorded in `dir`, running or not.
+pub fn read_sessions(dir: str) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<SessionInfo> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        if read_info(std.path.join(dir, entry.name)) is .Some(info) { out.push(info.clone()) }
+    }
+    out
+}
+
+/// All workspace daemon directories.
+pub fn daemon_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let root = std.path.join(cache_root()?, "daemon")
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<str> = []
+    for entry in entries { out.push(std.path.join(root, entry.name)) }
+    out
+}

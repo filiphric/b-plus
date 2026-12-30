@@ -1,0 +1,317 @@
+namespace bpcli
+
+// The per-session process. It owns one browser and serves commands over a Unix
+// socket until `close`, a signal, an idle timeout or the browser going away.
+
+priv const LISTENER_TOKEN: u64 = 1
+priv const BROWSER_TOKEN: u64 = 2
+priv const SIGNAL_TOKEN: u64 = 3
+/// Largest request accepted from a client.
+priv const REQUEST_LIMIT: u64 = 16777216
+
+priv linear struct Request {
+    fd: std.os.Fd,
+    inv: Invocation,
+}
+
+priv fn event_names() -> Vec<str> {
+    [
+        "log.entryAdded",
+        "network.beforeRequestSent",
+        "network.responseCompleted",
+        "network.fetchError",
+        "browsingContext.userPromptOpened",
+        "browsingContext.userPromptClosed",
+        "browsingContext.contextCreated",
+        "browsingContext.contextDestroyed",
+        "browsingContext.navigationStarted",
+        "browsingContext.load",
+        "browsingContext.navigationFailed",
+        "browsingContext.navigationAborted",
+        "browsingContext.fragmentNavigated",
+        "browsingContext.historyUpdated",
+        "browsingContext.downloadWillBegin",
+        "browsingContext.downloadEnd",
+        "input.fileDialogOpened",
+    ]
+}
+
+/// Run a command the browser may not implement, reporting whether it did.
+priv fn supported(mut page: bplus.Client, method: str, params: str) -> bool needs { Driving } {
+    try {
+        let _ = page.command(method, params)?
+        true
+    } catch {
+        bplus.Error { .. } => false,
+    }
+}
+
+priv fn subscribe_events(mut page: bplus.Client) needs { Driving } {
+    let all = event_names()
+    if supported(mut page, "session.subscribe", "{\"events\":${std.json.encode(all)}}") { return }
+    // One unknown event fails the whole request, so ask for them one at a time.
+    for name in all {
+        let _ = supported(mut page, "session.subscribe", "{\"events\":[${std.json.encode(name)}]}")
+    }
+}
+
+priv fn prepare(mut page: bplus.Client, mut s: Session) needs { Driving } fails { bplus.Error, Failure } {
+    if s.config.browser == "firefox" {
+        let _ = page.command("session.new", r#"{"capabilities":{}}"#)?
+    }
+    page.event_limit = 100000
+    subscribe_events(mut page)
+    for t in contexts(mut page)? { s.tabs.push(t.0.clone()) }
+    use_tab(mut page, mut s)?
+    page.set_viewport(s.config.width, s.config.height)?
+    let folder = std.json.encode(s.config.downloads)
+    let _ = supported(mut page, "browser.setDownloadBehavior", "{\"downloadBehavior\":{\"type\":\"allowed\",\"destinationFolder\":$folder}}")
+    // Request and response bodies can only be read back through a data collector.
+    let _ = supported(mut page, "network.addDataCollector", r#"{"dataTypes":["request","response"],"maxEncodedDataSize":10485760}"#)
+}
+
+priv fn same_user(fd: std.os.Fd) -> bool needs { std.sys.Unix } {
+    let .Some(me) = std.os.current_euid() else { return false }
+    let peer = try { std.sys.Unix.peer(fd)? } catch { std.sys.IoError { .. } => return false }
+    peer.uid() == me
+}
+
+priv fn reply(move fd: std.os.Fd, response: Response) needs { std.sys.Net, std.sys.Stdio } {
+    try { send_message(fd, std.json.encode(response))? } catch {
+        // The client gave up waiting.
+        Failure { message } => std.sys.Stdio.eprintln("reply: $message"),
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn failure_response(inv: Invocation, message: str) -> Response {
+    let r = Report { failed: message.clone() }
+    Response { code: 1, out: r.render(inv) }
+}
+
+/// Accept one connection and read its command, dropping strangers and noise.
+priv fn accept_request(listener: std.os.Fd) -> Option<Request>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let fd = try { std.sys.Unix.accept(listener)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("accept: ${io_reason(kind)}")
+            return .None
+        },
+    }
+    if !same_user(fd) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let text = try { receive_message(fd, 10000, REQUEST_LIMIT)? } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("request: $message")
+            ""
+        },
+    }
+    // A client that only checked whether we're listening sends nothing.
+    if text.is_empty() {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let inv = try { std.json.decode<Invocation>(text)? } catch {
+        std.json.Bad { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        },
+    }
+    .Some(Request { fd: move fd, inv })
+}
+
+/// The command that started this daemon.
+priv fn first_request(listener: std.os.Fd, mut poller: std.sys.Poller) -> Option<Request>
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let events: Vec<std.sys.PollEvent> = []
+    let until = std.sys.Clock.now() + 30_000_000_000
+    while std.sys.Clock.now() < until {
+        try { let _ = std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))? } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        for e in events {
+            if e.token.raw == SIGNAL_TOKEN { return .None }
+            if e.token.raw == LISTENER_TOKEN { return accept_request(listener) }
+        }
+    }
+    .None
+}
+
+/// Serve commands until closing. Returns the connection of a `close` command,
+/// to be answered once the browser has quit.
+priv fn serve(listener: std.os.Fd, mut poller: std.sys.Poller, mut page: bplus.Client, mut s: Session) -> Option<std.os.Fd>
+    needs { Driving, std.sys.Unix, std.sys.Stdio } {
+    let events: Vec<std.sys.PollEvent> = []
+    let active = std.sys.Clock.now()
+    loop {
+        try { let _ = std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))? } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        for e in events {
+            if e.token.raw == SIGNAL_TOKEN { return .None }
+            if e.token.raw == BROWSER_TOKEN {
+                try { catch_up(mut page, mut s)? } catch {
+                    bplus.Error { message } => {
+                        std.sys.Stdio.eprintln("browser connection lost: $message")
+                        return .None
+                    },
+                }
+            }
+            if e.token.raw == LISTENER_TOKEN {
+                match move accept_request(listener) {
+                    .Some(request) => {
+                        let Request { fd, inv } = move request
+                        if inv.command == "close" { return .Some(move fd) }
+                        reply(move fd, execute(mut page, mut s, inv))
+                        active = std.sys.Clock.now()
+                    },
+                    .None => (),
+                }
+            }
+        }
+        let limit = s.config.idle_timeout_ms
+        if limit > 0 && std.sys.Clock.now() - active > limit * 1_000_000 { return .None }
+    }
+}
+
+priv fn record(config: Config, workspace: str, browser_pid: u64, profile: str, version: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let info = SessionInfo {
+        name: config.session.clone(), workspace: workspace.clone(), browser: config.browser.clone(),
+        headed: config.headed, persistent: config.persistent, profile: profile.clone(),
+        socket: config.socket.clone(), daemon_pid: std.sys.Process.pid().to_u64(), driver_pid: browser_pid,
+        version: version.clone(),
+    }
+    let path = session_file(config.dir, config.session)
+    try { std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(info)))? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("cannot record the session: ${io_reason(kind)}"),
+    }
+}
+
+priv fn open_report(mut page: bplus.Client, mut s: Session, inv: Invocation, pid: u64) -> Response needs { Driving } {
+    let r = Report {}
+    r.lines.push("### Browser `${s.config.session}` opened with pid $pid.")
+    let url = inv.arg(0)
+    try {
+        if url.is_empty() {
+            after_action(mut page, mut s, inv, mut r, 0, s.tabs.len())?
+        } else {
+            navigate(mut page, mut s, inv, mut r, url)?
+        }
+    } catch {
+        bplus.Error { message } => r.failed = message,
+        Failure { message } => r.failed = message,
+    }
+    page.command_timeout_ms = 15000
+    report_modal(s, mut r)
+    let code: u64 = if r.failed.is_empty() { 0 } else { 1 }
+    Response { code, out: r.render(inv) }
+}
+
+priv fn end_session(move page: bplus.Client, move browser: Browser) needs { Driving, std.sys.Fs, std.sys.Process } {
+    let client = move page
+    // Firefox has no driver process to ask, so ask it directly.
+    if browser.name == "firefox" { let _ = supported(mut client, "browser.close", "{}") }
+    client.close()
+    quit(move browser)
+}
+
+priv fn start_session(config: Config, listener: std.os.Fd, mut poller: std.sys.Poller, move request: Request)
+    needs { Driving, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Stdio } {
+    let Request { fd, inv } = move request
+    let browser = try { launch(config)? } catch {
+        Failure { message } => {
+            reply(move fd, failure_response(inv, message))
+            return
+        },
+    }
+    let page = try { bplus.Client.attach_polled(browser.ws_url, mut poller, BROWSER_TOKEN)? } catch {
+        bplus.Error { message } => {
+            quit(move browser)
+            reply(move fd, failure_response(inv, "cannot connect to the browser: $message"))
+            return
+        },
+    }
+    let s = Session { config: config.clone(), browser: browser.name.clone(), loading: [] }
+    let problem = try {
+        prepare(mut page, mut s)?
+        ""
+    } catch {
+        bplus.Error { message } => message,
+        Failure { message } => message,
+    }
+    if !problem.is_empty() {
+        end_session(move page, move browser)
+        reply(move fd, failure_response(inv, problem))
+        return
+    }
+    record(s.config, workspace_root(inv.cwd), browser.pid, browser.profile, browser.version)
+    reply(move fd, open_report(mut page, mut s, inv, std.sys.Process.pid().to_u64()))
+    let closer = serve(listener, mut poller, mut page, mut s)
+    // Unpublish first, so a new session can start while this browser quits.
+    std.sys.Fs.remove(s.config.socket) ?? ()
+    std.sys.Fs.remove(session_file(s.config.dir, s.config.session)) ?? ()
+    end_session(move page, move browser)
+    match move closer {
+        .Some(connection) => reply(move connection, Response { code: 0, out: "Browser '${s.config.session}' closed" }),
+        .None => (),
+    }
+}
+
+priv fn attend(config: Config, listener: std.os.Fd, mut poller: std.sys.Poller, signals: std.sys.SignalWatcher)
+    needs { Driving, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, readable)?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: SIGNAL_TOKEN }, readable)?
+    }
+    match move first_request(listener, mut poller) {
+        .Some(request) => start_session(config, listener, mut poller, move request),
+        .None => std.sys.Stdio.eprintln("no command arrived"),
+    }
+}
+
+priv fn host(config: Config)
+    needs { Driving, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    // Watch before listening: a client may ask us to stop as soon as we're up.
+    let signals = std.sys.Signals.open([.Term, .Int, .Hup])?
+    let listener = try { std.sys.Unix.listen_with_mode(config.socket, 16, 0o600)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Signals.close(move signals) ?? ()
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let outcome = try {
+        attend(config, listener, mut poller, signals)?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => io_reason(kind),
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Signals.close(move signals) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+    if !outcome.is_empty() { std.sys.Stdio.eprintln("poll: $outcome") }
+}
+
+/// Entry point of the hidden `__daemon <config>` command.
+pub fn run_daemon(encoded: str) -> u8
+    needs { Driving, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Signals, std.sys.Stdio } {
+    let config = try { std.json.decode<Config>(encoded)? } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("b-plus daemon: invalid configuration")
+            return 2
+        },
+    }
+    try { host(config)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("b-plus daemon: ${io_reason(kind)}")
+            return 1
+        },
+    }
+    0
+}
