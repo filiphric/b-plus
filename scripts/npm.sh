@@ -4,7 +4,7 @@
 #
 # npm refuses names that differ from a package only by punctuation, and `bplus`
 # is taken, so `b-plus` is too: the package is `bplus-cli` and the command stays
-# `b-plus`. NPM_NAME picks another name.
+# `b-plus`, or `bp` for short. NPM_NAME picks another name.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -32,7 +32,7 @@ cat >"$out/package.json" <<EOF
   "version": "$version",
   "description": "Browser automation and end-to-end tests over WebDriver BiDi, written in Blood",
   "license": "MIT",
-  "bin": { "b-plus": "bin/b-plus" },
+  "bin": { "b-plus": "bin/b-plus", "bp": "bin/b-plus" },
   "files": ["bin", "vendor", "third_party"],
   "os": ["darwin", "linux"],
   "cpu": ["arm64", "x64"],

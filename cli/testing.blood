@@ -143,10 +143,9 @@ priv fn apply_options(mut s: Settings, inv: Invocation) needs { std.sys.Env } fa
 
 /// ChromeDriver and the Chrome it starts, downloading them the first time.
 priv fn ensure_browser() -> (str, str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
     let (driver, chrome) = browser_binaries()?
     if !driver.is_empty() { return (driver, chrome) }
-    say("Chrome for Testing is not installed yet. Downloading it once.")
     let _ = install_browser()?
     browser_binaries()?
 }
@@ -340,12 +339,6 @@ priv struct WorkerReport { results: Vec<WorkerResult> = [] }
 
 @derive(std.Json)
 priv struct WorkerResult { suite: str, title: str, status: str }
-
-priv fn paint(text: str, code: str, color: bool) -> str {
-    if !color { return text.clone() }
-    let esc = std.text.from_scalar(27)
-    "$esc[${code}m$text$esc[0m"
-}
 
 priv fn seconds(ms: u64) -> str {
     if ms < 1000 { "${ms}ms" } else { "${ms / 1000}.${ms % 1000 / 100}s" }

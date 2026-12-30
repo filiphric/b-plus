@@ -165,7 +165,6 @@ priv fn open_session(inv: Invocation, session: str) -> u8
     let config = session_config(inv, session)?
     // Download the browser here, where the progress shows, not in the daemon.
     if config.browser == "chrome" && config.executable.is_empty() && browser_binaries()?.0.is_empty() {
-        say("Chrome for Testing is not installed yet. Downloading it once.")
         let _ = install_browser()?
     }
     try { std.sys.Fs.make_dir_all(config.dir)? } catch {

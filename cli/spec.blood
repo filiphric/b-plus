@@ -320,6 +320,7 @@ pub fn help_text() -> str {
     let out = "b-plus $VERSION - browser automation and end-to-end tests\n\n"
     out.push("Usage: b-plus <command> [args] [options]\n")
     out.push("       b-plus -s=<session> <command> [args] [options]\n")
+    out.push("\nbp is short for b-plus.\n")
     let group = ""
     for c in commands() {
         if c.group != group {

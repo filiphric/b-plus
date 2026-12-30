@@ -1,0 +1,129 @@
+namespace bpcli
+
+// How downloads look, the same as in install.sh: on a terminal one line that
+// shows progress and is then replaced by the step it finished, elsewhere plain
+// lines. As in the test runner window, + is done and red is the only color.
+
+priv const BAR_WIDTH: u64 = 24
+priv const RED: str = "38;5;160"
+priv const DIM: str = "2"
+
+fn paint(text: str, code: str, color: bool) -> str {
+    if !color { return text.clone() }
+    let esc = std.text.from_scalar(27)
+    "$esc[${code}m$text$esc[0m"
+}
+
+priv fn on_terminal() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let term = env("TERM")
+    std.sys.Stdio.is_tty(1) && !term.is_empty() && term != "dumb"
+}
+
+priv fn in_color() -> bool needs { std.sys.Env, std.sys.Stdio } { on_terminal() && env("NO_COLOR").is_empty() }
+
+/// A finished step.
+fn done_step(what: str, detail: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let color = in_color()
+    "  ${paint("+", RED, color)} $what  ${paint(detail, DIM, color)}"
+}
+
+/// Replace the progress line, or clear it with "". Nothing outside a terminal.
+fn show_line(text: str) needs { std.sys.Env, std.sys.Stdio } {
+    if !on_terminal() { return }
+    let shown = if text.is_empty() { "" } else { "  $text" }
+    std.sys.Stdio.write_out(std.bytes.of_str("\r${std.text.from_scalar(27)}[K$shown")) ?? ()
+}
+
+priv fn repeat(piece: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(piece) }
+    out
+}
+
+priv fn megabytes(bytes: u64) -> str { "${bytes / 1_000_000}.${bytes % 1_000_000 / 100_000}" }
+
+/// The bar and its numbers. A block wanders along it while `total` is 0.
+priv fn bar(have: u64, total: u64, frame: u64, color: bool) -> str {
+    let before: u64 = 0
+    let filled = BAR_WIDTH / 4
+    let numbers = ""
+    if total > 0 {
+        let got = std.num.min(have, total)
+        filled = got * BAR_WIDTH / total
+        numbers = "  ${got * 100 / total}%  ${megabytes(got)} of ${megabytes(total)} MB"
+    } else {
+        let span = BAR_WIDTH - filled
+        before = frame % (span * 2)
+        if before > span { before = span * 2 - before }
+    }
+    let rest = BAR_WIDTH - before - filled
+    "${paint(repeat("─", before), DIM, color)}${paint(repeat("━", filled), RED, color)}${paint(repeat("─", rest), DIM, color)}$numbers"
+}
+
+/// The size in the headers curl wrote down, those of redirects first. 0 when
+/// they have not arrived or name none.
+priv fn content_length(headers: str) -> u64 {
+    let size: u64 = 0
+    for line in headers.lines() {
+        let parts = line.split(":")
+        if parts.len() == 2 && std.text.ascii_lower_str(parts[0]) == "content-length" {
+            size = std.num.parse_u64(parts[1].trim()) ?? 0
+        }
+    }
+    size
+}
+
+/// Download `url` to `path`, showing `label` and how far it is.
+fn download(label: str, url: str, path: str)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    if !on_terminal() {
+        say("$label...")
+        let _ = run_tool("curl", ["-fsSL", "--retry", "2", "-o", path.clone(), url.clone()])?
+        return
+    }
+    let headers = "$path.headers"
+    let log = "$path.log"
+    let command = std.sys.command("curl")
+    for a in ["-fsSL", "--retry", "2", "-D", headers.clone(), "-o", path.clone(), url.clone()] { std.sys.arg(mut command, a) }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone(), append: false },
+        stderr: .MergeStdout,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot run curl: ${io_reason(kind)}" },
+    }
+    let color = in_color()
+    let total: u64 = 0
+    let frame: u64 = 0
+    loop {
+        let status = try { child.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if status is .Some(_) { break }
+        if total == 0 { total = content_length(std.sys.Fs.read_text(headers) ?? "") }
+        let have = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+        show_line("${pad(label, 24)} ${bar(have, total, frame, color)}")
+        frame += 1
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let exit = try { child.wait()? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    show_line("")
+    let output = std.sys.Fs.read_text(log) ?? ""
+    std.sys.Fs.remove(headers) ?? ()
+    std.sys.Fs.remove(log) ?? ()
+    if !(exit is .Code { code: 0 }) { fail Failure { message: "cannot download $url\n${output.trim()}" } }
+}
+
+test "a bar fills with the download" {
+    assert bar(0, 0, 3, false) == "───━━━━━━───────────────"
+    assert bar(0, 0, 20, false) == bar(0, 0, 16, false)
+    assert bar(50_000_000, 200_000_000, 0, false) == "━━━━━━──────────────────  25%  50.0 of 200.0 MB"
+    assert bar(9, 3, 0, false).contains("100%")
+}
+
+test "the size of a download is the one after its redirects" {
+    assert content_length("HTTP/2 302\r\ncontent-length: 0\r\n\r\nHTTP/2 200\r\nContent-Length: 128252662\r\n") == 128_252_662
+    assert content_length("HTTP/2 200\r\ndate: Wed, 30 Dec 2026 10:00:00 GMT\r\n") == 0
+}

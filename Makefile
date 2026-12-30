@@ -34,6 +34,7 @@ install: build $(VIEWER)
 	mkdir -p $(PREFIX)/bin $(PREFIX)/lib
 	rm -f $(PREFIX)/bin/b-plus $(PREFIX)/bin/b-plus-ui
 	cp dist/install/bin/* $(PREFIX)/bin/
+	[ -e $(PREFIX)/bin/bp ] && [ ! -L $(PREFIX)/bin/bp ] || ln -sf b-plus $(PREFIX)/bin/bp
 	rm -rf $(PREFIX)/lib/b-plus
 	cp -R dist/install/lib $(PREFIX)/lib/b-plus
 

@@ -18,7 +18,8 @@ install gives you:
 curl -fsSL https://raw.githubusercontent.com/filiphric/b-plus/main/install.sh | sh
 ```
 
-or `npm install -g bplus-cli`. Either way the command is `b-plus`.
+or `npm install -g bplus-cli`. Either way the command is `b-plus`,
+or `bp` for short.
 
 b-plus runs on macOS with Apple silicon and on Linux (x86-64 and arm64). Your tests
 are Blood programs, so building them needs clang and git: `xcode-select --install`
