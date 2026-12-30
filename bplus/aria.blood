@@ -2,6 +2,11 @@ namespace bplus
 
 // Role and name rules shared by locators and accessibility snapshots. They
 // follow Playwright so the same `getByRole` call finds the same elements.
+//
+// Parts of the browser script here are adapted from Playwright
+// (https://github.com/microsoft/playwright), Copyright (c) Microsoft Corporation.
+// Those parts are under the Apache License 2.0, not this project's MIT license,
+// and have been changed for b-plus. See third_party/playwright/.
 
 /// Role, name and visibility helpers. Declare them inside each query so their
 /// caches never outlive one look at the page.

@@ -22,15 +22,17 @@ for archive in "$root"/dist/b-plus-*.tar.gz; do
 done
 cp "$root/scripts/npm-launcher.sh" "$out/bin/b-plus"
 chmod +x "$out/bin/b-plus"
-cp "$root/README.md" "$out/"
+cp "$root/README.md" "$root/LICENSE" "$out/"
+cp -R "$root/third_party" "$out/"
 
 cat >"$out/package.json" <<EOF
 {
   "name": "$name",
   "version": "$version",
   "description": "Browser automation and end-to-end tests over WebDriver BiDi, written in Blood",
+  "license": "MIT",
   "bin": { "b-plus": "bin/b-plus" },
-  "files": ["bin", "vendor"],
+  "files": ["bin", "vendor", "third_party"],
   "os": ["darwin", "linux"],
   "cpu": ["arm64", "x64"],
   "repository": { "type": "git", "url": "git+https://github.com/filiphric/b-plus.git" },

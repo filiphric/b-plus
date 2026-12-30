@@ -225,3 +225,11 @@ rec.step(mut page, recorder.Step { name: "click", message: "save", target: "#sav
 The window shows the name and the message, and marks what `target` finds. A step of
 kind `.Assert` shows only its message, where `**` marks names and values:
 `**save** is gone`.
+
+## License
+
+[MIT](LICENSE). The accessibility scripts in `bplus/aria.blood` and
+`cli/snapshot.blood` are partly adapted from
+[Playwright](https://github.com/microsoft/playwright), and those parts stay under
+[Apache 2.0](third_party/playwright/LICENSE) with its
+[notice](third_party/playwright/NOTICE).

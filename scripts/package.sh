@@ -1,7 +1,7 @@
 #!/bin/sh
-# Lay out an installable b-plus in $1: VERSION, bin/ and lib/, which holds the
-# framework a test project builds against and the agent skill. Build bin/b-plus
-# (and b-plus-ui) first.
+# Lay out an installable b-plus in $1: VERSION, the licenses, bin/ and lib/, which
+# holds the framework a test project builds against and the agent skill. Build
+# bin/b-plus (and b-plus-ui) first.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,5 +24,7 @@ for package in bplus trace recorder e2e; do
 done
 
 cp -R "$root/skills" "$out/lib/"
+cp "$root/LICENSE" "$out/"
+cp -R "$root/third_party" "$out/"
 
 sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$root/cli/spec.blood" >"$out/VERSION"

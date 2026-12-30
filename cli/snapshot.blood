@@ -3,6 +3,11 @@ namespace bpcli
 // The accessibility snapshot runs in the page, in the same BiDi sandbox as the
 // b-plus actionability atoms, so refs resolve to live elements. Its rules follow
 // Playwright's aria snapshot so agents can read both the same way.
+//
+// Parts of the browser script here are adapted from Playwright
+// (https://github.com/microsoft/playwright), Copyright (c) Microsoft Corporation.
+// Those parts are under the Apache License 2.0, not this project's MIT license,
+// and have been changed for b-plus. See third_party/playwright/.
 
 /// (root, next, prefix, boxes, maxDepth) => [yaml, next, "ref:depth,...", ...frame windows]
 priv fn snapshot_body() -> str {
