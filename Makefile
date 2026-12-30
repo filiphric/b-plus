@@ -48,7 +48,7 @@ dist: build $(VIEWER)
 npm:
 	sh scripts/npm.sh
 
-# The test runner window with its demo tests, see README.
+# The test runner window with its demo tests, see CONTRIBUTING.md.
 ui: ui-build
 	./scripts/ui.sh
 
