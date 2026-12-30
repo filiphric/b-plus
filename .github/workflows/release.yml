@@ -2,9 +2,11 @@ name: release
 
 # Push a tag such as v0.1.0 to publish it: a GitHub release with one archive per
 # platform (which install.sh downloads), and the npm package when NPM_TOKEN is set.
+# Run by hand, it only tests and packages, to check a commit before tagging it.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -35,6 +37,7 @@ jobs:
 
   publish:
     needs: build
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     env:
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -57,4 +60,4 @@ jobs:
         if: env.NODE_AUTH_TOKEN != ''
         run: |
           make npm
-          npm publish dist/npm
+          npm publish ./dist/npm
