@@ -3,12 +3,13 @@
 # which `make dist` writes on each platform.
 #
 # npm refuses names that differ from a package only by punctuation, and `bplus`
-# is taken, so the package is scoped. NPM_NAME picks another name.
+# is taken, so `b-plus` is too: the package is `bplus-cli` and the command stays
+# `b-plus`. NPM_NAME picks another name.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/dist/npm
-name=${NPM_NAME:-@filiphric/b-plus}
+name=${NPM_NAME:-bplus-cli}
 version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$root/cli/spec.blood")
 
 rm -rf "$out"

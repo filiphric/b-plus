@@ -21,7 +21,7 @@ Check first: `b-plus --version`. If the command is not found, try
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/filiphric/b-plus/main/install.sh | sh   # into ~/.b-plus
-npm install -g @filiphric/b-plus                                                     # or with npm
+npm install -g bplus-cli                                                             # or with npm
 ./install.sh                                                                         # in a checkout of b-plus
 ```
 
