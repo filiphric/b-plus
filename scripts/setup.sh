@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Get what `make ui` needs once: Chrome for Testing with its driver, and the
+# Get what `npm run demo` needs once: Chrome for Testing with its driver, and the
 # Trello workshop app that the demo tests run against.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+root=$(cd "$(dirname "$0")/.." && pwd)
+bin=${BPLUS_DEMO_BIN:-$root/bin}
+cd "${BPLUS_DEMO_HOME:-$root}"
 app=.local/app
 rev=40ef2daa837fafca5baeb46b57698480b9b0e329
 for cmd in git node npm curl unzip jq lsof; do
   command -v "$cmd" >/dev/null || { echo "Missing $cmd" >&2; exit 1; }
 done
-if [[ -z ${BPLUS_CHROME:-} || -z ${BPLUS_CHROMEDRIVER:-} ]]; then bin/b-plus install-browser; fi
+if [[ -z ${BPLUS_CHROME:-} || -z ${BPLUS_CHROMEDRIVER:-} ]]; then "$bin/b-plus" install-browser; fi
 mkdir -p .local
 if [[ ! -d $app/.git ]]; then
   [[ ! -e $app ]] || { echo "Expected nothing at $app" >&2; exit 1; }
@@ -24,4 +26,7 @@ cd "$app"
 sed "s/app.listen(SERVER);/app.listen(SERVER, 'localhost');/" backend/index.ts >backend/index.ts.tmp
 grep -q "app.listen(SERVER, 'localhost');" backend/index.ts.tmp
 mv backend/index.ts.tmp backend/index.ts
-npm ci --no-audit --no-fund
+if [[ ! -f node_modules/.bplus-ready ]]; then
+  npm ci --no-audit --no-fund --include=dev
+  touch node_modules/.bplus-ready
+fi

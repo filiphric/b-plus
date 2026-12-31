@@ -11,23 +11,39 @@ browser of its own. One install, one command: `b-plus`.
 
 ## Quick start
 
-Install it:
+From your project directory, install b-plus and run the example tests.
+
+```bash
+npm install -D bplus-cli
+npx bp init
+npx bp test
+```
+
+On Apple Silicon Macs, the same package includes the native test runner.
+Open it with **`npx bp test --ui`**. On Linux, use the terminal runner.
+
+The npm launcher installs Blood 0.0.22 if missing when you first run
+`init` or `test`. The first test run downloads Chrome and ChromeDriver.
+You'll need git and clang. Run `npx bp doctor` to check your setup.
+
+### Try the demo on macOS
+
+```bash
+npx bplus-cli demo
+```
+
+This npm command opens the runner with the Trello workshop tests. It needs
+git, curl, unzip, jq and lsof. The first launch downloads the workshop app
+and installs its dependencies in your user cache. Subsequent runs reuse them.
+
+### Standalone installation
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/filiphric/b-plus/main/install.sh | sh
 ```
 
-Then, in your project:
-
-```bash
-b-plus init    # creates e2e/ with an example test
-b-plus test    # runs it, and downloads Chrome the first time
-```
-
-`bp` is short for `b-plus`, so `bp test` works too.
-
-Works on macOS (Apple silicon) and Linux. You need git and clang; if something is
-missing, `b-plus doctor` tells you what.
+The examples below use the standalone command `b-plus`. With a project
+installation, use `npx bp` in its place. Both names work in npm scripts.
 
 ## What you can do
 

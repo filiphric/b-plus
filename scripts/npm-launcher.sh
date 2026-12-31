@@ -21,4 +21,16 @@ case $(uname -m) in
 esac
 binary=$here/vendor/$os-$arch/bin/b-plus
 [ -x "$binary" ] || { echo "this b-plus package has no build for $os-$arch" >&2; exit 1; }
+case ${1:-} in
+  init|test) . "$here/bin/compiler.sh" ;;
+  demo)
+    [ "$os" = darwin ] || { echo "The demo requires macOS" >&2; exit 1; }
+    if [ "${2:-}" = --help ]; then echo "Usage: bp demo [trace-directory]"; exit 0; fi
+    shift
+    export BPLUS_DEMO_BIN="${binary%/*}"
+    export BPLUS_DEMO_HOME="${BPLUS_CACHE_DIR:-$HOME/Library/Caches/b-plus}/demo"
+    mkdir -p "$BPLUS_DEMO_HOME"
+    bash "$here/bin/setup.sh"
+    exec bash "$here/bin/ui.sh" "$@" ;;
+esac
 exec "$binary" "$@"

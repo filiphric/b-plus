@@ -27,9 +27,21 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=0.0.22 sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Test
-        run: make test
+        run: npm test
       - name: Package
-        run: make dist
+        run: npm run dist
+      - name: Smoke test the npm package
+        run: |
+          npm run package
+          archive=$(npm pack ./dist/npm --silent --pack-destination "$RUNNER_TEMP")
+          cd "$(mktemp -d)"
+          npm init -y
+          npm install -D "$RUNNER_TEMP/$archive"
+          npx bp init
+          if [ "$RUNNER_OS" = macOS ]; then
+            test -x node_modules/bplus-cli/vendor/darwin-arm64/bin/demo
+            npx bp demo --help
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: b-plus-${{ matrix.platform }}
@@ -59,5 +71,5 @@ jobs:
       - name: Publish to npm
         if: env.NODE_AUTH_TOKEN != ''
         run: |
-          make npm
+          npm run package
           npm publish ./dist/npm

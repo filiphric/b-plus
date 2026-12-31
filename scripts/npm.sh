@@ -1,6 +1,6 @@
 #!/bin/sh
 # Assemble the npm package in dist/npm from every dist/b-plus-<os>-<arch>.tar.gz,
-# which `make dist` writes on each platform.
+# which `npm run dist` writes on each platform.
 #
 # npm refuses names that differ from a package only by punctuation, and `bplus`
 # is taken, so `b-plus` is too: the package is `bplus-cli` and the command stays
@@ -15,13 +15,14 @@ version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$root/cli/spec.bl
 rm -rf "$out"
 mkdir -p "$out/bin" "$out/vendor"
 for archive in "$root"/dist/b-plus-*.tar.gz; do
-  [ -f "$archive" ] || { echo "nothing to package: run make dist first" >&2; exit 1; }
+  [ -f "$archive" ] || { echo "nothing to package: run npm run dist first" >&2; exit 1; }
   platform=$(basename "$archive" .tar.gz)
   platform=${platform#b-plus-}
   mkdir "$out/vendor/$platform"
   tar -xzf "$archive" -C "$out/vendor/$platform" --strip-components 1
 done
 cp "$root/scripts/npm-launcher.sh" "$out/bin/b-plus"
+cp "$root/scripts/compiler.sh" "$root/scripts/setup.sh" "$root/scripts/ui.sh" "$out/bin/"
 chmod +x "$out/bin/b-plus"
 cp "$root/README.md" "$root/LICENSE" "$out/"
 cp -R "$root/third_party" "$out/"

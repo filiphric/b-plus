@@ -1,0 +1,15 @@
+{
+  "name": "bplus-workspace",
+  "private": true,
+  "scripts": {
+    "build": "sh scripts/dev.sh build",
+    "build:ui": "sh scripts/dev.sh viewer",
+    "test": "sh scripts/dev.sh test",
+    "lint": "sh scripts/dev.sh lint",
+    "demo:setup": "sh scripts/dev.sh demo && bash scripts/setup.sh",
+    "demo": "npm run demo:setup && bash scripts/ui.sh",
+    "dist": "sh scripts/dev.sh dist",
+    "package": "sh scripts/npm.sh",
+    "install:local": "./install.sh"
+  }
+}

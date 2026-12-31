@@ -1,6 +1,6 @@
 namespace bpcli
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 /// One command: how it parses and how --help describes it.
 pub struct Command {

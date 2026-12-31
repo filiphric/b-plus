@@ -3,11 +3,13 @@
 # on free local ports and stops both when the window closes. Arguments go to
 # b-plus-ui, for example a trace directory to open.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+root=$(cd "$(dirname "$0")/.." && pwd)
+bin=${BPLUS_DEMO_BIN:-$root/bin}
+cd "${BPLUS_DEMO_HOME:-$root}"
 app=.local/app
 runs=.b-plus-ui
 work=.local/ui
-[[ -x bin/b-plus-ui && -x bin/demo && -d $app/node_modules ]] || { echo 'Run make ui-setup first' >&2; exit 1; }
+[[ -x "$bin/b-plus-ui" && -x "$bin/demo" && -d $app/node_modules ]] || { echo 'Run npm run demo:setup first' >&2; exit 1; }
 grep -q "app.listen(SERVER, 'localhost');" "$app/backend/index.ts"
 
 browser=${BPLUS_CHROME:-}
@@ -15,10 +17,10 @@ driver=${BPLUS_CHROMEDRIVER:-}
 if [[ -z $browser || -z $driver ]]; then
   # The newest download of `b-plus install-browser`.
   if [[ $(uname -s) == Darwin ]]; then cache=$HOME/Library/Caches/b-plus; else cache=${XDG_CACHE_HOME:-$HOME/.cache}/b-plus; fi
-  driver=$(find "${BPLUS_CACHE_DIR:-$cache}/browsers" -path '*/[0-9]*/chromedriver-*/chromedriver' -type f 2>/dev/null | sort -V | tail -1 || true)
+  driver=$(find -H "${BPLUS_CACHE_DIR:-$cache}/browsers" -path '*/[0-9]*/chromedriver-*/chromedriver' -type f 2>/dev/null | sort -V | tail -1 || true)
   browser=$(find "${driver%/chromedriver-*}" -path '*/chrome-*' -type f \( -name 'Google Chrome for Testing' -o -name chrome \) -print -quit 2>/dev/null || true)
 fi
-[[ -x $browser && -x $driver ]] || { echo 'No browser. Run make ui-setup, or set BPLUS_CHROME and BPLUS_CHROMEDRIVER' >&2; exit 1; }
+[[ -x $browser && -x $driver ]] || { echo 'No browser. Run npm run demo:setup, or set BPLUS_CHROME and BPLUS_CHROMEDRIVER' >&2; exit 1; }
 
 # The tests reset the database of the app, so only one run may use it.
 lock=.local/fixture.lock
@@ -82,7 +84,7 @@ jq -n --arg browser "$browser" '{capabilities: {alwaysMatch: {browserName: "chro
   prefs: {credentials_enable_service: false, "profile.password_manager_enabled": false},
   args: ["--headless", "--window-size=1280,900", "--force-device-scale-factor=2", "--disable-background-networking", "--no-first-run"]}}}}' >"$work/caps.json"
 # In the background, so that a signal reaches this script right away.
-bin/b-plus-ui --runs "$runs" "$@" -- bin/demo --driver "$remote" --app "$base/" --caps "$work/caps.json" &
+"$bin/b-plus-ui" --runs "$runs" "$@" -- "$bin/demo" --driver "$remote" --app "$base/" --caps "$work/caps.json" &
 ui_pid=$!
 wait "$ui_pid"
 ui_pid=

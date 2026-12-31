@@ -6,7 +6,7 @@ set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:?usage: package.sh DIR}
-[ -x "$root/bin/b-plus" ] || { echo "build bin/b-plus first: make" >&2; exit 1; }
+[ -x "$root/bin/b-plus" ] || { echo "build bin/b-plus first: npm run build" >&2; exit 1; }
 
 rm -rf "$out/bin" "$out/lib"
 mkdir -p "$out/bin" "$out/lib"

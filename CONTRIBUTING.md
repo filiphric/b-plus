@@ -15,12 +15,19 @@
 skill, or when the skill shows a command that does not parse.
 
 ```bash
-make            # builds bin/b-plus, needs Blood 0.0.22
-make test lint
-make install    # into ~/.local
-make dist       # a release archive in dist/
-./install.sh    # installs this checkout the way the curl line does
+npm run build          # CLI and, on macOS, the runner window
+npm run build:ui       # just the macOS window
+npm test
+npm run lint
+npm run install:local  # install this checkout via install.sh
+npm run dist           # release archive for this machine
+npm run package        # assemble dist/npm from the archives in dist/
 ```
+
+The root package is private. Build commands use $BLOOD or an installed
+compiler and fetch Blood 0.0.22 if missing. To test the distributable,
+run `npm pack ./dist/npm` after packaging and install the tarball in a
+separate project.
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the archives,
 makes a GitHub release and, when the repository has an `NPM_TOKEN` secret, publishes
@@ -29,8 +36,8 @@ the npm package. Until there is a release, the curl line builds from the main br
 ## The window with demo tests
 
 ```bash
-make ui-setup    # once: builds, then gets Chrome, ChromeDriver and a demo app
-make ui          # opens the window with the demo tests
+npm run demo        # builds, prepares the workshop app and opens the window
+npm run demo:setup  # prepare without opening the window
 ```
 
 The demo drives the window without the test framework. Its program passes the tests to
