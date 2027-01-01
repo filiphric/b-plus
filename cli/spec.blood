@@ -30,18 +30,39 @@ priv fn cmd(name: str, group: str, params: str, summary: str, min: u64 = 0, max:
     }
 }
 
+priv const CODEGEN_DETAILS: str = r#"
+Opens a browser and prints the test as you click and type. Alt+click an element
+to check it instead. Close the browser when you are done. What you type is in the
+test, passwords too.
+
+  --output=FILE        write the test to this file too
+  --browser=NAME       chrome (default) or firefox
+  --viewport=WxH       size of the window (default 1280x720)
+"#
+
 priv const TEST_DETAILS: str = r#"
 A filter chooses the tests whose file path or "suite › title" contains it.
 
   -g, --grep=TEXT           only tests whose "suite › title" contains TEXT
+  --grep-invert=TEXT        leave out the tests whose "suite › title" contains TEXT
+  --project=NAME            only this [[project]] of b-plus.toml
+  --shard=PART/PARTS        only this part of the suites, such as 1/4
   --list                    list the tests without running them
   --headed                  show the browser
   --ui                      open the test runner window (macOS)
-  --trace                   record every step into test-results/trace
+  --browser=NAME            chrome (default) or firefox
+  --device=NAME             screen, touch and user agent of a phone, such as "iPhone 15"
+  --trace                   record every step of the run into test-results/trace
+  --trace=MODE              record each test on its own, in parallel: on,
+                            retain-on-failure or on-first-retry
+  --video=MODE              film each test: on or retain-on-failure (Firefox only)
   --workers=N               suites run at once (default: half the CPU cores)
+  --retries=N               run a failed test again, up to N times (default 0)
   --timeout=SECONDS         per test (default 30)
   --action-timeout=SECONDS  per action or assertion (default 5)
   --base-url=URL            where page.goto("/path") points
+  --update-snapshots        write the pictures of expect_screenshot again
+  --junit=FILE              write the results as JUnit XML
   --config=FILE             use this b-plus.toml
 "#
 
@@ -50,7 +71,10 @@ pub fn commands() -> Vec<Command> {
     [
         cmd("init", "Tests", "[dir]", "set up end-to-end tests, in e2e/ by default", 0, 1),
         cmd("test", "Tests", "[filter...]", "run the tests", 0, many,
-            "headed ui trace list", "grep workers timeout action-timeout base-url config", TEST_DETAILS),
+            "headed ui list update-snapshots",
+            "grep grep-invert project shard browser device trace video workers retries timeout action-timeout base-url junit config",
+            TEST_DETAILS),
+        cmd("codegen", "Tests", "[url]", "write a test from what you do in a browser", 0, 1, "", "output browser viewport", CODEGEN_DETAILS),
         cmd("show-trace", "Tests", "[dir]", "open a recording made with test --trace", 0, 1, "", "config"),
         cmd("doctor", "Tests", "", "check the installation"),
         cmd("open", "Core", "[url]", "open the browser", 0, 1,
@@ -274,6 +298,9 @@ pub fn parse(argv: Vec<str>) -> Invocation fails { Failure } {
             if value is .None {
                 if key == "skills" {
                     value = .Some("claude")
+                } else if key == "trace" {
+                    // Without a mode it is one recording of the whole run.
+                    value = .Some("run")
                 } else if i < argv.len() {
                     value = .Some(argv[i].clone())
                     i += 1

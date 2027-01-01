@@ -1,0 +1,107 @@
+namespace bpcli
+
+priv fn settings_of(text: str) -> Settings fails { Failure } { parse_config(text)?.0 }
+
+priv fn problem(text: str) -> str {
+    try {
+        let _ = parse_config(text)?
+        ""
+    } catch { Failure { message } => message.clone() }
+}
+
+priv fn run(line: str) -> Invocation fails { Failure } { parse(line.split(" "))? }
+
+test "a device sets screen, touch and user agent, and a viewport next to it wins" {
+    let s = settings_of("viewport = \"400x500\"\ndevice = \"iphone 15\"\nlocale = \"sk-SK\"\n")?
+    assert s.width == 400 && s.height == 500 && s.scale_percent == 300
+    assert s.emulate.contains(("touch", "true"))
+    assert s.emulate.contains(("locale", "sk-SK"))
+    assert s.emulate.any({ e => e.0 == "user_agent" && e.1.contains("iPhone") })
+    assert problem("device = \"Nokia 3310\"").contains("unknown device \"Nokia 3310\"")
+}
+
+test "a project starts from the settings for all tests" {
+    let text = """
+        retries = 2
+        permissions = ["geolocation", "camera"]
+        locale = "sk-SK"
+
+        [headers]
+        x-team = "blue"
+
+        [[project]]
+        name = "desktop"
+
+        [[project]]
+        name = "phone"
+        browser = "firefox"
+        device = "Pixel 8"
+        locale = "de-DE"
+        permissions = "notifications"
+        retries = 0
+    """
+    let (common, projects) = parse_config(text)?
+    assert common.retries == 2 && common.name.is_empty()
+    assert projects.len() == 2
+    assert projects[0].name == "desktop" && projects[0].browser == "chrome" && projects[0].retries == 2
+    assert projects[0].emulate.contains(("permission", "camera"))
+    assert projects[0].emulate.contains(("header", "x-team: blue"))
+    assert projects[1].browser == "firefox" && projects[1].width == 412 && projects[1].retries == 0
+    let permissions: Vec<str> = []
+    for e in projects[1].emulate { if e.0 == "permission" { permissions.push(e.1.clone()) } }
+    assert permissions == ["notifications"]
+    assert projects[1].emulate.contains(("locale", "de-DE")) && !projects[1].emulate.contains(("locale", "sk-SK"))
+}
+
+test "mistakes in projects are reported" {
+    assert problem("[[project]]\nbrowser = \"chrome\"").contains("needs a name")
+    assert problem("[[project]]\nname = \"a\"\n[[project]]\nname = \"a\"").contains("two projects named a")
+    assert problem("[[project]]\nname = \"a\"\nworkers = 2").contains("unknown setting project.workers")
+    assert problem("[project]\nname = \"a\"").contains("[[project]]")
+    assert problem("browser = \"webkit\"").contains("cannot run in Safari")
+    assert problem("trace = \"always\"").contains("on-first-retry")
+    assert problem("retries = -1").contains("cannot be negative")
+}
+
+test "projects are chosen by name" {
+    let (settings, projects) = parse_config("[[project]]\nname = \"a\"\n[[project]]\nname = \"b\"")?
+    let p = Project { root: "/app", settings, projects }
+    assert [s.name.clone() for s in chosen_settings(p, run("test")?)?] == ["a", "b"]
+    assert [s.name.clone() for s in chosen_settings(p, run("test --project b")?)?] == ["b"]
+    let wrong = try { let _ = chosen_settings(p, run("test --project c")?)? }
+    assert wrong is .Err(Failure { message }) && message.contains("use a, b")
+    let mixed = try { let _ = chosen_settings(p, run("test --browser firefox")?)? }
+    assert mixed is .Err(_)
+}
+
+test "--trace takes an optional mode" {
+    assert run("test --trace")?.value("trace") == .Some("run")
+    assert run("test --trace login")?.args == ["login"]
+    assert run("test --trace=on-first-retry")?.value("trace") == .Some("on-first-retry")
+}
+
+test "--shard counts from 1" {
+    assert shard_option(run("test")?)? == (0, 1)
+    assert shard_option(run("test --shard 2/4")?)? == (1, 4)
+    for text in ["0/4", "5/4", "2", "a/b"] {
+        let refused = try { let _ = shard_option(run("test --shard $text")?)? }
+        assert refused is .Err(_)
+    }
+}
+
+test "JUnit output escapes text and counts" {
+    let results: Vec<WorkerResult> = [
+        WorkerResult { suite: "cart", title: "adds <b> & \"c\"", status: "passed", ms: 1234 },
+        WorkerResult { suite: "cart", title: "fails", status: "failed", ms: 7, error: "expected '1'\ngot '2'", screenshot: "a.png" },
+        WorkerResult { suite: "cart", title: "later", status: "skipped" },
+        WorkerResult { suite: "cart", title: "shaky", status: "flaky", retries: 1, error: "late", project: "phone" },
+    ]
+    let xml = junit_xml(results)
+    assert xml.contains("<testsuites tests=\"4\" failures=\"1\" time=\"1.241\">")
+    assert xml.contains("<testsuite name=\"cart\" tests=\"3\" failures=\"1\" skipped=\"1\" errors=\"0\" time=\"1.241\">")
+    assert xml.contains("name=\"adds &lt;b&gt; &amp; &quot;c&quot;\" time=\"1.234\"/>")
+    assert xml.contains("<failure message=\"expected '1'\">expected '1'&#10;got '2'</failure>")
+    assert xml.contains("[[ATTACHMENT|a.png]]")
+    assert xml.contains("<testsuite name=\"[phone] cart\" tests=\"1\"")
+    assert xml.contains("passed on retry 1, before that: late")
+}

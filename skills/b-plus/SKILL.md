@@ -88,6 +88,9 @@ A working loop:
 3. `b-plus test <part of the title>` until it passes, then run everything.
 4. `b-plus close`.
 
+A person can also click through the flow in a window while `b-plus codegen <url>` writes
+the test, see [references/testing.md](references/testing.md#recording-a-test).
+
 ## When something fails
 
 - A failed test prints what was expected and what the page had, and saves a

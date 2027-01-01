@@ -1,0 +1,115 @@
+namespace bplus
+
+/// Resolve to the frame a query has to go into next, and how many are left
+/// after the current document. With `pointer` the frame must also be in view
+/// and uncovered, because input goes through the page around it.
+priv fn enter_atom() -> str {
+    let helpers = checks()
+    """
+    (query, ms, pointer) => new Promise((resolve, reject) => {
+      $helpers
+      const end = performance.now() + ms;
+      let scrolled;
+      function look() {
+        const found = query();
+        if (found.length > 1) return 'multiple frames (' + found.length + ')';
+        const el = found[0];
+        if (!el) return 'timeout: no frame matches';
+        if (!/^I?FRAME$/.test(el.tagName)) return 'expected a frame, got ' + el.tagName.toLowerCase();
+        if (!el.contentWindow) return 'timeout: the frame has no document';
+        if (pointer) {
+          const {hit, inside} = center(el, el.getBoundingClientRect());
+          if (!hit || !within(el, hit)) {
+            if (el !== scrolled) el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+            scrolled = el;
+            return 'timeout: frame ' + (inside ? 'covered by ' + (hit?.tagName || 'another element') : 'outside viewport');
+          }
+        }
+        return [el.contentWindow, found.framesLeft];
+      }
+      function check() {
+        try {
+          const got = look();
+          if (Array.isArray(got) || !got.startsWith('timeout') || performance.now() >= end) return resolve(got);
+          setTimeout(check, 16);
+        } catch (e) {
+          reject(e);
+        }
+      }
+      check();
+    })
+    """
+}
+
+/// The same query for code that runs `depth` frames in.
+priv fn at_depth(query: Query, depth: u64) -> Query {
+    Query {
+        function: std.text.replace(query.function, "const entered = 0;", "const entered = $depth;"),
+        label: query.label.clone(),
+    }
+}
+
+/// Go into the frames of a framed query and leave the client on the innermost
+/// one. Returns the query to use there. Callers go back to the page themselves.
+pub fn Client.enter(mut c: Client, query: Query, pointer: bool = false, timeout_ms: u64 = 5000) -> Query
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let atom = enter_atom()
+    let start = std.sys.Clock.now()
+    let depth: u64 = 0
+    loop {
+        let spent = (std.sys.Clock.now() - start) / 1_000_000
+        let left = if spent >= timeout_ms { 0u64 } else { timeout_ms - spent }
+        let here = at_depth(query, depth)
+        let got = c.call_function("(ms, pointer) => ($atom)(${here.function}, ms, pointer)",
+            "[{\"type\":\"number\",\"value\":$left},{\"type\":\"boolean\",\"value\":$pointer}]", "b-plus", true)?
+        let found = try { frame_value(got)? } catch {
+            std.json.Bad { .. } => fail Error { message: "${string_value(got)?} for ${query.label}" },
+        }
+        c.select(found.0)
+        depth += 1
+        if found.1 <= 1 { return at_depth(query, depth) }
+    }
+}
+
+/// The browsing context and the count that enter_atom answers with.
+priv fn frame_value(remote: str) -> (str, u64) fails { std.json.Bad } {
+    let items = std.json.Cursor.new(remote).field("value")?
+    let context = items.index(0)?.field("value")?.field("context")?.as_str()?
+    let left = items.index(1)?.field("value")?.as_u64()?
+    (context, left)
+}
+
+/// Go to where a framed query's target is and wait for it. Returns the query
+/// to use there and the time left. Callers go back to the page themselves:
+///
+///     let page = c.context()?
+///     let outcome = try { let (inner, left) = c.into_frames(query, true, ms)?; ... }
+///     c.select(page)
+///     outcome?
+///
+/// A frame can still be loading, which takes its first document away. Waiting
+/// for the target here keeps that from ending a press halfway.
+pub fn Client.into_frames(mut c: Client, query: Query, pointer: bool, timeout_ms: u64) -> (Query, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let page = c.context()?
+    let start = std.sys.Clock.now()
+    loop {
+        let spent = (std.sys.Clock.now() - start) / 1_000_000
+        let left = if spent >= timeout_ms { 0u64 } else { timeout_ms - spent }
+        let ready = try {
+            let inner = c.enter(query, pointer, left)?
+            let _ = c.wait_for(inner, .Attached, left)?
+            inner
+        }
+        match move ready {
+            .Ok(inner) => return (inner, std.num.max(left, 1)),
+            .Err(failed) => {
+                c.select(page)
+                if left == 0 || !torn_down(failed.message) { fail Error { message: failed.message.clone() } }
+                std.sys.Clock.sleep(std.time.millis(20))
+            },
+        }
+    }
+}

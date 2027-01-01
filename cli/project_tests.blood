@@ -1,14 +1,14 @@
 namespace bpcli
 
 test "b-plus.toml fills in what it leaves out" {
-    let empty = parse_settings("")?
+    let (empty, _) = parse_config("")?
     assert empty.timeout_s == 30
     assert empty.action_timeout_s == 5
     assert empty.workers == 0
     assert empty.width == 1280
     assert empty.server_command.is_empty()
 
-    let full = parse_settings("base_url = \"http://localhost:3000\"\nworkers = 4\nviewport = \"390x844\"\nheaded = true\n\n[web_server]\ncommand = \"npm run dev\"\nurl = \"http://localhost:3000\"\ncwd = \"..\"\ntimeout = 90\n")?
+    let (full, _) = parse_config("base_url = \"http://localhost:3000\"\nworkers = 4\nviewport = \"390x844\"\nheaded = true\n\n[web_server]\ncommand = \"npm run dev\"\nurl = \"http://localhost:3000\"\ncwd = \"..\"\ntimeout = 90\n")?
     assert full.base_url == "http://localhost:3000"
     assert full.workers == 4
     assert full.width == 390 && full.height == 844
@@ -20,7 +20,7 @@ test "b-plus.toml fills in what it leaves out" {
 
 priv fn refused(text: str) -> str {
     try {
-        let _ = parse_settings(text)?
+        let _ = parse_config(text)?
         ""
     } catch { Failure { message } => message.clone() }
 }
@@ -71,7 +71,7 @@ test "a sub-namespace names its suites after itself" {
 test "the runner declares every suite" {
     let suites: Vec<SuiteFn> = [SuiteFn { name: "todos", call: "tests.todos" }]
     let source = runner_source(suites)
-    assert source.contains("t.suite(\"todos\")\n        tests.todos(mut t)")
+    assert source.contains("if t.suite(\"todos\") { tests.todos(mut t) }")
     assert source.contains("pub fn main() -> u8 needs { e2e.Test }")
 }
 

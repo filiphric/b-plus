@@ -99,7 +99,7 @@ pub fn installed_root() -> str needs { std.sys.Env, std.sys.Fs } fails { Failure
     if best.is_empty() { "" } else { std.path.join(browsers, best) }
 }
 
-priv fn firefox_binary(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
+fn firefox_binary(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if !explicit.is_empty() { return explicit.clone() }
     let custom = env("BPLUS_FIREFOX")
     if !custom.is_empty() { return custom }

@@ -1,0 +1,116 @@
+namespace e2e
+
+// Firefox speaks WebDriver BiDi without a driver. It takes one session in its
+// life and keeps that when the connection ends, so every run starts its own.
+
+priv const MARKER: str = "WebDriver BiDi listening on "
+
+/// How --quit finds the Firefox of a run that was killed.
+priv fn firefox_note(pid: u32, profile: str) -> str { "firefox:$pid:$profile" }
+
+/// End the Firefox a killed run left behind in `dir`. False when there is none.
+fn quit_firefox(dir: str) -> bool needs { Test } {
+    let path = std.path.join(dir, trace.SESSION)
+    let note = std.sys.Fs.read_text(path) ?? return false
+    let parts = std.text.splitn(note, ":", 3)
+    if parts.len() != 3 || parts[0] != "firefox" { return false }
+    let command = std.sys.command("kill")
+    std.sys.arg(mut command, "-9")
+    std.sys.arg(mut command, parts[1])
+    let _ = std.sys.Process.run(command) ?? return false
+    std.sys.Fs.remove_tree(parts[2]) ?? ()
+    std.sys.Fs.remove(path) ?? ()
+    true
+}
+
+priv fn launch_options(log: str) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone(), append: false },
+        stderr: .MergeStdout,
+        // Ctrl+C in the terminal reaches it along with the tests.
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+}
+
+priv fn start_firefox(o: Options, profile: str) -> std.sys.IoChild needs { Test } fails { bplus.Error } {
+    std.sys.Fs.remove_tree(profile) ?? ()
+    let downloads = std.path.join(profile, "downloads")
+    std.sys.Fs.make_dir_all(downloads) ?? fail bplus.Error { message: "cannot create $profile" }
+    let prefs = std.text.join([
+        // Downloads and videos go to the profile until the test takes them.
+        "user_pref(\"browser.download.folderList\", 2);",
+        "user_pref(\"browser.download.dir\", ${std.json.encode(downloads)});",
+        "user_pref(\"browser.download.useDownloadDir\", true);",
+        // Its usual first page is one that automation may not touch.
+        "user_pref(\"browser.startup.page\", 0);",
+        "user_pref(\"browser.startup.homepage\", \"about:blank\");",
+    ], "\n")
+    std.sys.Fs.write(std.path.join(profile, "user.js"), std.bytes.of_str(prefs)) ?? fail bplus.Error { message: "cannot write to $profile" }
+    let command = std.sys.command(o.firefox)
+    for a in ["--remote-debugging-port=0", "--profile", profile.clone(), "--no-remote", "--window-size=${o.width},${o.height}"] {
+        std.sys.arg(mut command, a)
+    }
+    if !o.headed { std.sys.arg(mut command, "--headless") }
+    try { std.sys.spawn_io(command, launch_options(std.path.join(profile, "log")))? } catch {
+        e => fail bplus.Error { message: "cannot start Firefox: $e" },
+    }
+}
+
+/// The address Firefox writes to its log once it listens.
+priv fn firefox_address(mut child: std.sys.IoChild, log: str) -> str needs { Test } fails { bplus.Error } {
+    let until = std.sys.Clock.now() + 60_000_000_000
+    loop {
+        let text = std.sys.Fs.read_text(log) ?? ""
+        for line in text.lines() {
+            if !line.contains(MARKER) { continue }
+            let parts = std.text.splitn(line, MARKER, 2)
+            return "${parts[1].trim()}/session"
+        }
+        let status = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+        if status is .Some(_) { fail bplus.Error { message: "Firefox stopped while starting:\n$text" } }
+        if std.sys.Clock.now() >= until { fail bplus.Error { message: "Firefox did not start:\n$text" } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Run the chosen tests in a Firefox of their own.
+fn run_in_firefox(mut t: Suite, o: Options, move planned: Vec<trace.Planned>, body: (mut Suite) -> ())
+    needs { Test } fails { bplus.Error } {
+    let wanted = if !o.profile.is_empty() { o.profile.clone() } else { std.path.join(if o.dir.is_empty() { o.output.clone() } else { o.dir.clone() }, "firefox") }
+    std.sys.Fs.make_dir_all(wanted) ?? fail bplus.Error { message: "cannot create $wanted" }
+    let profile = std.sys.Fs.resolve(wanted) ?? wanted
+    let child = start_firefox(o, profile)?
+    let note = firefox_note(child.pid(), profile)
+    // The command line ends what a killed worker leaves, by this file.
+    std.sys.Fs.write_atomic(std.path.join(profile, trace.SESSION), note) ?? ()
+    let outcome = try {
+        let address = firefox_address(mut child, std.path.join(profile, "log"))?
+        let client = bplus.Client.attach(address)?
+        let started = try { new_session(mut client)? }
+        match move started {
+            .Ok(version) => {
+                let session = recorder.Session { url: note, ws: address, browser: "firefox", version }
+                drive(mut t, o, session, move client, move planned, body)?
+            },
+            .Err(failed) => {
+                bplus.Client.close(move client)
+                fail bplus.Error { message: failed.message.clone() }
+            },
+        }
+    }
+    child.abort()
+    std.sys.Fs.remove_tree(profile) ?? ()
+    if !o.dir.is_empty() { std.sys.Fs.remove(std.path.join(o.dir, trace.SESSION)) ?? () }
+    outcome?
+}
+
+/// Start the session and return Firefox's version.
+priv fn new_session(mut c: bplus.Client) -> str needs { Test } fails { bplus.Error } {
+    let raw = c.command("session.new", r#"{"capabilities":{"alwaysMatch":{"unhandledPromptBehavior":{"default":"ignore"}}}}"#)?
+    try { std.json.Cursor.new(raw).field("result")?.field("capabilities")?.field("browserVersion")?.as_str()? } catch {
+        std.json.Bad { .. } => fail bplus.Error { message: "Firefox did not start a session" },
+    }
+}

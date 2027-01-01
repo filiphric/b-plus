@@ -1,0 +1,173 @@
+namespace bpcli
+
+// How the browser of a test run looks to the page: which browser it is, which
+// device, place and language it claims, and what it starts with. b-plus.toml
+// says this for all tests, and for each [[project]] on top of that.
+
+/// Give a setting for the runner's --emulate these values, and no others.
+fn emulate(mut s: Settings, name: str, values: Vec<str>) {
+    s.emulate.retain { e => e.0 != name }
+    for value in values { s.emulate.push((name.clone(), value.clone())) }
+}
+
+fn use_browser(mut s: Settings, name: str) fails { Failure } {
+    match name {
+        "chrome" | "firefox" => { s.browser = name.clone() },
+        "webkit" | "safari" => fail Failure { message: "tests cannot run in Safari: its WebDriver BiDi has no isolated tabs and no input. Use chrome or firefox" },
+        _ => fail Failure { message: "unsupported browser $name: use chrome or firefox" },
+    }
+}
+
+/// Screen, pixel ratio, touch and user agent of a device.
+fn use_device(mut s: Settings, name: str) fails { Failure } {
+    let d = try { bplus.device(name)? } catch { bplus.Error { message } => fail Failure { message } }
+    s.width = d.width
+    s.height = d.height
+    s.scale_percent = d.scale_percent
+    emulate(mut s, "user_agent", [d.user_agent.clone()])
+    emulate(mut s, "touch", ["true"])
+}
+
+/// When to keep the recording or video of a test.
+fn recording_mode(name: str, value: str, modes: Vec<str>) -> str fails { Failure } {
+    if value == "off" { return "" }
+    if !modes.contains(value) { fail Failure { message: "$name must be off, ${std.text.join(modes, ", ")}, not $value" } }
+    value.clone()
+}
+
+fn trace_modes() -> Vec<str> { ["on", "retain-on-failure", "on-first-retry"] }
+
+fn video_modes() -> Vec<str> { ["on", "retain-on-failure"] }
+
+priv fn texts_setting(value: toml.Value, key: str) -> Vec<str> fails { Failure } {
+    match value {
+        .Str { v } => [v.clone()],
+        .Array { items } => {
+            let out: Vec<str> = []
+            for item in items { out.push(text_setting(item, key)?) }
+            out
+        },
+        _ => fail bad("$key must be a string or a list of strings"),
+    }
+}
+
+/// Take in one setting of this file, for all tests or for a project. False when
+/// the key is not one.
+fn look_setting(mut s: Settings, entry: toml.Entry) -> bool fails { Failure } {
+    let key = entry.key.clone()
+    match key {
+        "browser" => use_browser(mut s, text_setting(entry.value, key)?)?,
+        "device" => use_device(mut s, text_setting(entry.value, key)?)?,
+        "base_url" => { s.base_url = text_setting(entry.value, key)? },
+        "viewport" => {
+            let (width, height) = viewport(text_setting(entry.value, key)?)?
+            s.width = width
+            s.height = height
+        },
+        "headed" => { s.headed = flag_setting(entry.value, key)? },
+        "retries" => { s.retries = whole_setting(entry.value, key)? },
+        "locale" | "timezone" | "color_scheme" | "geolocation" | "user_agent" => emulate(mut s, key, [text_setting(entry.value, key)?]),
+        "permissions" => emulate(mut s, "permission", texts_setting(entry.value, key)?),
+        "touch" | "offline" | "javascript" => emulate(mut s, key, ["${flag_setting(entry.value, key)?}"]),
+        "headers" => {
+            let lines: Vec<str> = []
+            for header in entries(entry.value, key)? { lines.push("${header.key}: ${text_setting(header.value, "headers.${header.key}")?}") }
+            emulate(mut s, "header", lines)
+        },
+        "storage_state" => { s.storage_state = text_setting(entry.value, key)? },
+        "trace" => { s.trace = recording_mode("trace", text_setting(entry.value, key)?, trace_modes())? },
+        "video" => { s.video = recording_mode("video", text_setting(entry.value, key)?, video_modes())? },
+        "grep" => { s.grep = texts_setting(entry.value, key)? },
+        "grep_invert" => { s.grep_invert = texts_setting(entry.value, key)? },
+        _ => return false,
+    }
+    true
+}
+
+/// A device comes first, so that a viewport or user agent next to it wins.
+fn device_first(all: Vec<toml.Entry>) -> Vec<toml.Entry> {
+    let out: Vec<toml.Entry> = []
+    for e in all { if e.key == "device" { out.push(e.clone()) } }
+    for e in all { if e.key != "device" { out.push(e.clone()) } }
+    out
+}
+
+/// The settings of each [[project]], on top of those for all tests.
+fn project_settings(common: Settings, value: toml.Value) -> Vec<Settings> fails { Failure } {
+    let .Array { items } = value else { fail bad("write a project as [[project]]") }
+    let out: Vec<Settings> = []
+    for item in items {
+        let s = common.clone()
+        for entry in device_first(entries(item, "project")?) {
+            if entry.key == "name" { s.name = text_setting(entry.value, "project.name")? }
+            else if !look_setting(mut s, entry)? { fail bad("unknown setting project.${entry.key}") }
+        }
+        if s.name.is_empty() { fail bad("every [[project]] needs a name") }
+        if s.name.contains("/") || s.name.starts_with(".") { fail bad("project.name becomes a folder, so it cannot be ${s.name}") }
+        if out.any({ other => other.name == s.name }) { fail bad("there are two projects named ${s.name}") }
+        out.push(s)
+    }
+    out
+}
+
+/// The settings to run with: those of the chosen projects, or of the file when
+/// it has none.
+fn chosen_settings(p: Project, inv: Invocation) -> Vec<Settings> fails { Failure } {
+    let wanted = inv.all("project")
+    if p.projects.is_empty() {
+        if !wanted.is_empty() { fail bad("there is no [[project]]") }
+        return [p.settings.clone()]
+    }
+    if wanted.is_empty() {
+        if inv.value("browser") is .Some(_) { fail Failure { message: "$CONFIG has projects: choose one with --project instead of --browser" } }
+        return p.projects.clone()
+    }
+    let out: Vec<Settings> = []
+    for name in wanted {
+        let found = false
+        for s in p.projects {
+            if s.name != name { continue }
+            out.push(s.clone())
+            found = true
+        }
+        if !found { fail Failure { message: "no project named $name, use ${std.text.join([s.name.clone() for s in p.projects], ", ")}" } }
+    }
+    out
+}
+
+/// Settings of this file as options of the compiled tests.
+fn look_args(s: Settings, root: str) -> Vec<str> {
+    let out: Vec<str> = ["--browser", s.browser.clone()]
+    for e in s.emulate {
+        out.push("--emulate")
+        out.push("${e.0}=${e.1}")
+    }
+    let named: Vec<(str, str)> = [
+        ("--label", s.name.clone()),
+        ("--state", if s.storage_state.is_empty() { "" } else { resolve_path(root, s.storage_state) }),
+        ("--record", s.trace.clone()),
+        ("--video", s.video.clone()),
+    ]
+    for option in named {
+        if option.1.is_empty() { continue }
+        out.push(option.0.clone())
+        out.push(option.1.clone())
+    }
+    if s.scale_percent > 0 {
+        out.push("--scale")
+        out.push("${s.scale_percent}")
+    }
+    if s.headed { out.push("--headed") }
+    out
+}
+
+/// "2/4" as the runner counts shards, from 0: (1, 4). (0, 1) without one.
+fn shard_option(inv: Invocation) -> (u64, u64) fails { Failure } {
+    let .Some(text) = inv.value("shard") else { return (0, 1) }
+    let parts = text.split("/")
+    if parts.len() == 2 {
+        let (index, total) = (count_number(parts[0])?, count_number(parts[1])?)
+        if index >= 1 && index <= total { return (index - 1, total) }
+    }
+    fail Failure { message: "--shard takes the part and the number of parts, such as 1/4, not $text" }
+}

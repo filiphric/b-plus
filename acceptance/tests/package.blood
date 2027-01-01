@@ -1,0 +1,7 @@
+Package {
+    name: "tests"
+    deps: [
+        Dep { name: "bplus", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "e2e", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

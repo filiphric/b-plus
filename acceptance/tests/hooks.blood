@@ -1,0 +1,37 @@
+namespace tests
+
+pub fn hooks(mut t: e2e.Suite) needs { e2e.Test } {
+    t.before_all() { page => try {
+        page.goto("/index.html")?
+        page.set_cookie("login", "yes")?
+        page.save_state("test-results/login.json")?
+    } }
+    t.before_each() { page => try {
+        page.load_state("test-results/login.json")?
+        page.goto("/index.html")?
+    } }
+    t.after_each() { page => try { page.expect_title("Home")? } }
+    t.after_all() { page => try { page.goto("/index.html")? } }
+
+    t.test("starts on the page, logged in") { page => try {
+        page.expect_js("document.cookie", "login=yes")?
+        page.expect_title("Home")?
+    } }
+
+    t.test("and so does the next one") { page => try { page.expect_js("document.cookie", "login=yes")? } }
+
+    t.skip("is not run") { page => try { page.expect_title("Nope")? } }
+}
+
+pub fn pictures(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("compare with a stored picture") { page => try {
+        page.set_content("<style>body{margin:0}</style><div id='box' style='width:80px;height:40px;background:teal'></div><i style='display:block;width:9px;height:9px;background:red'></i>")?
+        page.expect_screenshot("box", e2e.Shot { target: "#box" })?
+        page.expect_screenshot("masked", e2e.Shot { mask: ["i"] })?
+        run(mut page, "box.style.background = 'maroon'")?
+        page.set_action_timeout(500)
+        refused(try { page.expect_screenshot("box", e2e.Shot { target: "#box" })? }, "pixels")?
+        run(mut page, "box.style.background = 'teal'; document.querySelector('i').style.background = 'blue'")?
+        page.expect_screenshot("masked", e2e.Shot { mask: ["i"] })?
+    } }
+}

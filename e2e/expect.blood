@@ -3,50 +3,140 @@ namespace e2e
 // Assertions watch the page until they hold or time out, as Playwright's do.
 
 @derive(std.Json)
-struct Verdict { ok: bool = false, got: str = "" }
+struct Verdict {
+    ok: bool = false,
+    got: str = "",
+    /// The target or the wanted value is wrong, so waiting does not help.
+    wrong: bool = false,
+}
 
-/// (query, kind, want, ms) => '{"ok":...,"got":...}'
+/// What an assertion looks at and wants.
+struct Check {
+    /// What it reads: "text", "visible", "count"...
+    kind: str,
+    /// The attribute or CSS property.
+    name: str = "",
+    want: str = "",
+    /// Holds when the element exists and does not match.
+    negate: bool = false,
+}
+
+/// (query, {kind, name, want, negate, ms}, tools) => '{"ok":...,"got":...}'
 priv fn expect_atom() -> str {
-    r#"(query, kind, want, ms) => new Promise(resolve => {
+    r#"(query, {kind, name, want, negate, ms}, tools) => new Promise(resolve => {
   const norm = s => String(s ?? '').replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim();
   const visible = el => {
     if (!el.isConnected) return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility === 'visible';
   };
+  // textContent leaves out shadow roots and counts scripts and styles.
+  const textOf = el => {
+    if (!el.firstElementChild && !el.shadowRoot) return el.textContent;
+    let out = '';
+    const walk = n => {
+      if (n.nodeType === 3) { out += n.data; return; }
+      if (n.nodeType !== 1 && n.nodeType !== 11) return;
+      if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(n.tagName)) return;
+      if (n.shadowRoot) walk(n.shadowRoot);
+      for (let c = n.firstChild; c; c = c.nextSibling) walk(c);
+    };
+    walk(el);
+    return out;
+  };
+  const disabled = el => el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true';
+  const end = performance.now() + ms;
+  let timer, observer, sight, seen;
+  const inView = el => {
+    if (seen?.el !== el) {
+      sight?.disconnect();
+      seen = {el, ratio: -1};
+      sight = new IntersectionObserver(all => {
+        const last = all[all.length - 1];
+        if (last.target !== seen.el) return;
+        seen.ratio = last.isIntersecting ? last.intersectionRatio : 0;
+        check();
+      });
+      sight.observe(el);
+    }
+    return seen.ratio;
+  };
   const read = () => {
     const found = Array.from(query());
-    if (kind === 'count') return [found.length === Number(want), String(found.length)];
+    const is = (ok, got) => [ok !== negate, got];
+    if (kind === 'count') return is(found.length === Number(want), String(found.length));
     if (kind === 'hidden') return found.some(visible) ? [false, 'visible'] : [true, 'hidden'];
+    if (kind === 'attached') return is(found.length > 0, found.length ? 'attached' : 'not attached');
+    if (kind === 'texts') {
+      const got = JSON.stringify(found.map(e => norm(textOf(e))));
+      return is(got === JSON.stringify(JSON.parse(want).map(norm)), got);
+    }
+    if (kind === 'read_count') return [true, String(found.length)];
+    if (kind === 'read_texts') return [true, JSON.stringify(found.map(e => norm(textOf(e))))];
     if (found.length !== 1) return [false, found.length ? found.length + ' elements match' : 'no element matches'];
     const el = found[0];
     switch (kind) {
       case 'visible': return visible(el) ? [true, 'visible'] : [false, 'hidden'];
-      case 'text': return [norm(el.textContent) === norm(want), norm(el.textContent)];
-      case 'contains': return [norm(el.textContent).includes(norm(want)), norm(el.textContent)];
-      case 'value': return [String(el.value) === want, String(el.value)];
-      case 'read_text': return [true, norm(el.textContent)];
+      case 'text': return is(norm(textOf(el)) === norm(want), norm(textOf(el)));
+      case 'contains': return is(norm(textOf(el)).includes(norm(want)), norm(textOf(el)));
+      case 'matches': return is(norm(textOf(el)).search(tools.pattern) !== -1, norm(textOf(el)));
+      case 'value': return is(String(el.value) === want, String(el.value));
+      case 'read_text': return [true, norm(textOf(el))];
       case 'read_value': return [true, String(el.value)];
+      case 'read_attribute': return [el.hasAttribute(name), el.getAttribute(name) ?? 'no attribute ' + name];
+      case 'attribute': return el.hasAttribute(name) ? is(el.getAttribute(name) === want, el.getAttribute(name)) : [negate, 'no attribute ' + name];
+      case 'no attribute': return el.hasAttribute(name) ? [false, el.getAttribute(name)] : [true, ''];
+      case 'class': {
+        const got = el.getAttribute('class') ?? '';
+        return is(want.split(/\s+/).filter(Boolean).every(c => el.classList.contains(c)), got);
+      }
+      case 'css': {
+        const style = getComputedStyle(el), got = style.getPropertyValue(name) || String(style[name] ?? '');
+        return is(got === want, got);
+      }
+      case 'focused': return is(el.getRootNode().activeElement === el, el.getRootNode().activeElement === el ? 'focused' : 'not focused');
+      case 'editable': {
+        const field = el.matches('input,textarea,select');
+        const ok = !disabled(el) && (el.isContentEditable || field && !el.readOnly && el.getAttribute('aria-readonly') !== 'true');
+        return is(ok, ok ? 'editable' : 'not editable');
+      }
+      case 'empty': {
+        const got = el.matches('input,textarea') ? el.value : norm(textOf(el));
+        return is(!got, got || 'empty');
+      }
+      case 'in view': {
+        const ratio = inView(el);
+        return ratio < 0 ? [false, 'unknown'] : is(ratio > 0, ratio > 0 ? 'in view' : 'out of view');
+      }
+      case 'role': { const got = tools.roleOf(el) ?? ''; return is(got === want, got); }
+      case 'accessible name': { const got = norm(tools.nameOf(el)); return is(got === norm(want), got); }
+      case 'snapshot': {
+        const got = tools.outline.of(tools.snapshot(el));
+        return is(tools.outline.has(got, tools.wanted ??= tools.outline.of(want)), tools.outline.text(got));
+      }
+      case 'read_snapshot': return [true, tools.outline.text(tools.outline.of(tools.snapshot(el)))];
       case 'checked': {
         const got = String(el.checked ?? el.getAttribute('aria-checked') === 'true');
-        return [got === want, got];
+        return is(got === want, got);
       }
       case 'enabled': {
-        const got = String(!el.matches(':disabled') && el.getAttribute('aria-disabled') !== 'true');
-        return [got === want, got];
+        const got = String(!disabled(el));
+        return is(got === want, got);
       }
     }
     return [false, 'unknown assertion ' + kind];
   };
-  const end = performance.now() + ms;
-  let timer, observer;
+  let over = false;
   const check = () => {
-    let result;
-    try { result = read(); } catch (e) { result = [false, String(e.message || e)]; }
-    if (!result[0] && performance.now() < end) return false;
+    if (over) return true;
+    let result, fatal = false;
+    try { result = read(); } catch (e) { result = [false, String(e.message || e)]; fatal = !!e.fatal || ['SyntaxError', 'ReferenceError'].includes(e.name); }
+    if (!result[0] && !fatal && performance.now() < end) return false;
+    over = true;
     clearInterval(timer);
     observer?.disconnect();
-    resolve(JSON.stringify({ok: result[0], got: result[1]}));
+    sight?.disconnect();
+    resolve(JSON.stringify({ok: result[0], got: result[1], wrong: fatal}));
     return true;
   };
   if (check()) return;
@@ -56,47 +146,107 @@ priv fn expect_atom() -> str {
 })"#
 }
 
+/// The code an assertion needs besides the atom. Names and snapshots take a
+/// lot of it, so the others do without.
+priv fn tools_for(check: Check) -> str {
+    match check.kind {
+        "matches" => "{pattern: ${regex(check.want)}}",
+        "role" | "accessible name" => "(() => {\n${bplus.aria_helpers()}\n  return {roleOf, nameOf};\n})()",
+        "snapshot" | "read_snapshot" => "(() => {\n${bplus.outline_library()}\n  let top;\n  const take = ${bplus.snapshot_function("() => [top]")};\n  return {outline, snapshot: el => { top = el; return take(0, '', false, 0)[0]; }};\n})()",
+        _ => "{}",
+    }
+}
+
+/// Nothing matches inside a frame that is not there.
+priv fn absent(check: Check) -> Verdict {
+    let none = check.kind == "hidden" || (check.kind == "attached" && check.negate) ||
+        (check.kind == "count" && (check.want == "0") != check.negate) || check.kind == "read_count"
+    Verdict { ok: none, got: if check.kind == "read_count" { "0" } else { "no frame matches" } }
+}
+
+priv fn ask(mut c: bplus.Client, query: bplus.Query, check: Check, ms: u64) -> Verdict
+    needs { Test } fails { bplus.Error } {
+    let function = "input => (${expect_atom()})(${query.function}, JSON.parse(input), ${tools_for(check)})"
+    let input = "{\"kind\":\"${check.kind}\",\"name\":${std.json.encode(check.name)},\"want\":${std.json.encode(check.want)},\"negate\":${check.negate},\"ms\":$ms}"
+    let text = bplus.string_value(c.call_function(function, "[{\"type\":\"string\",\"value\":${std.json.encode(input)}}]", "b-plus", true)?)?
+    try { std.json.decode<Verdict>(text)? } catch {
+        _ => fail bplus.Error { message: "unexpected answer from the page: $text" },
+    }
+}
+
+/// `ask` inside the frames the query names. A frame can load again or go away
+/// meanwhile, so this looks in short turns.
+priv fn ask_in_frame(mut c: bplus.Client, query: bplus.Query, check: Check, ms: u64) -> Verdict
+    needs { Test } fails { bplus.Error } {
+    let page = c.context()?
+    let outcome = try {
+        match move try { c.enter(query, false, 0)? } {
+            .Ok(inner) => ask(mut c, inner, check, std.num.min(ms, 1000))?,
+            .Err(failed) => {
+                if !failed.message.starts_with("timeout: no frame matches") { fail bplus.Error { message: failed.message.clone() } }
+                absent(check)
+            },
+        }
+    }
+    c.select(page)
+    outcome?
+}
+
 /// Watch an element until the assertion holds or `ms` pass. A page that
 /// navigates away meanwhile is watched again.
-fn settle(mut c: bplus.Client, query: bplus.Query, kind: str, want: str, ms: u64) -> Verdict
+fn settle(mut c: bplus.Client, query: bplus.Query, check: Check, ms: u64) -> Verdict
     needs { Test } fails { bplus.Error } {
-    let atom = expect_atom()
-    let function = "(kind, want, ms) => ($atom)(${query.function}, kind, want, ms)"
     let until = std.sys.Clock.now() + ms * 1_000_000
-    let wanted = std.json.encode(want)
     loop {
         let now = std.sys.Clock.now()
         let left = if now >= until { 0u64 } else { std.num.min((until - now) / 1_000_000, 10_000) }
-        let arguments = "[{\"type\":\"string\",\"value\":\"$kind\"},{\"type\":\"string\",\"value\":$wanted},{\"type\":\"number\",\"value\":$left}]"
-        let answer = try { c.call_function(function, arguments)? }
+        let answer = try { if query.framed { ask_in_frame(mut c, query, check, left)? } else { ask(mut c, query, check, left)? } }
         match move answer {
-            .Ok(remote) => {
-                let text = bplus.string_value(remote)?
-                let verdict = try { std.json.decode<Verdict>(text)? } catch {
-                    _ => fail bplus.Error { message: "unexpected answer from the page: $text" },
-                }
-                if verdict.ok || std.sys.Clock.now() >= until { return verdict }
+            .Ok(verdict) => {
+                if verdict.ok || verdict.wrong || std.sys.Clock.now() >= until { return verdict }
+                if query.framed { std.sys.Clock.sleep(std.time.millis(20)) }
             },
             .Err(failed) => {
-                if std.sys.Clock.now() >= until { fail bplus.Error { message: failed.message.clone() } }
+                // The page answered that the target or the pattern is wrong.
+                let wrong = failed.message.contains("SyntaxError") || failed.message.contains("expected a frame")
+                if wrong || std.sys.Clock.now() >= until { fail bplus.Error { message: failed.message.clone() } }
                 std.sys.Clock.sleep(std.time.millis(20))
             },
         }
     }
 }
 
-priv fn Page.expect_element(mut p: Page, name: str, target: str, kind: str, want: str, message: str)
+/// A pattern as JavaScript. `/text/i` has flags, anything else is the pattern.
+priv fn regex(pattern: str) -> str {
+    let text = std.json.encode(pattern)
+    "(t => { const m = /^\\/(.+)\\/([a-z]*)$$/s.exec(t); return m ? new RegExp(m[1], m[2]) : new RegExp(t); })($text)"
+}
+
+/// How a failed assertion names what it wanted: a state such as "visible", or
+/// a value, which can be empty.
+priv fn expected_words(check: Check) -> (str, str) {
+    let no = if check.negate { "not " } else { "" }
+    match check.kind {
+        "visible" | "hidden" | "attached" | "focused" | "editable" | "empty" | "in view" => ("element", "$no${check.kind}"),
+        "contains" => ("text", if check.negate { "text without ${check.want}" } else { check.want.clone() }),
+        "matches" => ("text", if check.want.starts_with("/") { "$no${check.want}" } else { "$no/${check.want}/" }),
+        "attribute" | "css" => (check.name.clone(), "$no${check.want}"),
+        "no attribute" => (check.name.clone(), "no attribute"),
+        "texts" => ("texts", check.want.clone()),
+        _ => (check.kind.clone(), "$no${check.want}"),
+    }
+}
+
+fn Page.expect_that(mut p: Page, name: str, target: str, move check: Check, message: str)
     needs { Test } fails { bplus.Error } {
     let query = bplus.Query.target(target)
     let ms = p.left()?
     p.act(step(name, message, target, .Assert, false)) { mut c =>
         try {
-            let verdict = settle(mut c, query, kind, want, ms)?
+            let verdict = settle(mut c, query, check, ms)?
+            if verdict.wrong { fail bplus.Error { message: verdict.got.clone() } }
             if !verdict.ok {
-                // Visibility has no wanted value. An empty text or value is one.
-                let seen = kind == "visible" || kind == "hidden"
-                let what = if seen { "element" } else if kind == "contains" { "text" } else { kind.clone() }
-                let expected = if seen { kind.clone() } else { want.clone() }
+                let (what, expected) = expected_words(check)
                 // The form b-plus errors take, which the test UI sets side by side.
                 fail bplus.Error { message: "timeout: $what expected '$expected', got '${verdict.got}'" }
             }
@@ -104,44 +254,151 @@ priv fn Page.expect_element(mut p: Page, name: str, target: str, kind: str, want
     }?
 }
 
+priv fn yes(flag: bool, word: str) -> str { if flag { "is $word" } else { "is not $word" } }
+
 pub fn Page.expect_visible(mut p: Page, target: str) needs { Test } fails { bplus.Error } {
-    p.expect_element("expect_visible", target, "visible", "", "**${shown(target)}** is visible")?
+    p.expect_that("expect_visible", target, Check { kind: "visible" }, "**${shown(target)}** is visible")?
 }
 
 /// Passes when no element matches, or every match is hidden.
 pub fn Page.expect_hidden(mut p: Page, target: str) needs { Test } fails { bplus.Error } {
-    p.expect_element("expect_hidden", target, "hidden", "", "**${shown(target)}** is hidden")?
+    p.expect_that("expect_hidden", target, Check { kind: "hidden" }, "**${shown(target)}** is hidden")?
+}
+
+/// The element is in the document, visible or not.
+pub fn Page.expect_attached(mut p: Page, target: str, attached: bool = true) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_attached", target, Check { kind: "attached", negate: !attached }, "**${shown(target)}** ${yes(attached, "attached")}")?
+}
+
+/// Some of the element is inside the viewport.
+pub fn Page.expect_in_viewport(mut p: Page, target: str, inside: bool = true) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_in_viewport", target, Check { kind: "in view", negate: !inside }, "**${shown(target)}** ${yes(inside, "in view")}")?
 }
 
 /// The whole text of the element, with white space collapsed.
 pub fn Page.expect_text(mut p: Page, target: str, text: str) needs { Test } fails { bplus.Error } {
-    p.expect_element("expect_text", target, "text", text, "**${shown(target)}** reads **${shown(text)}**")?
+    p.expect_that("expect_text", target, Check { kind: "text", want: text.clone() }, "**${shown(target)}** reads **${shown(text)}**")?
+}
+
+pub fn Page.expect_not_text(mut p: Page, target: str, text: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_not_text", target, Check { kind: "text", want: text.clone(), negate: true }, "**${shown(target)}** does not read **${shown(text)}**")?
 }
 
 pub fn Page.expect_contains(mut p: Page, target: str, text: str) needs { Test } fails { bplus.Error } {
-    p.expect_element("expect_contains", target, "contains", text, "**${shown(target)}** contains **${shown(text)}**")?
+    p.expect_that("expect_contains", target, Check { kind: "contains", want: text.clone() }, "**${shown(target)}** contains **${shown(text)}**")?
+}
+
+pub fn Page.expect_not_contains(mut p: Page, target: str, text: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_not_contains", target, Check { kind: "contains", want: text.clone(), negate: true }, "**${shown(target)}** does not contain **${shown(text)}**")?
+}
+
+/// A JavaScript regular expression, without slashes, that the text matches
+/// somewhere: `page.expect_matches("h1", r"^\d+ items$")`.
+pub fn Page.expect_matches(mut p: Page, target: str, pattern: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_matches", target, Check { kind: "matches", want: pattern.clone() }, "**${shown(target)}** matches **${shown(pattern)}**")?
+}
+
+/// The texts of every match, in order.
+pub fn Page.expect_texts(mut p: Page, target: str, texts: Vec<str>) needs { Test } fails { bplus.Error } {
+    let want = std.json.encode(texts)
+    p.expect_that("expect_texts", target, Check { kind: "texts", want: want.clone() }, "**${shown(target)}** read **${shown(want)}**")?
 }
 
 pub fn Page.expect_value(mut p: Page, target: str, value: str) needs { Test } fails { bplus.Error } {
-    p.expect_element("expect_value", target, "value", value, "**${shown(target)}** has the value **${shown(value)}**")?
+    p.expect_that("expect_value", target, Check { kind: "value", want: value.clone() }, "**${shown(target)}** has the value **${shown(value)}**")?
+}
+
+pub fn Page.expect_not_value(mut p: Page, target: str, value: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_not_value", target, Check { kind: "value", want: value.clone(), negate: true }, "**${shown(target)}** does not have the value **${shown(value)}**")?
+}
+
+pub fn Page.expect_empty(mut p: Page, target: str, empty: bool = true) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_empty", target, Check { kind: "empty", negate: !empty }, "**${shown(target)}** ${yes(empty, "empty")}")?
+}
+
+/// The attribute is there with exactly this value.
+pub fn Page.expect_attribute(mut p: Page, target: str, name: str, value: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_attribute", target, Check { kind: "attribute", name: name.clone(), want: value.clone() },
+        "**${shown(target)}** has $name **${shown(value)}**")?
+}
+
+pub fn Page.expect_not_attribute(mut p: Page, target: str, name: str, value: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_not_attribute", target, Check { kind: "attribute", name: name.clone(), want: value.clone(), negate: true },
+        "**${shown(target)}** does not have $name **${shown(value)}**")?
+}
+
+pub fn Page.expect_no_attribute(mut p: Page, target: str, name: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_no_attribute", target, Check { kind: "no attribute", name: name.clone() }, "**${shown(target)}** has no **$name**")?
+}
+
+/// The element has this class, or all of several separated by spaces.
+pub fn Page.expect_class(mut p: Page, target: str, class: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_class", target, Check { kind: "class", want: class.clone() }, "**${shown(target)}** has the class **${shown(class)}**")?
+}
+
+pub fn Page.expect_not_class(mut p: Page, target: str, class: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_not_class", target, Check { kind: "class", want: class.clone(), negate: true }, "**${shown(target)}** does not have the class **${shown(class)}**")?
+}
+
+/// A computed style, as the browser writes it: "rgb(255, 0, 0)", "16px".
+pub fn Page.expect_css(mut p: Page, target: str, property: str, value: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_css", target, Check { kind: "css", name: property.clone(), want: value.clone() },
+        "**${shown(target)}** has $property **${shown(value)}**")?
 }
 
 pub fn Page.expect_count(mut p: Page, target: str, count: u64) needs { Test } fails { bplus.Error } {
     let times = if count == 0 { "is gone" } else if count == 1 { "appears **once**" } else { "appears **$count** times" }
-    p.expect_element("expect_count", target, "count", "$count", "**${shown(target)}** $times")?
+    p.expect_that("expect_count", target, Check { kind: "count", want: "$count" }, "**${shown(target)}** $times")?
 }
 
 pub fn Page.expect_checked(mut p: Page, target: str, checked: bool = true) needs { Test } fails { bplus.Error } {
-    let state = if checked { "checked" } else { "not checked" }
-    p.expect_element("expect_checked", target, "checked", "$checked", "**${shown(target)}** is $state")?
+    p.expect_that("expect_checked", target, Check { kind: "checked", want: "$checked" }, "**${shown(target)}** ${yes(checked, "checked")}")?
 }
 
 pub fn Page.expect_enabled(mut p: Page, target: str, enabled: bool = true) needs { Test } fails { bplus.Error } {
     let state = if enabled { "enabled" } else { "disabled" }
-    p.expect_element("expect_enabled", target, "enabled", "$enabled", "**${shown(target)}** is $state")?
+    p.expect_that("expect_enabled", target, Check { kind: "enabled", want: "$enabled" }, "**${shown(target)}** is $state")?
 }
 
-priv fn Page.expect_page(mut p: Page, name: str, message: str, what: str, expression: str, want: str, glob: bool)
+/// The element accepts text.
+pub fn Page.expect_editable(mut p: Page, target: str, editable: bool = true) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_editable", target, Check { kind: "editable", negate: !editable }, "**${shown(target)}** ${yes(editable, "editable")}")?
+}
+
+pub fn Page.expect_focused(mut p: Page, target: str, focused: bool = true) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_focused", target, Check { kind: "focused", negate: !focused }, "**${shown(target)}** ${yes(focused, "focused")}")?
+}
+
+pub fn Page.expect_role(mut p: Page, target: str, role: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_role", target, Check { kind: "role", want: role.clone() }, "**${shown(target)}** has the role **$role**")?
+}
+
+/// The name that screen readers and `getByRole(..., { name })` see.
+pub fn Page.expect_accessible_name(mut p: Page, target: str, name: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_accessible_name", target, Check { kind: "accessible name", want: name.clone() },
+        "**${shown(target)}** is named **${shown(name)}**")?
+}
+
+/// The accessibility tree below `target` has these lines in this order, as
+/// `snapshot` returns them. Lines can be left out, and `/regex/` can stand for
+/// a name or a text:
+///
+///     page.expect_snapshot("main", """
+///         - heading "Todos" [level=1]
+///         - listitem: /buy .*/
+///         """)?
+pub fn Page.expect_snapshot(mut p: Page, target: str, lines: str) needs { Test } fails { bplus.Error } {
+    p.expect_that("expect_snapshot", target, Check { kind: "snapshot", want: lines.clone() }, "**${shown(target)}** matches the snapshot")?
+}
+
+/// Run assertions that do not end the test when one fails. The test goes on
+/// and fails at its end with everything that went wrong:
+/// `page.soft { p => try p.expect_text("h1", "Todos") }`.
+pub fn Page.soft(mut p: Page, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    if body(mut p) is .Err(failed) { p.problems.push(failed.message.clone()) }
+}
+
+priv fn Page.expect_page(mut p: Page, name: str, message: str, what: str, expression: str, want: str, glob: bool, negate: bool = false)
     needs { Test } fails { bplus.Error } {
     let ms = p.left()?
     p.act(step(name, message, "", .Assert, false)) { mut c =>
@@ -155,13 +412,13 @@ priv fn Page.expect_page(mut p: Page, name: str, message: str, what: str, expres
                     .Ok(value) => {
                         got = value.clone()
                         broke = ""
-                        if (glob && bplus.glob_matches(want, got)) || got == want { break }
+                        if ((glob && bplus.glob_matches(want, got)) || got == want) != negate { break }
                     },
                     .Err(failed) => { broke = failed.message.clone() },
                 }
                 if std.sys.Clock.now() >= until {
                     if !broke.is_empty() { fail bplus.Error { message: "timeout: $what: $broke" } }
-                    fail bplus.Error { message: "timeout: $what expected '$want', got '$got'" }
+                    fail bplus.Error { message: "timeout: $what expected '${if negate { "not " } else { "" }}$want', got '$got'" }
                 }
                 std.sys.Clock.sleep(std.time.millis(10))
             }
@@ -177,6 +434,11 @@ pub fn Page.expect_url(mut p: Page, url: str) needs { Test } fails { bplus.Error
     p.expect_page("expect_url", "the URL $verb **${shown(url)}**", "URL", "location.href", want, true)?
 }
 
+pub fn Page.expect_not_url(mut p: Page, url: str) needs { Test } fails { bplus.Error } {
+    let want = if url.contains("*") { url.clone() } else { resolve_url(p.base_url, url)? }
+    p.expect_page("expect_not_url", "the URL is not **${shown(url)}**", "URL", "location.href", want, true, true)?
+}
+
 pub fn Page.expect_title(mut p: Page, title: str) needs { Test } fails { bplus.Error } {
     p.expect_page("expect_title", "the title is **${shown(title)}**", "title", "document.title", title, false)?
 }
@@ -185,4 +447,15 @@ pub fn Page.expect_title(mut p: Page, title: str) needs { Test } fails { bplus.E
 /// `eval` returns it: `page.expect_js("cart.items.length", "2")`.
 pub fn Page.expect_js(mut p: Page, source: str, want: str) needs { Test } fails { bplus.Error } {
     p.expect_page("expect_js", "**${shown(source)}** is **${shown(want)}**", source, text_of(source), want, false)?
+}
+
+/// Fail the test unless this holds. For values the page assertions do not
+/// cover: `e2e.check(page.cookies()?.len() == 1, "one cookie is set")?`.
+pub fn check(ok: bool, what: str) fails { bplus.Error } {
+    if !ok { fail bplus.Error { message: "check: expected that $what" } }
+}
+
+/// Fail the test unless both texts are the same.
+pub fn equal(got: str, want: str) fails { bplus.Error } {
+    if got != want { fail bplus.Error { message: "equal: expected '$want', got '$got'" } }
 }

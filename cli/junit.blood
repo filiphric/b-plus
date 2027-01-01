@@ -1,0 +1,95 @@
+namespace bpcli
+
+// Results as the XML that CI servers read, in the format JUnit made common.
+
+/// A result of a run, as the compiled tests report it.
+@derive(std.Json)
+pub struct WorkerResult {
+    pub suite: str,
+    pub title: str,
+    pub status: str,
+    pub ms: u64 = 0,
+    pub retries: u64 = 0,
+    pub error: str = "",
+    pub screenshot: str = "",
+    pub trace: str = "",
+    pub video: str = "",
+    /// The [[project]] it ran for, or "".
+    pub project: str = "",
+}
+
+/// How a test is called in summaries.
+fn WorkerResult.full_name(r: WorkerResult) -> str {
+    let name = "${r.suite} › ${r.title}"
+    if r.project.is_empty() { name } else { "[${r.project}] $name" }
+}
+
+/// Text inside XML. Control characters have no place there, not even escaped.
+priv fn escaped(text: str) -> str {
+    let out = ""
+    for cp in text.chars() {
+        match cp {
+            '&' => out.push("&amp;"),
+            '<' => out.push("&lt;"),
+            '>' => out.push("&gt;"),
+            '"' => out.push("&quot;"),
+            '\n' => out.push("&#10;"),
+            '\t' => out.push("&#9;"),
+            _ => if cp >= ' ' { out.push(std.text.from_scalar(cp)) },
+        }
+    }
+    out
+}
+
+priv fn in_seconds(ms: u64) -> str {
+    let rest = "${ms % 1000}"
+    "${ms / 1000}.${"000"[0..3 - rest.len()]}$rest"
+}
+
+pub fn junit_xml(results: Vec<WorkerResult>) -> str {
+    let suites: Vec<str> = []
+    for r in results {
+        let name = if r.project.is_empty() { r.suite.clone() } else { "[${r.project}] ${r.suite}" }
+        if !suites.contains(name) { suites.push(name) }
+    }
+    let body = ""
+    let all_failed: u64 = 0
+    let all_ms: u64 = 0
+    for suite in suites {
+        let cases = ""
+        let count: u64 = 0
+        let failed: u64 = 0
+        let skipped: u64 = 0
+        let ms: u64 = 0
+        for r in results {
+            let name = if r.project.is_empty() { r.suite.clone() } else { "[${r.project}] ${r.suite}" }
+            if name != suite { continue }
+            count += 1
+            ms += r.ms
+            let inside = ""
+            match r.status {
+                "skipped" => {
+                    skipped += 1
+                    inside.push("      <skipped/>\n")
+                },
+                "failed" => {
+                    failed += 1
+                    let first = r.error.lines().get_cloned(0) ?? ""
+                    inside.push("      <failure message=\"${escaped(first)}\">${escaped(r.error)}</failure>\n")
+                },
+                _ => {},
+            }
+            let notes: Vec<str> = []
+            if r.status == "flaky" { notes.push("passed on retry ${r.retries}, before that: ${r.error}") }
+            for file in [r.screenshot.clone(), r.video.clone()] { if !file.is_empty() { notes.push("[[ATTACHMENT|$file]]") } }
+            if !r.trace.is_empty() { notes.push("recording: ${r.trace}") }
+            if !notes.is_empty() { inside.push("      <system-out>${escaped(std.text.join(notes, "\n"))}</system-out>\n") }
+            let head = "    <testcase classname=\"${escaped(suite)}\" name=\"${escaped(r.title)}\" time=\"${in_seconds(r.ms)}\""
+            cases.push(if inside.is_empty() { "$head/>\n" } else { "$head>\n$inside    </testcase>\n" })
+        }
+        all_failed += failed
+        all_ms += ms
+        body.push("  <testsuite name=\"${escaped(suite)}\" tests=\"$count\" failures=\"$failed\" skipped=\"$skipped\" errors=\"0\" time=\"${in_seconds(ms)}\">\n$cases  </testsuite>\n")
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"${results.len()}\" failures=\"$all_failed\" time=\"${in_seconds(all_ms)}\">\n$body</testsuites>\n"
+}

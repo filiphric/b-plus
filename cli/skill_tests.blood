@@ -90,13 +90,15 @@ test "the agent skill shows only commands that parse, and every command" {
 test "the agent skill lists every method of a test's page" {
     provide { std.sys.Host } {
         let guide = std.sys.Fs.read_text(repo_file("skills/b-plus/references/testing.md"))?
-        for file in ["e2e/page.blood", "e2e/expect.blood"] {
-            for line in std.sys.Fs.read_text(repo_file(file))?.lines() {
+        for file in ["page", "expect", "network", "har", "request", "tabs", "state", "emulation", "clock", "visual", "sockets"] {
+            for line in std.sys.Fs.read_text(repo_file("e2e/${file}.blood"))?.lines() {
                 if !line.starts_with("pub fn Page.") { continue }
                 let declared = std.text.replace(line, "pub fn Page.", "")
                 let name: str = ""
                 name.push(declared.split("(")[0])
-                if !guide.contains("`$name(") { std.test.fail_msg("testing.md does not list page.$name") }
+                // Methods that only take a block are shown with it.
+                let shown = guide.contains("`$name(") || guide.contains("`$name {") || guide.contains("`page.$name {")
+                if !shown { std.test.fail_msg("testing.md does not list page.$name") }
             }
         }
     }

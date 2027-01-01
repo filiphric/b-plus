@@ -1,0 +1,108 @@
+namespace bplus
+
+// The other way around from locators.blood: from an element to text that finds
+// it, as a person would write it.
+
+/// JavaScript that defines `cssFor`, the shortest CSS that finds an element in
+/// its document or shadow root.
+pub fn css_finder() -> str {
+    r#"
+  const cssFor = el => {
+    const root = el.getRootNode();
+    const unique = s => root.querySelectorAll(s).length === 1 && root.querySelector(s) === el;
+    const quote = v => "'" + v.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\a ') + "'";
+    for (const attr of ['data-testid', 'data-test-id', 'data-test', 'data-cy']) {
+      const v = el.getAttribute(attr);
+      if (v && unique('[' + attr + '=' + quote(v) + ']')) return '[' + attr + '=' + quote(v) + ']';
+    }
+    if (el.id && unique('#' + CSS.escape(el.id))) return '#' + CSS.escape(el.id);
+    const tag = CSS.escape(el.localName);
+    for (const attr of ['name', 'aria-label', 'placeholder', 'alt', 'title', 'type', 'href']) {
+      const v = el.getAttribute(attr);
+      if (v && v.length < 80 && unique(tag + '[' + attr + '=' + quote(v) + ']')) return tag + '[' + attr + '=' + quote(v) + ']';
+    }
+    if (unique(tag)) return tag;
+    const parts = [];
+    for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+      if (n !== el && n.id && root.querySelectorAll('#' + CSS.escape(n.id)).length === 1) {
+        parts.unshift('#' + CSS.escape(n.id));
+        break;
+      }
+      let part = CSS.escape(n.localName);
+      const siblings = n.parentElement ? [...n.parentElement.children].filter(c => c.localName === n.localName) : [];
+      if (siblings.length > 1) part += ':nth-of-type(' + (siblings.indexOf(n) + 1) + ')';
+      parts.unshift(part);
+      if (unique(parts.join(' > '))) break;
+    }
+    return parts.join(' > ');
+  };
+"#
+}
+
+/// A JavaScript function from an element to the target a test should use: a
+/// test id, then what people and screen readers know it by, then CSS. Each is
+/// tried with the locators themselves and must find this element alone.
+pub fn naming_function() -> str {
+    let helpers = aria_helpers()
+    let library = locator_library()
+    let finder = css_finder()
+    let choose = r#"
+  const quote = s => "'" + s.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n') + "'";
+  const finds = l => { try { const all = resolved(l); return all.length === 1 && all[0] === el; } catch { return false; } };
+  const short = s => s && s.length <= 80;
+  const role = roleOf(el), name = norm(nameOf(el) || ''), own = norm(el.textContent || '');
+  const named = role && !['generic', 'presentation', 'none'].includes(role);
+  // Code and locator next to each other, so what is printed is what was tried.
+  const ways = (from, code) => {
+    const out = [];
+    const both = (method, text, more = {}) => {
+      for (const exact of [false, true]) {
+        const o = exact ? {...more, exact} : more;
+        const keys = Object.keys(o).map(k => k + ': ' + (typeof o[k] === 'string' ? quote(o[k]) : o[k]));
+        const args = quote(text) + (keys.length ? ', { ' + keys.join(', ') + ' }' : '');
+        out.push([code + method + '(' + args + ')', from[method](text, keys.length ? o : undefined)]);
+      }
+    };
+    const attr = a => el.getAttribute(a) || '';
+    if (attr('data-testid')) out.push([code + 'getByTestId(' + quote(attr('data-testid')) + ')', from.getByTestId(attr('data-testid'))]);
+    if (named && short(name)) both('getByRole', role, {name});
+    for (const label of ['INPUT', 'TEXTAREA', 'SELECT'].includes(tagOf(el)) ? labelTexts(el) : []) if (short(norm(label))) both('getByLabel', norm(label));
+    if (short(attr('placeholder'))) both('getByPlaceholder', attr('placeholder'));
+    if (short(attr('alt'))) both('getByAltText', attr('alt'));
+    if (short(attr('title'))) both('getByTitle', attr('title'));
+    if (short(own)) both('getByText', own);
+    return out;
+  };
+  const all = ways(page, '');
+  for (const [code, l] of all) if (finds(l)) return code;
+  // One of several alike: say which row or item it is in.
+  const box = closestAcross(el.parentElement || el, 'li,tr,article,[role=listitem],[role=row],[role=option]');
+  if (box && box !== el) {
+    const kind = roleOf(box);
+    const texts = [];
+    const walk = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode() && texts.length < 8) {
+      const t = norm(walk.currentNode.data);
+      if (t && t.length <= 40 && !el.contains(walk.currentNode)) texts.push(t);
+    }
+    for (const hasText of kind ? texts : []) {
+      const scope = page.getByRole(kind).filter({hasText});
+      const code = 'getByRole(' + quote(kind) + ').filter({ hasText: ' + quote(hasText) + ' }).';
+      for (const [inner, l] of ways(scope, code)) if (finds(l)) return inner;
+    }
+  }
+  const root = el.getRootNode();
+  const css = cssFor(el);
+  if (/^[#[]/.test(css) && finds(page.locator(css))) return css;
+  for (const [code, l] of all.slice(0, 1)) {
+    try {
+      const at = resolved(l).indexOf(el);
+      if (at >= 0) return code + '.nth(' + at + ')';
+    } catch {}
+  }
+  // CSS cannot cross into a shadow root, a locator in a locator can.
+  return root.host ? 'locator(' + quote(name_(root.host)) + ').locator(' + quote(css) + ')' : css;
+"#
+    // The inner function keeps its names apart from the library's.
+    "function name_(el) {\n$helpers\n$library\n$finder\n  return (() => {\n$choose\n  })();\n}"
+}

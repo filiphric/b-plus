@@ -1,0 +1,70 @@
+namespace e2e
+
+// Cookies and storage of a test.
+
+pub fn Page.cookies(mut p: Page) -> Vec<bplus.Cookie> needs { Test } fails { bplus.Error } { p.bidi.cookies(p.user)? }
+
+/// Set a cookie. Without a domain it goes to the open page's host, or to the
+/// host of base_url.
+pub fn Page.set_cookie(mut p: Page, name: str, value: str, domain: str = "") needs { Test } fails { bplus.Error } {
+    let host = if domain.is_empty() { host_of(p.origin()?) } else { domain.clone() }
+    p.bidi.set_cookie(bplus.Cookie { name: name.clone(), value: value.clone(), domain: host }, p.user)?
+}
+
+/// Delete the cookie with this name, or all cookies.
+pub fn Page.clear_cookies(mut p: Page, name: str = "") needs { Test } fails { bplus.Error } {
+    p.bidi.delete_cookies(name, p.user)?
+}
+
+/// Write the cookies, and the localStorage of the open pages, to a file that
+/// `load_state`, `storage_state` in b-plus.toml and Playwright read.
+pub fn Page.save_state(mut p: Page, path: str) needs { Test } fails { bplus.Error } {
+    let current = p.bidi.context()?
+    let origins: Vec<bplus.Origin> = []
+    for tab in p.tabs()? {
+        p.bidi.select(tab)
+        let found = p.bidi.local_storage() ?? continue
+        let .Some(o) = found else { continue }
+        if !origins.any({ known => known.origin == o.origin }) { origins.push(o) }
+    }
+    p.bidi.select(current)
+    let text = bplus.state_json(bplus.State { cookies: p.cookies()?, origins })
+    save_bytes("save_state", path, std.bytes.of_str(text))?
+}
+
+/// Put the cookies and localStorage of a state file in place. Open the page
+/// after this.
+pub fn Page.load_state(mut p: Page, path: str) needs { Test } fails { bplus.Error } {
+    let text = std.sys.Fs.read_text(path) ?? fail bplus.Error { message: "load_state: cannot read $path" }
+    let state = try { bplus.parse_state(text)? } catch {
+        std.json.Bad { .. } => fail bplus.Error { message: "load_state: $path is not a storage state file" },
+    }
+    for cookie in state.cookies { p.bidi.set_cookie(cookie, p.user)? }
+    if state.origins.is_empty() { return }
+    let current = p.bidi.context()?
+    let helper = p.create_tab()?
+    p.bidi.select(helper)
+    let outcome = try { for origin in state.origins { p.bidi.visit_origin(origin)? } }
+    let _ = p.bidi.command("browsingContext.close", "{\"context\":${std.json.encode(helper)}}") ?? ""
+    p.bidi.select(current)
+    let _ = p.bidi.command("browsingContext.activate", "{\"context\":${std.json.encode(current)}}")?
+    outcome?
+}
+
+/// The origin of the open page, such as "http://localhost:3000", or of
+/// base_url while a blank page is open.
+pub fn Page.origin(mut p: Page) -> str needs { Test } fails { bplus.Error } {
+    // Settings apply before the test has a tab.
+    let origin = p.bidi.evaluate_string("location.origin") ?? ""
+    if origin.starts_with("http") { return origin }
+    if p.base_url.is_empty() { fail bplus.Error { message: "open a page first, or set base_url in b-plus.toml" } }
+    origin_of(p.base_url)
+}
+
+/// "localhost" of "http://localhost:3000".
+priv fn host_of(origin: str) -> str {
+    let parts = origin.split("//")
+    let rest = if parts.len() > 1 { parts[1].clone() } else { origin.clone() }
+    if rest.starts_with("[") { return "${rest.split("]")[0]}]" }
+    rest.split(":")[0].clone()
+}

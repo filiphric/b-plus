@@ -120,7 +120,8 @@ priv fn click_origin(mut c: Client, origin: str, x: u64, y: u64)
 priv fn key_actions(text: str, enter: bool) -> str {
     let actions: Vec<str> = []
     for cp in text.chars() {
-        let key = std.json.encode(std.text.from_scalar(cp))
+        // A line break is the Enter key. Chrome ignores the character.
+        let key = if cp == '\n' { r#""\uE007""# } else { std.json.encode(std.text.from_scalar(cp)) }
         actions.push("""
         {"type":"keyDown","value":$key},{"type":"keyUp","value":$key}
         """)

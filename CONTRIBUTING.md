@@ -8,6 +8,7 @@
 | `trace/`, `recorder/` | the recording format, and recording a run |
 | `viewer/` | the test runner window, `b-plus-ui` |
 | `skills/` | the agent skill, shipped with every install |
+| `acceptance/` | tests of b-plus written with b-plus, run in real browsers |
 | `demo/` | tests of a workshop app, for working on the window |
 | `scripts/`, `install.sh` | packaging and installation |
 
@@ -32,6 +33,23 @@ separate project.
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the archives,
 makes a GitHub release and, when the repository has an `NPM_TOKEN` secret, publishes
 the npm package. Until there is a release, the curl line builds from the main branch.
+
+## Tests in real browsers
+
+`npm test` runs without a browser. `acceptance/` is a b-plus project that uses every
+locator, action, assertion, network and emulation method on a small site:
+
+```bash
+npm run build
+cd acceptance
+../bin/b-plus test
+../bin/b-plus test --browser=firefox                            # the installed Firefox
+BPLUS_FIREFOX=/path/to/firefox ../bin/b-plus test --browser=firefox
+```
+
+Run both after a change to `bplus/` or `e2e/`, and add a test there for a new method. A
+test that one browser cannot do says so with `page.browser()`. The site is served by
+Python on port 4179.
 
 ## The window with demo tests
 

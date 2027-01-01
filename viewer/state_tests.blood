@@ -267,3 +267,11 @@ test "escape takes back one thing at a time" {
     send(mut s, .Unpin)
     assert (s.pinned, s.case()) == (.None, .Some(0))
 }
+
+test "a step is drawn at the size its page had" {
+    let s = demo()
+    assert page_size(s, s.scene()) == (1280, 720)
+    let phone = trace.Snapshot { file: "9.jpg", width: 393, height: 852 }
+    assert page_size(s, .Some(Scene { shot: phone, command: .None, before: false, sides: false })) == (393, 852)
+    assert page_size(s, .None) == (s.run.width, s.run.height)
+}

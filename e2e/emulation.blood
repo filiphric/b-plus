@@ -1,0 +1,140 @@
+namespace e2e
+
+// What the browser tells the page about the device, the place and the time.
+// Each of these covers every tab of the test and lasts until the test ends.
+
+/// Send an emulation command for all tabs of the test.
+priv fn Page.emulation(mut p: Page, method: str, fields: str) needs { Test } fails { bplus.Error } {
+    let _ = p.bidi.command("emulation.$method", "{$fields,\"userContexts\":[${std.json.encode(p.user)}]}")?
+}
+
+/// Size, pixel ratio, touch and user agent of a phone or tablet, such as
+/// "iPhone 15" or "Pixel 8". The page is still drawn by this browser's engine.
+/// Firefox has no touch emulation.
+pub fn Page.emulate(mut p: Page, device: str) needs { Test } fails { bplus.Error } {
+    let d = try { bplus.device(device)? } catch { bplus.Error { message } => fail bplus.Error { message: "emulate: $message" } }
+    p.options.scale_percent = d.scale_percent
+    p.set_user_agent(d.user_agent)?
+    if p.options.browser != "firefox" { p.set_touch(true)? }
+    p.set_viewport(d.width, d.height)?
+}
+
+/// Where the page is, in degrees. Also lets the open page's origin, or that of
+/// base_url, ask for it.
+pub fn Page.set_geolocation(mut p: Page, latitude: f64, longitude: f64, accuracy: f64 = 10.0) needs { Test } fails { bplus.Error } {
+    p.emulation("setGeolocationOverride", "\"coordinates\":{\"latitude\":$latitude,\"longitude\":$longitude,\"accuracy\":$accuracy}")?
+    p.permit("geolocation", "granted")?
+}
+
+/// Grant a permission such as "geolocation", "notifications", "camera" or
+/// "clipboard-read" to the open page's origin, or to base_url before a page is
+/// open. Browsers know different names.
+pub fn Page.grant_permission(mut p: Page, name: str) needs { Test } fails { bplus.Error } { p.permit(name, "granted")? }
+
+pub fn Page.deny_permission(mut p: Page, name: str) needs { Test } fails { bplus.Error } { p.permit(name, "denied")? }
+
+priv fn Page.permit(mut p: Page, name: str, state: str) needs { Test } fails { bplus.Error } {
+    let origin = p.origin()?
+    let _ = p.bidi.command("permissions.setPermission",
+        "{\"descriptor\":{\"name\":${std.json.encode(name)}},\"state\":\"$state\",\"origin\":${std.json.encode(origin)},\"userContext\":${std.json.encode(p.user)}}")?
+}
+
+/// The language of the page, such as "sk-SK": navigator.language, dates and
+/// numbers. Use `set_extra_headers` for what the server sees.
+pub fn Page.set_locale(mut p: Page, locale: str) needs { Test } fails { bplus.Error } {
+    p.emulation("setLocaleOverride", "\"locale\":${std.json.encode(locale)}")?
+}
+
+/// A time zone such as "Europe/Bratislava".
+pub fn Page.set_timezone(mut p: Page, timezone: str) needs { Test } fails { bplus.Error } {
+    p.emulation("setTimezoneOverride", "\"timezone\":${std.json.encode(timezone)}")?
+}
+
+pub fn Page.set_user_agent(mut p: Page, agent: str) needs { Test } fails { bplus.Error } {
+    p.emulation("setUserAgentOverride", "\"userAgent\":${std.json.encode(agent)}")?
+}
+
+/// "dark" or "light".
+pub fn Page.set_color_scheme(mut p: Page, scheme: str) needs { Test } fails { bplus.Error } {
+    p.set_media("prefers-color-scheme", scheme)?
+}
+
+/// A CSS media feature, such as "prefers-reduced-motion" with "reduce". An
+/// empty value takes it back. Firefox only knows "prefers-color-scheme".
+pub fn Page.set_media(mut p: Page, feature: str, value: str) needs { Test } fails { bplus.Error } {
+    if p.options.browser == "firefox" && feature != "prefers-color-scheme" {
+        fail bplus.Error { message: "set_media $feature: Firefox can only emulate prefers-color-scheme" }
+    }
+    p.options.media.retain { m => m.0 != feature }
+    if !value.is_empty() { p.options.media.push((feature.clone(), value.clone())) }
+    let fields: Vec<str> = []
+    for m in p.options.media { fields.push("${std.json.encode(m.0)}:${std.json.encode(m.1)}") }
+    let features = if fields.is_empty() { "null" } else { "{${std.text.join(fields, ",")}}" }
+    p.emulation("setMediaFeaturesOverride", "\"features\":$features")?
+}
+
+/// Cut the page off from the network, or connect it again.
+pub fn Page.set_offline(mut p: Page, offline: bool = true) needs { Test } fails { bplus.Error } {
+    let conditions = if offline { "{\"type\":\"offline\"}" } else { "null" }
+    p.emulation("setNetworkConditions", "\"networkConditions\":$conditions")?
+}
+
+/// Headers added to every request of the test.
+pub fn Page.set_extra_headers(mut p: Page, headers: Vec<(str, str)>) needs { Test } fails { bplus.Error } {
+    let items: Vec<str> = []
+    for h in headers { items.push("{\"name\":${std.json.encode(h.0)},\"value\":{\"type\":\"string\",\"value\":${std.json.encode(h.1)}}}") }
+    let _ = p.bidi.command("network.setExtraHeaders", "{\"headers\":[${std.text.join(items, ",")}],\"userContexts\":[${std.json.encode(p.user)}]}")?
+}
+
+/// Whether the page sees a touch screen. Chrome only.
+pub fn Page.set_touch(mut p: Page, touch: bool = true) needs { Test } fails { bplus.Error } {
+    if p.options.browser == "firefox" { fail bplus.Error { message: "set_touch: Firefox cannot emulate a touch screen" } }
+    p.emulation("setTouchOverride", "\"maxTouchPoints\":${if touch { "5" } else { "null" }}")?
+}
+
+/// Whether pages run their own JavaScript. Chrome only. Takes effect with the
+/// next page.
+pub fn Page.set_javascript(mut p: Page, enabled: bool) needs { Test } fails { bplus.Error } {
+    if p.options.browser == "firefox" { fail bplus.Error { message: "set_javascript: Firefox cannot turn JavaScript off" } }
+    p.emulation("setScriptingEnabled", "\"enabled\":${if enabled { "null" } else { "false" }}")?
+}
+
+/// Everything b-plus.toml says about the device, before the test's first tab.
+fn Page.apply_settings(mut p: Page) needs { Test } fails { bplus.Error } {
+    let chosen = p.options.emulate.clone()
+    for setting in chosen {
+        let value = setting.1.clone()
+        match setting.0 {
+            "user_agent" => p.set_user_agent(value)?,
+            "locale" => p.set_locale(value)?,
+            "timezone" => p.set_timezone(value)?,
+            "color_scheme" => p.set_color_scheme(value)?,
+            "touch" => if value == "true" && p.options.browser != "firefox" { p.set_touch(true)? },
+            "offline" => if value == "true" { p.set_offline(true)? },
+            "javascript" => if value == "false" { p.set_javascript(false)? },
+            "geolocation" => {
+                let (latitude, longitude) = place(value)?
+                p.set_geolocation(latitude, longitude)?
+            },
+            "permission" => p.grant_permission(value)?,
+            "header" => {},
+            other => fail bplus.Error { message: "unknown setting $other" },
+        }
+    }
+    let headers: Vec<(str, str)> = []
+    for setting in chosen {
+        if setting.0 != "header" { continue }
+        let parts = std.text.splitn(setting.1, ":", 2)
+        if parts.len() == 2 { headers.push((parts[0].trim().clone(), parts[1].trim().clone())) }
+    }
+    if !headers.is_empty() { p.set_extra_headers(headers)? }
+}
+
+/// "48.15, 17.11" as numbers.
+priv fn place(text: str) -> (f64, f64) fails { bplus.Error } {
+    let parts = text.split(",")
+    if parts.len() != 2 { fail bplus.Error { message: "geolocation takes \"latitude, longitude\", not \"$text\"" } }
+    let latitude = std.num.parse_f64(parts[0].trim()) ?? fail bplus.Error { message: "geolocation: ${parts[0]} is not a number" }
+    let longitude = std.num.parse_f64(parts[1].trim()) ?? fail bplus.Error { message: "geolocation: ${parts[1]} is not a number" }
+    (latitude, longitude)
+}

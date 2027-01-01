@@ -1,0 +1,87 @@
+namespace tests
+
+priv const SHOP: str = r#"
+<ul>
+  <li class="item"><h3>Milk</h3><button>Add</button></li>
+  <li class="item"><h3>Bread</h3><button>Add</button><span class="sale">Sale</span></li>
+  <li class="item" style="display:none"><h3>Butter</h3><button>Add</button></li>
+</ul>
+<p id="log"></p>
+<my-card></my-card>
+<script>
+  for (const b of document.querySelectorAll('button'))
+    b.onclick = () => log.textContent = b.parentNode.querySelector('h3').textContent;
+  customElements.define('my-card', class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({mode: 'open'}).innerHTML = '<button id="inside">Inside</button><slot></slot>';
+      this.shadowRoot.querySelector('button').onclick = () => log.textContent = 'shadow';
+    }
+  });
+</script>"#
+
+pub fn locators(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("filter by text, and by text that is not there") { page => try {
+        page.set_content(SHOP)?
+        page.expect_count("locator('.item').filter({ hasText: 'Bread' })", 1)?
+        page.expect_count("locator('.item').filter({ hasNotText: 'Bread' })", 2)?
+        page.expect_text("locator('.item').filter({ hasNotText: /^(Milk|Butter)/ }).locator('h3')", "Bread")?
+    } }
+
+    t.test("filter by an element inside, and by its absence") { page => try {
+        page.set_content(SHOP)?
+        page.click("locator('.item').filter({ has: page.locator('.sale') }).getByRole('button')")?
+        page.expect_text("#log", "Bread")?
+        page.expect_count("locator('.item').filter({ hasNot: page.locator('.sale') })", 2)?
+        page.expect_count("page.locator('.item').filter({ has: locator('.sale') })", 1)?
+        page.click("locator('.item').filter({ has: page.getByRole('heading', { name: 'Milk' }) }).getByRole('button')")?
+        page.expect_text("#log", "Milk")?
+    } }
+
+    t.test("filter by visibility") { page => try {
+        page.set_content(SHOP)?
+        page.expect_count("locator('.item').filter({ visible: true })", 2)?
+        page.expect_count("locator('.item').filter({ visible: false })", 1)?
+    } }
+
+    t.test("options on locator") { page => try {
+        page.set_content(SHOP)?
+        page.expect_count("locator('.item', { hasText: 'Milk' })", 1)?
+        page.expect_count("locator('.item', { has: page.locator('.sale') })", 1)?
+    } }
+
+    t.test("and, or") { page => try {
+        page.set_content(SHOP)?
+        page.expect_count("getByRole('button').and(page.locator('#inside'))", 1)?
+        page.expect_count("locator('h3').or(page.locator('.sale'))", 4)?
+    } }
+
+    t.test("an unknown option is an error") { page => try {
+        page.set_content(SHOP)?
+        refused(try { page.click("locator('.item').filter({ hasTxt: 'Milk' })")? }, "hasTxt")?
+        refused(try { page.click("getByRole('button', { nme: 'Add' })")? }, "nme")?
+        refused(try { page.expect_count("locator('.item').filter({ hasTxt: 'Milk' })", 1)? }, "hasTxt")?
+        refused(try { page.expect_visible("li:nope(1)")? }, "li:nope(1)")?
+    } }
+
+    t.test("elements in open shadow roots") { page => try {
+        page.set_content(SHOP)?
+        page.click("#inside")?
+        page.expect_text("#log", "shadow")?
+        page.click("getByRole('button', { name: 'Inside' })")?
+        page.expect_visible("locator('my-card').locator('#inside')")?
+    } }
+
+    t.test("first, last and nth") { page => try {
+        page.set_content(SHOP)?
+        page.expect_text("locator('.item').first().locator('h3')", "Milk")?
+        page.expect_text("locator('.item').nth(1).locator('h3')", "Bread")?
+        page.expect_text("locator('.item').last().locator('h3')", "Butter")?
+    } }
+
+    t.test("a target that matches twice is an error") { page => try {
+        page.set_content(SHOP)?
+        page.set_action_timeout(300)
+        refused(try { page.click("h3")? }, "multiple elements")?
+    } }
+}

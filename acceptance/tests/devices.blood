@@ -1,0 +1,82 @@
+namespace tests
+
+pub fn devices(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("locale and timezone") { page => try {
+        page.set_locale("de-DE")?
+        page.set_timezone("Asia/Tokyo")?
+        page.goto("/index.html")?
+        page.expect_js("navigator.language", "de-DE")?
+        page.expect_js("(1234.5).toLocaleString()", "1.234,5")?
+        page.expect_js("Intl.DateTimeFormat().resolvedOptions().timeZone", "Asia/Tokyo")?
+        page.expect_js("String(new Date(0).getHours())", "9")?
+    } }
+
+    t.test("location, with its permission") { page => try {
+        page.goto("/index.html")?
+        page.set_geolocation(48.15, -17.11)?
+        run(mut page, "navigator.geolocation.getCurrentPosition(p => document.title = [p.coords.latitude, p.coords.longitude], e => document.title = e.message)")?
+        page.expect_title("48.15,-17.11")?
+    } }
+
+    t.test("permissions") { page => try {
+        page.goto("/index.html")?
+        page.deny_permission("notifications")?
+        page.expect_js("navigator.permissions.query({name: 'notifications'}).then(p => p.state)", "denied")?
+        page.grant_permission("notifications")?
+        page.expect_js("navigator.permissions.query({name: 'notifications'}).then(p => p.state)", "granted")?
+    } }
+
+    t.test("user agent, extra headers and offline") { page => try {
+        page.set_user_agent("b-plus/1")?
+        page.set_extra_headers([("x-team", "blue")])?
+        page.hold_requests("**/index.html")?
+        run(mut page, "location.href = '${page.origin()?}/index.html'")?
+        let held = page.held_request("**/index.html")?
+        e2e.equal(held.request.header("X-Team"), "blue")?
+        page.reply(held, .Continue(bplus.Change {}))?
+        page.expect_title("Home")?
+        page.expect_js("navigator.userAgent", "b-plus/1")?
+        page.set_offline()?
+        page.expect_js("fetch('/hello.txt').then(() => 'online', () => 'offline')", "offline")?
+        page.set_offline(false)?
+        page.expect_js("fetch('/hello.txt').then(() => 'online', () => 'offline')", "online")?
+    } }
+
+    t.test("a phone") { page => try {
+        page.emulate("iPhone 15")?
+        page.goto("/index.html")?
+        page.expect_js("innerWidth + ' ' + devicePixelRatio", "393 3")?
+        page.expect_js("/iPhone/.test(navigator.userAgent)", "true")?
+        refused(try { page.emulate("Nokia 3310")? }, "Nokia 3310")?
+    } }
+
+    t.test("dark colours") { page => try {
+        page.set_color_scheme("dark")?
+        page.goto("/index.html")?
+        page.expect_js("matchMedia('(prefers-color-scheme: dark)').matches", "true")?
+        page.set_color_scheme("light")?
+        page.expect_js("matchMedia('(prefers-color-scheme: dark)').matches", "false")?
+    } }
+
+    t.test("the clock") { page => try {
+        page.install_clock("2030-01-02T03:04:05Z")?
+        page.goto("/index.html")?
+        page.expect_js("new Date().toISOString()", "2030-01-02T03:04:05.000Z")?
+        run(mut page, "globalThis.n = 0; setInterval(() => n++, 1000); setTimeout(() => document.title = 'Later', 60000)")?
+        page.advance_clock(59_000)?
+        page.expect_js("n", "59")?
+        page.expect_title("Home")?
+        page.advance_clock(1_000)?
+        page.expect_title("Later")?
+        page.expect_js("new Date().toISOString()", "2030-01-02T03:05:05.000Z")?
+    } }
+
+    t.test("a fixed time") { page => try {
+        page.set_fixed_time("2031-05-06T07:08:09Z")?
+        page.goto("/index.html")?
+        page.expect_js("new Date().getFullYear() + ' ' + Date.now()", "2031 1935817689000")?
+        run(mut page, "setTimeout(() => document.title = 'Ticked', 50)")?
+        page.expect_title("Ticked")?
+        refused(try { page.set_fixed_time("soon")? }, "is not a date")?
+    } }
+}

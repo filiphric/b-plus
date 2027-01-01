@@ -25,6 +25,7 @@ priv fn event_names() -> Vec<str> {
         "browsingContext.contextCreated",
         "browsingContext.contextDestroyed",
         "browsingContext.navigationStarted",
+        "browsingContext.navigationCommitted",
         "browsingContext.load",
         "browsingContext.navigationFailed",
         "browsingContext.navigationAborted",
@@ -37,7 +38,7 @@ priv fn event_names() -> Vec<str> {
 }
 
 /// Run a command the browser may not implement, reporting whether it did.
-priv fn supported(mut page: bplus.Client, method: str, params: str) -> bool needs { Driving } {
+fn supported(mut page: bplus.Client, method: str, params: str) -> bool needs { Driving } {
     try {
         let _ = page.command(method, params)?
         true
@@ -210,7 +211,7 @@ priv fn open_report(mut page: bplus.Client, mut s: Session, inv: Invocation, pid
     Response { code, out: r.render(inv) }
 }
 
-priv fn end_session(move page: bplus.Client, move browser: Browser) needs { Driving, std.sys.Fs, std.sys.Process } {
+fn end_session(move page: bplus.Client, move browser: Browser) needs { Driving, std.sys.Fs, std.sys.Process } {
     let client = move page
     // Firefox has no driver process to ask, so ask it directly.
     if browser.name == "firefox" { let _ = supported(mut client, "browser.close", "{}") }
