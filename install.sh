@@ -11,7 +11,7 @@
 #   B_PLUS_NO_MODIFY_PATH  set to 1 to leave shell startup files alone
 set -eu
 
-BLOOD_RELEASE=0.0.25
+BLOOD_RELEASE=0.0.30
 REPO=${B_PLUS_REPO:-filiphric/b-plus}
 GITHUB=${B_PLUS_GITHUB:-https://github.com}
 

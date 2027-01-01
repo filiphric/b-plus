@@ -22,7 +22,7 @@ The same package includes the native test runner window, for Apple silicon
 Macs and Linux. Open it with **`npx bp test --ui`**. For Windows, see
 [Standalone installation](#standalone-installation).
 
-The npm launcher installs Blood 0.0.25 if missing when you first run
+The npm launcher installs Blood 0.0.30 if missing when you first run
 `init` or `test`. The first test run downloads Chrome and ChromeDriver.
 You'll need git and clang. Run `npx bp doctor` to check your setup.
 

@@ -2,7 +2,7 @@ namespace bplus
 
 /// Select the first top-level context in a dedicated session.
 pub fn Client.select_first(mut c: Client)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let raw = c.command("browsingContext.getTree", r#"{"maxDepth":0}"#)?
     let id = try {
@@ -32,7 +32,7 @@ pub fn Client.select(mut c: Client, context: str) {
 }
 
 pub fn Client.navigate(mut c: Client, url: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let dest = std.json.encode(url)
@@ -42,7 +42,7 @@ pub fn Client.navigate(mut c: Client, url: str)
 }
 
 pub fn Client.reload(mut c: Client)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let _ = c.command("browsingContext.reload", """
@@ -62,7 +62,7 @@ priv fn node_id(raw: str, css: str) -> Option<str> fails { Error, std.json.Bad }
 
 /// Resolve a unique CSS match. A match indicates presence only.
 pub fn Client.locate(mut c: Client, css: str, timeout_ms: u64 = 5000) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let sel = std.json.encode(css)
@@ -86,7 +86,7 @@ pub fn Client.locate(mut c: Client, css: str, timeout_ms: u64 = 5000) -> str
 
 /// Low-level pointer command for a previously resolved node. No checks.
 pub fn Client.click_node(mut c: Client, shared_id: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     let id = std.json.encode(shared_id)
     let origin = """
@@ -96,7 +96,7 @@ pub fn Client.click_node(mut c: Client, shared_id: str)
 }
 
 priv fn click_origin(mut c: Client, origin: str, x: u64, y: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let pointer = """
@@ -134,14 +134,14 @@ priv fn key_actions(text: str, enter: bool) -> str {
 
 /// Send paired key events to the focused element in one BiDi command.
 pub fn Client.keys(mut c: Client, text: str, enter: bool = false)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     send_keys(mut c, key_actions(text, enter))?
 }
 
 /// Hold one WebDriver modifier while sending a key, releasing both in order.
 pub fn Client.chord(mut c: Client, modifier: str, key: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     let mod_key = std.json.encode(modifier)
     let pair = key_actions(key, false)
@@ -152,7 +152,7 @@ pub fn Client.chord(mut c: Client, modifier: str, key: str)
 }
 
 priv fn send_keys(mut c: Client, actions: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     if !c.safari_session.is_empty() {
@@ -168,7 +168,7 @@ priv fn send_keys(mut c: Client, actions: str)
 }
 
 pub fn Client.evaluate_string(mut c: Client, expression: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let expr = std.json.encode(expression)
@@ -190,7 +190,7 @@ pub fn Client.evaluate_string(mut c: Client, expression: str) -> str
 }
 
 pub fn Client.poll_string(mut c: Client, expression: str, expected: str, timeout_ms: u64 = 5000)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let start = std.sys.Clock.now()
     loop {
@@ -264,7 +264,7 @@ pub fn wait_atom() -> str {
 }
 
 pub fn Client.expect_string(mut c: Client, expression: str, expected: str, timeout_ms: u64 = 5000)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let want = std.json.encode(expected)
     let atom = wait_atom()
@@ -273,7 +273,7 @@ pub fn Client.expect_string(mut c: Client, expression: str, expected: str, timeo
 }
 
 pub fn Client.wait_present(mut c: Client, css: str, timeout_ms: u64 = 5000)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let sel = std.json.encode(css)
     c.expect_string("String(document.querySelectorAll($sel).length)", "1", timeout_ms)?

@@ -795,7 +795,7 @@ pub fn ui_build(root: str) -> u8
 /// `ui_script` for Windows, which has no `sh`: compile the tests, then run them.
 /// They are in a job of this process, so they end when the window ends it.
 pub fn ui_run(root: str, args: Vec<str>) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls } {
     // Windows locks a program that runs, and the next run may be compiling the
     // tests already, so this does not start them.
     if args.len() > 1 && args[args.len() - 2] == "--quit" { return if recorder.quit(args[args.len() - 1]) { 0 } else { 1 } }

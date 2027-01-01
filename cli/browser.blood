@@ -248,7 +248,7 @@ fn tail(text: str) -> str {
 }
 
 priv fn webdriver(method: str, url: str, body: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Failure } {
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.LiteralLookup, http.ClientFetch(config) } {
@@ -315,7 +315,7 @@ pub fn chrome_args(width: u64, height: u64, headed: bool) -> Vec<str> needs { st
 }
 
 priv fn launch_chrome(config: Config, profile: str, temporary: bool) -> Browser
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Failure } {
     let (driver, found) = browser_binaries()?
     if driver.is_empty() { fail Failure { message: not_installed() } }
@@ -417,7 +417,7 @@ priv fn launch_firefox(config: Config, profile: str, temporary: bool) -> Browser
 
 /// Start the configured browser. Temporary profiles are removed on quit.
 pub fn launch(config: Config) -> Browser
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Failure } {
     let temporary = config.profile.is_empty() && !config.persistent
     let profile = if !config.profile.is_empty() {
@@ -437,7 +437,7 @@ pub fn launch(config: Config) -> Browser
 
 /// Close the WebDriver session, stop the process group and clean up.
 pub fn quit(move browser: Browser)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let Browser { name: _, process, pid: _, ws_url: _, session_url, profile, temporary_profile, version: _ } = move browser
     if !session_url.is_empty() {
         let _ = webdriver("DELETE", session_url, "") ?? ""

@@ -36,7 +36,7 @@ pub struct Client {
 
 /// Attach to an existing local WebDriver session. The session owner quits the browser.
 pub fn Client.attach(url: str, safari_session: str = "") -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     if !url.starts_with("ws://127.0.0.1:") {
         fail Error { message: "expected a loopback WebDriver WebSocket URL" }
@@ -61,7 +61,7 @@ pub fn Client.attach(url: str, safari_session: str = "") -> Client
 /// Like attach, but also registers the socket with `poller` under `token`, so an
 /// event loop can wait for browser messages next to its own descriptors.
 pub fn Client.attach_polled(url: str, mut poller: std.sys.Poller, token: u64) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if !url.starts_with("ws://127.0.0.1:") {
         fail Error { message: "expected a loopback WebDriver WebSocket URL" }
@@ -70,7 +70,7 @@ pub fn Client.attach_polled(url: str, mut poller: std.sys.Poller, token: u64) ->
     Client { socket: move socket, sequence: 0, events: [], safari_session: "", ignored: [], routes: [], keeping: [] }
 }
 
-pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     http.WsConn.close(move c.socket, http.WsClose.normal(), 200)
 }
 
@@ -85,7 +85,7 @@ priv const NO_SUBSCRIPTION: str = "this browser is too old for b-plus: it gives 
 /// Subscribe to events and keep them apart from take_events(), which a recorder
 /// empties. With `user_context` only its tabs count. Returns the subscription.
 pub fn Client.keep_events(mut c: Client, names: Vec<str>, user_context: str = "") -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     for name in names { let _ = c.keeping.insert(name.clone()) }
     let scope = if user_context.is_empty() { "" } else { ",\"userContexts\":[${std.json.encode(user_context)}]" }
@@ -177,7 +177,7 @@ priv fn late_reply(mut c: Client, raw: str) -> bool {
 
 /// The next text message, or None once `until` passes.
 priv fn next_message(mut c: Client, until: u64) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     while std.sys.Clock.now() < until {
         let stop = if c.delayed.is_empty() { until } else { std.num.min(until, send_due(mut c)?) }
@@ -197,7 +197,7 @@ priv fn next_message(mut c: Client, until: u64) -> Option<str>
 }
 
 priv fn transmit(mut c: Client, method: str, params: str) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if !valid_params(params) { fail Error { message: "$method: expected one JSON parameter object" } }
     c.sequence += 1
@@ -212,7 +212,7 @@ priv fn transmit(mut c: Client, method: str, params: str) -> u64
 /// Keep an event for take_events(), track dialogs and answer routed requests.
 /// True when the event opened a user prompt.
 priv fn absorb(mut c: Client, move raw: str) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let name = event_method(raw)
     if name == "browsingContext.userPromptOpened" { c.prompt = true }
@@ -227,7 +227,7 @@ priv fn absorb(mut c: Client, move raw: str) -> bool
 
 /// Send a BiDi command with a JSON object as params. Returns the complete success envelope.
 pub fn Client.command(mut c: Client, method: str, params: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     run(mut c, method, params, false)?
 }
@@ -237,7 +237,7 @@ pub fn Client.command(mut c: Client, method: str, params: str) -> str
 /// that waits there, so this gives up when another page comes, if the caller
 /// subscribed to browsingContext.navigationCommitted. Chrome answers by itself.
 fn run(mut c: Client, method: str, params: str, watching: bool) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if c.prompt && waits_on_page(method) {
         fail Error { message: "$method: a user prompt is open" }
@@ -270,7 +270,7 @@ fn run(mut c: Client, method: str, params: str, watching: bool) -> str
 
 /// Send a command without waiting for its reply.
 pub fn Client.post(mut c: Client, method: str, params: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let id = transmit(mut c, method, params)?
     let _ = c.ignored.insert(id)
@@ -280,7 +280,7 @@ pub fn Client.post(mut c: Client, method: str, params: str)
 /// take_events() and routed requests are answered. Returns after `quiet_ms`
 /// without a message, or after `max` messages.
 pub fn Client.pump(mut c: Client, quiet_ms: u64 = 1, max: u64 = 2000) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let count: u64 = 0
     while count < max {
@@ -295,7 +295,7 @@ pub fn Client.pump(mut c: Client, quiet_ms: u64 = 1, max: u64 = 2000) -> u64
 
 /// Subscriptions are session-wide. Collect interleaved events with take_events().
 pub fn Client.subscribe(mut c: Client, names: Vec<str>) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let events = std.json.encode(names)
     let raw = c.command("session.subscribe", "{\"events\":$events}")?
@@ -306,7 +306,7 @@ pub fn Client.subscribe(mut c: Client, names: Vec<str>) -> str
 }
 
 pub fn Client.unsubscribe(mut c: Client, subscription: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if !c.safari_session.is_empty() {
         let _ = c.command("session.unsubscribe", "{\"events\":$subscription}")?

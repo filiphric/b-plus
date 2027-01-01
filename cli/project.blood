@@ -5,7 +5,7 @@ namespace bpcli
 // package in tests/.
 
 /// The Blood release the framework is written for.
-pub const TOOLCHAIN: str = "0.0.25"
+pub const TOOLCHAIN: str = "0.0.30"
 
 pub const CONFIG: str = "b-plus.toml"
 
@@ -276,10 +276,23 @@ pub fn raise_toolchain(root: str) -> Option<str> needs { std.sys.Fs } fails { Fa
     if parts.len() != 2 { return .None }
     let old = (parts[1].split("\"").get_cloned(0) ?? "").clone()
     if !older_release(old, TOOLCHAIN) { return .None }
-    let _ = write_text(path, text.replace("$key$old\"", "$key$TOOLCHAIN\""))?
+    let _ = write_text(path, current_grants(text.replace("$key$old\"", "$key$TOOLCHAIN\"")))?
     // It names packages of the old release. Without it they are locked again.
     std.sys.Fs.remove(std.path.join(root, "package.lock")) ?? ()
     .Some(old)
+}
+
+/// Bring the grants an older b-plus wrote up to date: Blood 0.0.26 wants the
+/// source of the packages a grant goes through, and since 0.0.27 TLS is given
+/// its own capabilities, so http no longer passes the file system on to it.
+pub fn current_grants(workspace: str) -> str {
+    let out = ""
+    for line in workspace.lines() {
+        if line.contains("Grant { via: [\"http\", \"tls\"]") { continue }
+        out.push(line.replace("Grant { via: [\"http\",", "Grant { source: .Blood, via: [\"http\","))
+        out.push("\n")
+    }
+    out
 }
 
 /// What a test project is called in the test runner window and in recordings: its
@@ -479,18 +492,18 @@ pub fn discover(root: str) -> Vec<SuiteFn> needs { std.sys.Fs } fails { Failure 
 
 /// The program that declares every suite to the runner.
 pub fn runner_source(suites: Vec<SuiteFn>) -> str {
-    let out = "namespace runner\n\n// Written by `b-plus test`: every suite function of the tests package.\npub fn main() -> u8 needs { e2e.Test } {\n    e2e.run { t =>\n"
+    let out = "namespace runner\n\n// Written by `b-plus test`: every suite function of the tests package.\npub fn main() -> u8 needs { e2e.Host } {\n    provide { tls.Unaudited } {\n        e2e.run { t =>\n"
     for suite in suites {
-        out.push("        if t.suite(${std.json.encode(suite.name)}) { ${suite.call}(mut t) }\n")
+        out.push("            if t.suite(${std.json.encode(suite.name)}) { ${suite.call}(mut t) }\n")
     }
-    out.push("    }\n}\n")
+    out.push("        }\n    }\n}\n")
     out
 }
 
 priv const PACKAGE_CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
 
 priv fn runner_package() -> str {
-    "Package {\n    name: \"runner\"\n    entry: \"runner.main\"\n    deps: [\n        Dep { name: \"tests\", caps: $PACKAGE_CAPS }\n        Dep { name: \"e2e\", caps: $PACKAGE_CAPS }\n    ]\n}\n"
+    "Package {\n    name: \"runner\"\n    entry: \"runner.main\"\n    deps: [\n        Dep { name: \"tls\", source: .Blood, caps: [.Fs] }\n        Dep { name: \"tests\", caps: $PACKAGE_CAPS }\n        Dep { name: \"e2e\", caps: $PACKAGE_CAPS }\n    ]\n}\n"
 }
 
 /// Bring the generated parts of a project up to date. Returns the number of

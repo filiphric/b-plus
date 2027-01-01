@@ -48,11 +48,10 @@ priv const CONFIG_TEMPLATE: str = r#"# Settings for `b-plus test`. Everything he
 
 priv const WORKSPACE_TEMPLATE: str = r#"Workspace {
     members: ["tests", ".b-plus/lib/*", ".b-plus/runner"]
-    toolchain: "0.0.25"
+    toolchain: "0.0.30"
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 "#

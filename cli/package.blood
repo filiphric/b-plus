@@ -4,6 +4,7 @@ Package {
     entry: "bpcli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "trace" }
         Dep { name: "bplus", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "recorder", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

@@ -26,7 +26,7 @@ npm run package        # assemble dist/npm from the archives in dist/
 ```
 
 The root package is private. Build commands use $BLOOD or an installed
-compiler and fetch Blood 0.0.25 if missing. To test the distributable,
+compiler and fetch Blood 0.0.30 if missing. To test the distributable,
 run `npm pack ./dist/npm` after packaging and install the tarball in a
 separate project.
 
@@ -35,7 +35,7 @@ On Linux, the window needs Clang 19 or newer, some headers and wgpu-native.
 puts wgpu-native in `/usr/local`. A machine without a display can show it with `xvfb-run`.
 
 On Windows, run the same scripts from Git Bash, such as `sh scripts/dev.sh build`, with
-Blood 0.0.25, LLVM and the Visual Studio Build Tools installed. The
+Blood 0.0.30, LLVM and the Visual Studio Build Tools installed. The
 [README](README.md#standalone-installation) has the commands. Blood does not fetch the
 release a workspace asks for there.
 

@@ -7,7 +7,7 @@ const TURN_MS: i64 = 800
 
 priv fn shell(s: State, mut sh: ui.app.Shell<u8, Msg>) {
     sh.window_with(WINDOW, title(s), ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(1100.0, 600.0)) },
+        kind: .Standard { initial_size: ui.Size.new(1440.0, 900.0), min: .Some(ui.Size.new(1100.0, 600.0)) },
     })
     sh.on_close(.Quit)
     // Ages like "5 minutes ago" move on without any input.

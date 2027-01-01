@@ -76,7 +76,8 @@ test "the runner declares every suite" {
     let suites: Vec<SuiteFn> = [SuiteFn { name: "todos", call: "tests.todos" }]
     let source = runner_source(suites)
     assert source.contains("if t.suite(\"todos\") { tests.todos(mut t) }")
-    assert source.contains("pub fn main() -> u8 needs { e2e.Test }")
+    assert source.contains("pub fn main() -> u8 needs { e2e.Host }")
+    assert source.contains("provide { tls.Unaudited }")
 }
 
 test "the framework is copied without its tests, and stale files go" {
@@ -100,11 +101,11 @@ test "the framework is copied without its tests, and stale files go" {
 }
 
 test "releases are compared as numbers" {
-    assert older_release("0.0.22", "0.0.25")
-    assert older_release("0.0.9", "0.0.25")
-    assert !older_release("0.0.25", "0.0.25")
-    assert !older_release("0.1.0", "0.0.25")
-    assert !older_release("nightly", "0.0.25")
+    assert older_release("0.0.25", "0.0.30")
+    assert older_release("0.0.9", "0.0.30")
+    assert !older_release("0.0.30", "0.0.30")
+    assert !older_release("0.1.0", "0.0.30")
+    assert !older_release("nightly", "0.0.30")
 }
 
 test "an older project moves to the Blood release of the framework" {
@@ -118,6 +119,13 @@ test "an older project moves to the Blood release of the framework" {
         assert !std.sys.Fs.exists("/app/package.lock")?
         assert raise_toolchain("/app")? == .None
     }
+}
+
+test "grants an older b-plus wrote follow the Blood release" {
+    let before = "    grants: [\n        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]\n"
+    let after = "    grants: [\n        Grant { source: .Blood, via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { source: .Blood, via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]\n"
+    assert current_grants(before) == after
+    assert current_grants(after) == after
 }
 
 test "a newer Blood release in a project stays" {

@@ -38,9 +38,9 @@ b-plus needs:
   `xcode-select --install`. Debian and Ubuntu: `apt-get install clang git curl unzip`.
   Windows: `winget install LLVM.LLVM Git.Git`, and the MSVC tools and Windows SDK from
   the Visual Studio Build Tools. `b-plus doctor` prints the command for those.
-- Blood 0.0.25, the language tests are written in. Both install scripts add it. After
+- Blood 0.0.30, the language tests are written in. Both install scripts add it. After
   `npm install`, add it with
-  `curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=0.0.25 sh`.
+  `curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=0.0.30 sh`.
 
 Chrome for Testing is downloaded on the first `open` or `test`, or ahead of time with
 `b-plus install-browser`. `b-plus doctor` lists what is installed and says how to

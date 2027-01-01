@@ -366,7 +366,7 @@ priv fn delete_data(inv: Invocation, session: str) -> u8
 priv const NO_SESSIONS: str = "b-plus open and the commands that drive its browser do not work on Windows yet.\n`b-plus test`, `test --ui` and `show-trace` do."
 
 priv fn client_command(argv: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
     fails { Failure } {
     let inv = parse(argv)?
     if inv.value("version") is .Some(_) {
@@ -411,7 +411,7 @@ priv fn client_command(argv: Vec<str>) -> u8
 
 /// Run one command typed by the user.
 pub fn run_client(argv: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, tls.Tls } {
     try { client_command(argv)? } catch {
         Failure { message } => {
             std.sys.Stdio.eprintln(message)

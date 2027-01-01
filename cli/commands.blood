@@ -1,7 +1,7 @@
 namespace bpcli
 
 /// What the daemon needs while it drives a browser and writes artifacts.
-pub bundle Driving = { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live }
+pub bundle Driving = { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, tls.Tls }
 
 pub fn drain(mut page: bplus.Client, mut s: Session) {
     let events = page.take_events()

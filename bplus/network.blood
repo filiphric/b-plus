@@ -96,7 +96,7 @@ priv struct Delayed { due: u64, method: str, params: str }
 
 /// Send the held back answers whose time has come. Returns when the next is due.
 priv fn send_due(mut c: Client) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let next: u64 = 0xFFFF_FFFF_FFFF_FFFF
     let now = std.sys.Clock.now()
@@ -113,7 +113,7 @@ priv fn send_due(mut c: Client) -> u64
 
 /// Answer matching requests from now on. Later routes take precedence.
 pub fn Client.route(mut c: Client, move r: Route)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if c.intercept.is_empty() {
         let _ = c.command("session.subscribe", r#"{"events":["network.beforeRequestSent"]}"#)?
@@ -128,7 +128,7 @@ pub fn Client.route(mut c: Client, move r: Route)
 /// Drop the routes with this pattern, or every route when it is empty.
 /// Returns how many were removed.
 pub fn Client.unroute(mut c: Client, pattern: str = "") -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let before = c.routes.len()
     if pattern.is_empty() {
@@ -225,7 +225,7 @@ priv fn route_for(c: Client, r: Request) -> Option<u64> {
 }
 
 priv fn resolve_blocked(mut c: Client, raw: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let found = try { blocked_request(raw, c.intercept)? } catch {
         std.json.Bad { .. } => fail Error { message: "invalid network event" },
@@ -260,7 +260,7 @@ priv fn standing_reply(route: Route) -> Reply {
 /// The oldest waiting request whose URL matches, if one has come. Its body is
 /// known when collect_bodies() was called before.
 pub fn Client.take_held(mut c: Client, pattern: str) -> Option<Held>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     for i in 0..c.held.len() {
         if !glob_matches(pattern, c.held[i].request.url) { continue }
         let held = c.held.remove(i) ?? return .None
@@ -273,7 +273,7 @@ pub fn Client.take_held(mut c: Client, pattern: str) -> Option<Held>
 
 /// Say what becomes of a waiting request.
 pub fn Client.reply(mut c: Client, held: Held, reply: Reply)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let (method, params) = reply_command(reply, held.request, std.json.encode(held.id))
     let _ = c.command(method, params)?
@@ -322,7 +322,7 @@ priv fn reply_command(reply: Reply, r: Request, id: str) -> (str, str) {
 
 /// The body of a "request" or "response" that a data collector saw, as text.
 pub fn Client.body_text(mut c: Client, request: str, kind: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let body = c.body_data(request, kind)?
     if body.base64 { fail Error { message: "the $kind body is not text" } }
@@ -331,7 +331,7 @@ pub fn Client.body_text(mut c: Client, request: str, kind: str) -> str
 
 /// The same for any body. Text comes as text, however the browser sent it.
 pub fn Client.body_data(mut c: Client, request: str, kind: str) -> Body
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let raw = c.command("network.getData", "{\"dataType\":\"$kind\",\"request\":${std.json.encode(request)}}")?
     try {
@@ -349,7 +349,7 @@ pub fn Client.body_data(mut c: Client, request: str, kind: str) -> Body
 
 /// Keep request or response bodies for body_text(). Returns the collector.
 pub fn Client.collect_bodies(mut c: Client, kinds: Vec<str>, user_context: str = "") -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let scope = if user_context.is_empty() { "" } else { ",\"userContexts\":[${std.json.encode(user_context)}]" }
     let raw = c.command("network.addDataCollector", "{\"dataTypes\":${std.json.encode(kinds)},\"maxEncodedDataSize\":20000000$scope}")?
@@ -375,7 +375,7 @@ priv struct Fetched { status: u64 = 0, body: str = "", headers: Vec<Vec<str>> = 
 /// What the server answers to a waiting request, which goes on waiting. Its
 /// page asks with a fetch, so this is for data and not for the page itself.
 pub fn Client.fetch_held(mut c: Client, held: Held) -> Answer
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let r = held.request.clone()
     let origin = header_of(r.headers, "origin")
@@ -393,7 +393,7 @@ pub fn Client.fetch_held(mut c: Client, held: Held) -> Answer
 }
 
 priv fn fetched(mut c: Client, input: str) -> Answer
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let text = string_value(c.call_function(fetch_atom(), "[{\"type\":\"string\",\"value\":${std.json.encode(input)}}]")?)?
     let got = try { std.json.decode<Fetched>(text)? } catch {

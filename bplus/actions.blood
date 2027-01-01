@@ -94,7 +94,7 @@ priv fn remote_result(raw: str) -> str fails { Error } {
 /// A function that only waits for something can be `watching`: then this fails
 /// with "navigated" when another page comes, for the caller to call it again.
 pub fn Client.call_function(mut c: Client, function: str, arguments: str = "[]", sandbox_name: str = "b-plus", watching: bool = false) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let declaration = std.json.encode(function)
@@ -129,7 +129,7 @@ pub fn node_value(remote: str) -> Option<str> {
 
 /// Wait until `query` matches exactly one element in `state`; returns its sharedId.
 pub fn Client.wait_for(mut c: Client, query: Query, state: Ready = .Visible, timeout_ms: u64 = 5000) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let atom = ready_atom()
     let name = ready_name(state)
@@ -154,7 +154,7 @@ pub fn Client.wait_for(mut c: Client, query: Query, state: Ready = .Visible, tim
 }
 
 priv fn call_on(mut c: Client, node: str, function: str, value: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let id = std.json.encode(node)
     let arg = std.json.encode(value)
@@ -168,7 +168,7 @@ priv fn element_origin(node: str) -> str {
 }
 
 priv fn pointer_actions(mut c: Client, actions: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let params = """
@@ -180,7 +180,7 @@ priv fn pointer_actions(mut c: Client, actions: str)
 // click_with's delivery: to the middle of "node:ID", or to "at:X:Y" in the
 // viewport.
 priv fn press_at(mut c: Client, place: str, press: Press)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     let plain = press.button == 0 && press.count == 1 && press.modifiers.is_empty() && press.hold_ms == 0 && !press.touch
     if plain && place.starts_with("node:") {
@@ -284,7 +284,7 @@ pub fn chord_values(combo: str) -> Vec<str> fails { Error } {
 
 /// Press a key or a chord, releasing in reverse order.
 pub fn Client.press(mut c: Client, combo: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     let values = chord_values(combo)?
     let actions: Vec<str> = []
@@ -294,14 +294,14 @@ pub fn Client.press(mut c: Client, combo: str)
 }
 
 pub fn Client.key_down(mut c: Client, name: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     let value = key_value(name)?
     send_keys(mut c, key_event("keyDown", value))?
 }
 
 pub fn Client.key_up(mut c: Client, name: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     let value = key_value(name)?
     send_keys(mut c, key_event("keyUp", value))?
@@ -309,26 +309,26 @@ pub fn Client.key_up(mut c: Client, name: str)
 
 /// Move the mouse to viewport coordinates.
 pub fn Client.mouse_move(mut c: Client, x: i64, y: i64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     pointer_actions(mut c, "{\"type\":\"pointerMove\",\"x\":$x,\"y\":$y,\"duration\":0}")?
 }
 
 pub fn Client.mouse_down(mut c: Client, button: u64 = 0)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     pointer_actions(mut c, "{\"type\":\"pointerDown\",\"button\":$button}")?
 }
 
 pub fn Client.mouse_up(mut c: Client, button: u64 = 0)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     pointer_actions(mut c, "{\"type\":\"pointerUp\",\"button\":$button}")?
 }
 
 /// Scroll by (dx, dy) with the wheel at viewport coordinates (x, y).
 pub fn Client.mouse_wheel(mut c: Client, dx: i64, dy: i64, x: i64 = 0, y: i64 = 0)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let params = """
@@ -340,13 +340,13 @@ pub fn Client.mouse_wheel(mut c: Client, dx: i64, dy: i64, x: i64 = 0, y: i64 = 
 /// Replace a field's value with `text`, typing it like a user. Date, color and
 /// range inputs get their value set directly.
 pub fn Client.fill(mut c: Client, css: str, text: str, submit: bool = false)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     c.fill_with(Query.css(css), text, submit)?
 }
 
 pub fn Client.fill_with(mut c: Client, query: Query, text: str, submit: bool = false, timeout_ms: u64 = 5000)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     if query.framed {
         let page = c.context()?
@@ -392,13 +392,13 @@ pub fn Client.fill_with(mut c: Client, query: Query, text: str, submit: bool = f
 
 /// Move the pointer over an element.
 pub fn Client.hover(mut c: Client, css: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     c.hover_with(Query.css(css))?
 }
 
 pub fn Client.hover_with(mut c: Client, query: Query, timeout_ms: u64 = 5000)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if query.framed {
         let page = c.context()?
@@ -415,13 +415,13 @@ pub fn Client.hover_with(mut c: Client, query: Query, timeout_ms: u64 = 5000)
 
 /// Drag one element onto another with the primary button.
 pub fn Client.drag(mut c: Client, from: str, to: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     c.drag_with(Query.css(from), Query.css(to))?
 }
 
 pub fn Client.drag_with(mut c: Client, from: Query, to: Query)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if from.framed || to.framed { return drag_in_frame(mut c, from, to)? }
     let source = element_origin(c.wait_for(from, .Pointer)?)
@@ -436,7 +436,7 @@ pub fn Client.drag_with(mut c: Client, from: Query, to: Query)
 }
 
 priv fn drag_in_frame(mut c: Client, from: Query, to: Query)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if !from.framed || !to.framed { fail Error { message: "drag works within one document, not into or out of a frame" } }
     let page = c.context()?
@@ -454,13 +454,13 @@ priv fn drag_in_frame(mut c: Client, from: Query, to: Query)
 
 /// Select options by value or label in a <select>.
 pub fn Client.select_option(mut c: Client, css: str, values: Vec<str>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     c.select_option_with(Query.css(css), values)?
 }
 
 pub fn Client.select_option_with(mut c: Client, query: Query, values: Vec<str>, timeout_ms: u64 = 5000)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if query.framed {
         let page = c.context()?
@@ -496,13 +496,13 @@ pub fn Client.select_option_with(mut c: Client, query: Query, values: Vec<str>, 
 
 /// Check or uncheck a checkbox, radio button or switch by clicking it.
 pub fn Client.set_checked(mut c: Client, css: str, checked: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     c.set_checked_with(Query.css(css), checked)?
 }
 
 pub fn Client.set_checked_with(mut c: Client, query: Query, checked: bool, timeout_ms: u64 = 5000)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     if query.framed {
         let page = c.context()?
@@ -526,7 +526,7 @@ pub fn Client.set_checked_with(mut c: Client, query: Query, checked: bool, timeo
 }
 
 priv fn checked_state(mut c: Client, node: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     call_on(mut c, node, """
         el => {
@@ -543,7 +543,7 @@ priv fn checked_state(mut c: Client, node: str) -> str
 
 /// Set the files of an <input type=file> found by sharedId.
 pub fn Client.set_files(mut c: Client, node: str, files: Vec<str>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let list = std.json.encode(files)
@@ -553,7 +553,7 @@ pub fn Client.set_files(mut c: Client, node: str, files: Vec<str>)
 
 /// Choose files in the <input type=file> a query finds.
 pub fn Client.upload_with(mut c: Client, query: Query, files: Vec<str>, timeout_ms: u64 = 5000)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let page = c.context()?
     let outcome = try {
@@ -569,7 +569,7 @@ pub fn Client.upload_with(mut c: Client, query: Query, files: Vec<str>, timeout_
 
 /// A base64 PNG of the element a query finds.
 pub fn Client.screenshot_with(mut c: Client, query: Query, timeout_ms: u64 = 5000) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let page = c.context()?
     let outcome = try {
@@ -591,7 +591,7 @@ priv fn result_data(raw: str) -> str fails { Error } {
 
 /// A base64 PNG of the viewport, the whole document, or one element by sharedId.
 pub fn Client.screenshot(mut c: Client, full_page: bool = false, element: str = "", format: str = "image/png") -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let origin = if full_page || !element.is_empty() { "document" } else { "viewport" }
@@ -606,7 +606,7 @@ pub fn Client.screenshot(mut c: Client, full_page: bool = false, element: str = 
 
 /// A base64 PDF of the current page.
 pub fn Client.print_pdf(mut c: Client) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let raw = c.command("browsingContext.print", "{\"context\":$ctx,\"background\":true}")?
@@ -615,7 +615,7 @@ pub fn Client.print_pdf(mut c: Client) -> str
 
 /// Accept or dismiss the open dialog; `text` answers a prompt().
 pub fn Client.handle_prompt(mut c: Client, accept: bool, text: str = "", context: str = "")
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = if context.is_empty() { target(c)? } else { std.json.encode(context) }
     let extra = if text.is_empty() { "" } else { ",\"userText\":${std.json.encode(text)}" }
@@ -626,7 +626,7 @@ pub fn Client.handle_prompt(mut c: Client, accept: bool, text: str = "", context
 /// Size the page. `scale_percent` is the device pixel ratio times 100, or 0 to
 /// leave it.
 pub fn Client.set_viewport(mut c: Client, width: u64, height: u64, scale_percent: u64 = 0)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let part = scale_percent % 100
@@ -638,7 +638,7 @@ pub fn Client.set_viewport(mut c: Client, width: u64, height: u64, scale_percent
 
 /// Move through history: -1 is back, 1 is forward. Does not wait for the load.
 pub fn Client.traverse(mut c: Client, delta: i64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let _ = c.command("browsingContext.traverseHistory", "{\"context\":$ctx,\"delta\":$delta}")?

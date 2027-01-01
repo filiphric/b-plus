@@ -21,7 +21,7 @@ function Install-BPlus {
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $bloodRelease = '0.0.25'
+    $bloodRelease = '0.0.30'
     $repo = if ($env:B_PLUS_REPO) { $env:B_PLUS_REPO } else { 'filiphric/b-plus' }
     $github = if ($env:B_PLUS_GITHUB) { $env:B_PLUS_GITHUB } else { 'https://github.com' }
     $root = if ($env:B_PLUS_HOME) { $env:B_PLUS_HOME } else { Join-Path $env:USERPROFILE '.b-plus' }

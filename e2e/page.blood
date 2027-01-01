@@ -56,7 +56,7 @@ fn Page.release(move p: Page) -> (bplus.Client, Option<recorder.Recorder>) {
     let Page {
         bidi, base_url: _, action_timeout_ms: _, test_timeout_ms: _, deadline_ns: _, recorder, options: _, suite: _,
         title: _, user: _, problems: _, subscriptions: _, collector: _, watches_requests: _, watches_console: _, downloads: _,
-        clock_script: _, clock_ms: _, recording: _, video: _, video_path: _,
+        clock_script: _, clock_ms: _, recording: _, video: _, video_path: _, sockets: _,
     } = move p
     (move bidi, move recorder)
 }

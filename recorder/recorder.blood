@@ -51,7 +51,7 @@ pub struct Recorder {
 /// Start a trace in `dir`, which must not hold one yet. The client needs a
 /// selected context.
 pub fn Recorder.open(mut page: bplus.Client, dir: str, move info: Info) -> Recorder
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
     fails { bplus.Error } {
     let context = current_context(mut page)?
     let subscription = page.subscribe([
@@ -115,7 +115,7 @@ pub fn Recorder.finish(mut r: Recorder, error: Option<str> = .None)
 
 /// Finish, and leave the client as it was before open().
 pub fn Recorder.detach(mut r: Recorder, mut page: bplus.Client)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
     fails { bplus.Error } {
     r.finish()?
     page.unsubscribe(r.subscription)?
@@ -124,7 +124,7 @@ pub fn Recorder.detach(mut r: Recorder, mut page: bplus.Client)
 /// Run one command and record it: `rec.step(mut page, s) { mut p => try p.click(css) }`.
 /// A failure is recorded and raised again.
 pub fn Recorder.step(mut r: Recorder, mut page: bplus.Client, s: Step, body: (mut bplus.Client) -> Result<(), bplus.Error>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
     fails { bplus.Error } {
     r.steps += 1
     let id = r.steps
@@ -189,7 +189,7 @@ priv fn drain(mut r: Recorder, mut page: bplus.Client) needs { std.sys.Fs } fail
 /// since the last picture shares it. Pages that cannot be captured right now,
 /// such as one that is being replaced, have no picture.
 priv fn snapshot(mut r: Recorder, mut page: bplus.Client, move view: View, reuse: bool) -> Option<trace.Snapshot>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
     fails { bplus.Error } {
     if reuse && view.still && !r.last_file.is_empty() { return .Some(picture(r, move view)) }
     let context = r.context.clone()
@@ -225,7 +225,7 @@ priv fn picture(r: Recorder, move view: View) -> trace.Snapshot {
 
 /// Keep state separate from the event stream so a failed-step lookup stays small.
 priv fn capture_state(r: Recorder, mut page: bplus.Client, s: Step, side: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
     fails { bplus.Error } {
     let tree = bplus.snapshot_function("")
     let query = find(s)

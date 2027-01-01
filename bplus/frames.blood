@@ -52,7 +52,7 @@ priv fn at_depth(query: Query, depth: u64) -> Query {
 /// Go into the frames of a framed query and leave the client on the innermost
 /// one. Returns the query to use there. Callers go back to the page themselves.
 pub fn Client.enter(mut c: Client, query: Query, pointer: bool = false, timeout_ms: u64 = 5000) -> Query
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let atom = enter_atom()
     let start = std.sys.Clock.now()
@@ -91,7 +91,7 @@ priv fn frame_value(remote: str) -> (str, u64) fails { std.json.Bad } {
 /// A frame can still be loading, which takes its first document away. Waiting
 /// for the target here keeps that from ending a press halfway.
 pub fn Client.into_frames(mut c: Client, query: Query, pointer: bool, timeout_ms: u64) -> (Query, u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let page = c.context()?
     let start = std.sys.Clock.now()

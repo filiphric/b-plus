@@ -4,6 +4,12 @@ namespace e2e
 /// `fn todos(mut t: e2e.Suite) needs { e2e.Test }`.
 pub bundle Test = {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots, tls.Tls,
+}
+
+/// What the generated runner's main needs: Test without TLS, which main provides.
+pub bundle Host = {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random,
     std.sys.Stdio, std.sys.TlsRoots,
 }
 

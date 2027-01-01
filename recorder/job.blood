@@ -65,7 +65,7 @@ pub fn Job.run(
     j: Job, name: str, tests: Vec<trace.Planned>,
     body: (u64, mut Recorder, mut bplus.Client) -> Result<(), bplus.Error>,
 ) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs, std.sys.Stdio }
     fails { bplus.Error } {
     if j.list {
         std.sys.Stdio.write_out(std.json.encode(Listing { name: name.clone(), tests: tests.clone() })) ?? return 1
@@ -105,6 +105,6 @@ pub fn Job.run(
 }
 
 priv fn finish_session(dir: str, url: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Fs } {
     if end_session(url) { std.sys.Fs.remove(std.path.join(dir, trace.SESSION)) ?? {} }
 }

@@ -58,14 +58,14 @@ priv fn partition(user_context: str) -> str {
 }
 
 pub fn Client.cookies(mut c: Client, user_context: str = "") -> Vec<Cookie>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let raw = c.command("storage.getCookies", "{${partition(user_context)}}")?
     try { parse_cookies(raw)? } catch { std.json.Bad { .. } => fail Error { message: "invalid cookie reply" } }
 }
 
 pub fn Client.set_cookie(mut c: Client, cookie: Cookie, user_context: str = "")
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let fields: Vec<str> = [
         "\"name\":${std.json.encode(cookie.name)}",
@@ -83,7 +83,7 @@ pub fn Client.set_cookie(mut c: Client, cookie: Cookie, user_context: str = "")
 
 /// Delete the cookies with this name, or all of them.
 pub fn Client.delete_cookies(mut c: Client, name: str = "", user_context: str = "")
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let fields: Vec<str> = []
     if !name.is_empty() { fields.push("\"filter\":{\"name\":${std.json.encode(name)}}") }
@@ -151,7 +151,7 @@ pub fn parse_state(text: str) -> State fails { std.json.Bad } {
 
 /// The localStorage of the current page, or None for a page without an origin.
 pub fn Client.local_storage(mut c: Client) -> Option<Origin>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let atom = "() => location.origin === 'null' ? '' : JSON.stringify({origin: location.origin, localStorage: Object.entries(localStorage).map(([name, value]) => ({name, value}))})"
     let text = string_value(c.call_function(atom)?)?
@@ -163,7 +163,7 @@ pub fn Client.local_storage(mut c: Client) -> Option<Origin>
 
 /// Add entries to the localStorage of the current page.
 pub fn Client.fill_local_storage(mut c: Client, items: Vec<(str, str)>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let pairs: Vec<str> = []
     for item in items { pairs.push("[${std.json.encode(item.0)},${std.json.encode(item.1)}]") }
@@ -174,7 +174,7 @@ pub fn Client.fill_local_storage(mut c: Client, items: Vec<(str, str)>)
 /// Set an origin's localStorage without asking its server: on a blank page that
 /// stands in for it. Leaves the current tab on that page.
 pub fn Client.visit_origin(mut c: Client, o: Origin)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let address = "${o.origin}/__b-plus_state__"
     c.route(Route { pattern: address.clone(), body: "<!doctype html>", content_type: "text/html", fulfill: true, headers: [], remove_headers: [] })?

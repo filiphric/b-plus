@@ -37,12 +37,12 @@ jobs:
         shell: pwsh
         run: |
           irm https://blood-lang.org/install.ps1 -OutFile "$env:RUNNER_TEMP\blood-install.ps1"
-          & "$env:RUNNER_TEMP\blood-install.ps1" -Version 0.0.25
+          & "$env:RUNNER_TEMP\blood-install.ps1" -Version 0.0.30
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
       - name: Install Blood
         if: runner.os != 'Windows'
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=0.0.25 sh
+          curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=0.0.30 sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Test
         run: sh scripts/dev.sh test
