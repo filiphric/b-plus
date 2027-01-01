@@ -5,7 +5,12 @@
 **The fastest test automation framework in the world.**
 
 Test your web app, drive a browser from the terminal, and give your coding agent a
-browser of its own. One install, one command: `b-plus`.
+browser of its own with the [B+ CLI](#b-cli).
+
+b-plus beat Playwright and Puppeteer in **60 out of 60 rounds** across two
+Trello workloads in Chrome. On the 18-test suite, peak client memory was
+**3 MiB** for b-plus and **192 MiB** for Playwright.
+[See the benchmarks ↓](#benchmarks)
 
 ![The test runner window: tests on the left, the page with the used element marked in the middle, the steps of the test on the right](assets/window.png)
 
@@ -42,8 +47,39 @@ and installs its dependencies in your user cache. Subsequent runs reuse them.
 curl -fsSL https://raw.githubusercontent.com/filiphric/b-plus/main/install.sh | sh
 ```
 
+<img src="assets/install.png" width="616" alt="B+ CLI installer showing the next commands to run">
+
 The examples below use the standalone command `b-plus`. With a project
 installation, use `npx bp` in its place. Both names work in npm scripts.
+
+## Benchmarks
+
+### Trello · 18 tests in Chrome
+
+b-plus had the shortest median wall time (**3.79 s**) and lowest peak client
+memory (**3 MiB**, excluding Chrome and ChromeDriver). After setup, WebdriverIO
+ran the steps slightly faster (3.204 s vs. 3.233 s).
+
+<img src="assets/benchmark-wall.png" width="49%" alt="Median client wall time in seconds. b-plus 3.79, WebdriverIO 4.02, Playwright 5.01, Puppeteer 5.35."> <img src="assets/benchmark-memory.png" width="49%" alt="Median peak client memory in MiB. b-plus 3, WebdriverIO 189.2, Playwright 192.1, Puppeteer 90.7.">
+
+[All rounds](benchmarks/rounds.csv) · [Trello results](benchmarks/trello.json) · [80-card boards](benchmarks/boards.json)
+
+### Full command · todo app
+
+Median time from launch to exit, including browser startup and shutdown.
+The 10-test run used defaults. For 50 tests we disabled Cypress’s typing delay.
+
+<img src="assets/benchmark-command.png" width="49%" alt="10 tests with default settings. b-plus 2.241 s, Playwright 2.500 s, Cypress 4.515 s."> <img src="assets/benchmark-long.png" width="49%" alt="50 tests with Cypress typing delay disabled. b-plus 8.641 s, Playwright 8.771 s, Cypress 13.708 s.">
+
+Both benchmarks used headless Chrome for Testing 159.0.8154.112 on an M4 Pro.
+[Todo results](benchmarks/todo.csv)
+
+### Existing Playwright suites
+
+The experimental b-plus driver saved **7 min 37 s** in summed test time
+across 2,264 tests both drivers passed in Zag, AFFiNE and BlockSuite.
+This excludes 97 Playwright-only and 75 b-plus-only passes.
+[Results by project](benchmarks/projects.json)
 
 ## What you can do
 
@@ -94,7 +130,14 @@ one.
 
 [The test runner window →](skills/b-plus/references/window.md)
 
-### Drive a browser from the terminal
+### B+ CLI
+
+Drive Chrome or Firefox from your terminal with `b-plus` (or `bp`).
+Run `b-plus --help` to list commands.
+
+![B+ CLI help showing test commands and browser actions](assets/cli.png)
+
+Open a page, find the link’s reference in the snapshot, then click it.
 
 ```bash
 b-plus open https://example.com
@@ -105,8 +148,7 @@ b-plus close
 ```
 
 Fill forms, upload files, mock the network, save a login and load it later, or run
-several browsers at once. It works with Chrome and Firefox, and if you know
-playwright-cli, you already know most of the commands.
+several browsers at once.
 
 [All commands →](skills/b-plus/references/cli.md)
 

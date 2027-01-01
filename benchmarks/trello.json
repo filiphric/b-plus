@@ -1,0 +1,1697 @@
+[
+  {
+    "tool": "b-plus",
+    "runs": 40,
+    "failures": 0,
+    "paired_runs": 40,
+    "e2e_ns": {
+      "median": 3233490122,
+      "p95": 3676842502
+    },
+    "setup_ns": {
+      "median": 505870769,
+      "p95": 637499002
+    },
+    "total_ns": {
+      "median": 3740400419,
+      "p95": 4292445750
+    },
+    "clicks_ns": {
+      "median": 1222844358,
+      "p95": 1257458161
+    },
+    "eval_ns": {
+      "median": 372125,
+      "p95": 684000
+    },
+    "attach_ns": {
+      "median": 3615958,
+      "p95": 4980125
+    },
+    "import_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "rss_bytes": {
+      "median": 3145728,
+      "p95": 3178496
+    },
+    "browser_ns": {
+      "median": 459809000,
+      "p95": 645149000
+    },
+    "wall_ns": {
+      "median": 3790000000,
+      "p95": 4340000000
+    },
+    "cpu_ns": {
+      "median": 10000000,
+      "p95": 10000000
+    },
+    "stages_ns": {
+      "second-board": {
+        "median": 321505563,
+        "p95": 363650501
+      },
+      "rename-star": {
+        "median": 188160811,
+        "p95": 233101249
+      },
+      "delete-board": {
+        "median": 186366854,
+        "p95": 214319540
+      },
+      "create-list": {
+        "median": 193783541,
+        "p95": 228057542
+      },
+      "rename-list": {
+        "median": 142960688,
+        "p95": 169432209
+      },
+      "delete-list": {
+        "median": 160176958,
+        "p95": 178912291
+      },
+      "cancel-card": {
+        "median": 236805916,
+        "p95": 263153337
+      },
+      "edit-card": {
+        "median": 263877916,
+        "p95": 300840870
+      },
+      "card-calendar": {
+        "median": 102728104,
+        "p95": 126740958
+      },
+      "delete-card": {
+        "median": 141111042,
+        "p95": 195156500
+      },
+      "search": {
+        "median": 82597227,
+        "p95": 100335292
+      },
+      "missing-board": {
+        "median": 81878666,
+        "p95": 91837959
+      },
+      "missing-card": {
+        "median": 75034104,
+        "p95": 92869210
+      },
+      "tools-reset": {
+        "median": 124234999,
+        "p95": 149980585
+      },
+      "signup-logout": {
+        "median": 181100207,
+        "p95": 240980957
+      },
+      "login": {
+        "median": 242132187,
+        "p95": 273860209
+      },
+      "wrong-password": {
+        "median": 167436751,
+        "p95": 209144999
+      },
+      "journey": {
+        "median": 315123582,
+        "p95": 387939753
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 729928125,
+        "p95": 952721376
+      },
+      "Present": {
+        "median": 115392415,
+        "p95": 134571251
+      },
+      "Click": {
+        "median": 728449021,
+        "p95": 755813915
+      },
+      "Expect": {
+        "median": 626983203,
+        "p95": 682018087
+      },
+      "Edit": {
+        "median": 490437042,
+        "p95": 515694375
+      },
+      "Type": {
+        "median": 78040667,
+        "p95": 100271626
+      },
+      "Press": {
+        "median": 17988917,
+        "p95": 24425292
+      },
+      "Submit": {
+        "median": 60571230,
+        "p95": 74162625
+      },
+      "Reload": {
+        "median": 383804687,
+        "p95": 508078459
+      }
+    },
+    "commands": {
+      "median": 347,
+      "p95": 347
+    },
+    "paired_delta_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "slower_than_bplus": 0
+  },
+  {
+    "tool": "b-plus-burst",
+    "runs": 40,
+    "failures": 0,
+    "paired_runs": 40,
+    "e2e_ns": {
+      "median": 3222513622,
+      "p95": 4381335373
+    },
+    "setup_ns": {
+      "median": 511280166,
+      "p95": 702904124
+    },
+    "total_ns": {
+      "median": 3732500289,
+      "p95": 5084239497
+    },
+    "clicks_ns": {
+      "median": 1215785665,
+      "p95": 1450384039
+    },
+    "eval_ns": {
+      "median": 380104,
+      "p95": 732583
+    },
+    "attach_ns": {
+      "median": 4359458,
+      "p95": 5453917
+    },
+    "import_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "rss_bytes": {
+      "median": 3162112,
+      "p95": 3194880
+    },
+    "browser_ns": {
+      "median": 442856500,
+      "p95": 650769000
+    },
+    "wall_ns": {
+      "median": 3790000000,
+      "p95": 5140000000
+    },
+    "cpu_ns": {
+      "median": 10000000,
+      "p95": 10000000
+    },
+    "stages_ns": {
+      "second-board": {
+        "median": 320777896,
+        "p95": 396672999
+      },
+      "rename-star": {
+        "median": 191487668,
+        "p95": 231994666
+      },
+      "delete-board": {
+        "median": 186667103,
+        "p95": 237408667
+      },
+      "create-list": {
+        "median": 193630708,
+        "p95": 258177960
+      },
+      "rename-list": {
+        "median": 143355999,
+        "p95": 183952749
+      },
+      "delete-list": {
+        "median": 160664646,
+        "p95": 275814919
+      },
+      "cancel-card": {
+        "median": 237357856,
+        "p95": 289487961
+      },
+      "edit-card": {
+        "median": 261780272,
+        "p95": 328889126
+      },
+      "card-calendar": {
+        "median": 101255938,
+        "p95": 132142708
+      },
+      "delete-card": {
+        "median": 141724396,
+        "p95": 158883374
+      },
+      "search": {
+        "median": 83358729,
+        "p95": 106046543
+      },
+      "missing-board": {
+        "median": 77658624,
+        "p95": 92152916
+      },
+      "missing-card": {
+        "median": 75989708,
+        "p95": 92318667
+      },
+      "tools-reset": {
+        "median": 126214980,
+        "p95": 163637710
+      },
+      "signup-logout": {
+        "median": 183412271,
+        "p95": 274975208
+      },
+      "login": {
+        "median": 245047498,
+        "p95": 326794292
+      },
+      "wrong-password": {
+        "median": 163776020,
+        "p95": 223198251
+      },
+      "journey": {
+        "median": 311619063,
+        "p95": 357995247
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 717783249,
+        "p95": 971753832
+      },
+      "Present": {
+        "median": 117574936,
+        "p95": 128368957
+      },
+      "Click": {
+        "median": 724611935,
+        "p95": 992250956
+      },
+      "Expect": {
+        "median": 631613521,
+        "p95": 686565745
+      },
+      "Edit": {
+        "median": 487467877,
+        "p95": 530975082
+      },
+      "Type": {
+        "median": 77464416,
+        "p95": 96272917
+      },
+      "Press": {
+        "median": 18229520,
+        "p95": 25490293
+      },
+      "Submit": {
+        "median": 60568167,
+        "p95": 107176834
+      },
+      "Reload": {
+        "median": 387284811,
+        "p95": 518758334
+      }
+    },
+    "commands": {
+      "median": 347,
+      "p95": 347
+    },
+    "paired_delta_ns": {
+      "median": -14133977,
+      "p95": 784762994
+    },
+    "slower_than_bplus": 19
+  },
+  {
+    "tool": "webdriverio",
+    "runs": 40,
+    "failures": 0,
+    "paired_runs": 40,
+    "e2e_ns": {
+      "median": 3203876205,
+      "p95": 4297486908
+    },
+    "setup_ns": {
+      "median": 513355752,
+      "p95": 670965791
+    },
+    "total_ns": {
+      "median": 3718941294,
+      "p95": 4961886117
+    },
+    "clicks_ns": {
+      "median": 908757127,
+      "p95": 1201771582
+    },
+    "eval_ns": {
+      "median": 393417,
+      "p95": 804750
+    },
+    "attach_ns": {
+      "median": 25176166,
+      "p95": 30334667
+    },
+    "import_ns": {
+      "median": 203149625,
+      "p95": 266617916
+    },
+    "rss_bytes": {
+      "median": 198393856,
+      "p95": 202227712
+    },
+    "browser_ns": {
+      "median": 444187000,
+      "p95": 761655000
+    },
+    "wall_ns": {
+      "median": 4020000000,
+      "p95": 5270000000
+    },
+    "cpu_ns": {
+      "median": 1190000000,
+      "p95": 1340000000
+    },
+    "stages_ns": {
+      "second-board": {
+        "median": 309839542,
+        "p95": 505132417
+      },
+      "rename-star": {
+        "median": 202050167,
+        "p95": 284904873
+      },
+      "delete-board": {
+        "median": 170486374,
+        "p95": 207777167
+      },
+      "create-list": {
+        "median": 172347165,
+        "p95": 258439834
+      },
+      "rename-list": {
+        "median": 147499083,
+        "p95": 262668835
+      },
+      "delete-list": {
+        "median": 144078625,
+        "p95": 225720334
+      },
+      "cancel-card": {
+        "median": 188667270,
+        "p95": 272178333
+      },
+      "edit-card": {
+        "median": 260334522,
+        "p95": 427063333
+      },
+      "card-calendar": {
+        "median": 120940917,
+        "p95": 185849166
+      },
+      "delete-card": {
+        "median": 127840894,
+        "p95": 247586292
+      },
+      "search": {
+        "median": 96058125,
+        "p95": 161452126
+      },
+      "missing-board": {
+        "median": 83842750,
+        "p95": 125376416
+      },
+      "missing-card": {
+        "median": 85451605,
+        "p95": 125080208
+      },
+      "tools-reset": {
+        "median": 133280978,
+        "p95": 272186083
+      },
+      "signup-logout": {
+        "median": 212053147,
+        "p95": 315980376
+      },
+      "login": {
+        "median": 260530771,
+        "p95": 443305792
+      },
+      "wrong-password": {
+        "median": 196318645,
+        "p95": 350671623
+      },
+      "journey": {
+        "median": 261675187,
+        "p95": 304020999
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 929005522,
+        "p95": 1444749167
+      },
+      "Present": {
+        "median": 194479001,
+        "p95": 320087332
+      },
+      "Click": {
+        "median": 578649355,
+        "p95": 761345710
+      },
+      "Expect": {
+        "median": 472292730,
+        "p95": 578822126
+      },
+      "Edit": {
+        "median": 331560689,
+        "p95": 489705000
+      },
+      "Type": {
+        "median": 100161435,
+        "p95": 144629082
+      },
+      "Press": {
+        "median": 23922437,
+        "p95": 33895163
+      },
+      "Submit": {
+        "median": 73423833,
+        "p95": 110191541
+      },
+      "Reload": {
+        "median": 511242832,
+        "p95": 804723291
+      }
+    },
+    "commands": null,
+    "paired_delta_ns": {
+      "median": -63805036,
+      "p95": 1086489695
+    },
+    "slower_than_bplus": 16
+  },
+  {
+    "tool": "wdio-stable",
+    "runs": 40,
+    "failures": 0,
+    "paired_runs": 40,
+    "e2e_ns": {
+      "median": 4591017552,
+      "p95": 5324295955
+    },
+    "setup_ns": {
+      "median": 513551668,
+      "p95": 607528623
+    },
+    "total_ns": {
+      "median": 5103730917,
+      "p95": 5915669081
+    },
+    "clicks_ns": {
+      "median": 2328206230,
+      "p95": 2535829997
+    },
+    "eval_ns": {
+      "median": 436541,
+      "p95": 1045583
+    },
+    "attach_ns": {
+      "median": 25199521,
+      "p95": 27125250
+    },
+    "import_ns": {
+      "median": 199515458,
+      "p95": 241020250
+    },
+    "rss_bytes": {
+      "median": 196845568,
+      "p95": 201998336
+    },
+    "browser_ns": {
+      "median": 450266500,
+      "p95": 510582000
+    },
+    "wall_ns": {
+      "median": 5455000000,
+      "p95": 6250000000
+    },
+    "cpu_ns": {
+      "median": 1230000000,
+      "p95": 1390000000
+    },
+    "stages_ns": {
+      "second-board": {
+        "median": 475585291,
+        "p95": 521627874
+      },
+      "rename-star": {
+        "median": 273792188,
+        "p95": 309032752
+      },
+      "delete-board": {
+        "median": 295178314,
+        "p95": 321182959
+      },
+      "create-list": {
+        "median": 258070123,
+        "p95": 304694003
+      },
+      "rename-list": {
+        "median": 171122727,
+        "p95": 215708999
+      },
+      "delete-list": {
+        "median": 198222623,
+        "p95": 248425997
+      },
+      "cancel-card": {
+        "median": 310100415,
+        "p95": 359581291
+      },
+      "edit-card": {
+        "median": 381477002,
+        "p95": 440646209
+      },
+      "card-calendar": {
+        "median": 199831292,
+        "p95": 253117584
+      },
+      "delete-card": {
+        "median": 150143249,
+        "p95": 196482627
+      },
+      "search": {
+        "median": 125594896,
+        "p95": 152495794
+      },
+      "missing-board": {
+        "median": 108823166,
+        "p95": 179340249
+      },
+      "missing-card": {
+        "median": 102487415,
+        "p95": 145889627
+      },
+      "tools-reset": {
+        "median": 163794647,
+        "p95": 245104168
+      },
+      "signup-logout": {
+        "median": 310103374,
+        "p95": 394953541
+      },
+      "login": {
+        "median": 347086230,
+        "p95": 503303290
+      },
+      "wrong-password": {
+        "median": 289251271,
+        "p95": 357601082
+      },
+      "journey": {
+        "median": 418982313,
+        "p95": 470722458
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 887563313,
+        "p95": 1157586082
+      },
+      "Present": {
+        "median": 182032061,
+        "p95": 240158582
+      },
+      "Click": {
+        "median": 1448674793,
+        "p95": 1580901916
+      },
+      "Expect": {
+        "median": 485989770,
+        "p95": 550865706
+      },
+      "Edit": {
+        "median": 873409396,
+        "p95": 999042916
+      },
+      "Type": {
+        "median": 101334627,
+        "p95": 140751666
+      },
+      "Press": {
+        "median": 24437895,
+        "p95": 36074169
+      },
+      "Submit": {
+        "median": 77659001,
+        "p95": 86708127
+      },
+      "Reload": {
+        "median": 501330748,
+        "p95": 643309584
+      }
+    },
+    "commands": null,
+    "paired_delta_ns": {
+      "median": 1340203014,
+      "p95": 1935430163
+    },
+    "slower_than_bplus": 40
+  },
+  {
+    "tool": "playwright",
+    "runs": 40,
+    "failures": 0,
+    "paired_runs": 40,
+    "e2e_ns": {
+      "median": 4196577173,
+      "p95": 5120847998
+    },
+    "setup_ns": {
+      "median": 528325686,
+      "p95": 747590002
+    },
+    "total_ns": {
+      "median": 4727455316,
+      "p95": 6154325453
+    },
+    "clicks_ns": {
+      "median": 1770263188,
+      "p95": 1910460294
+    },
+    "eval_ns": {
+      "median": 243271,
+      "p95": 540208
+    },
+    "attach_ns": {
+      "median": 40121271,
+      "p95": 51239292
+    },
+    "import_ns": {
+      "median": 131727937,
+      "p95": 167469166
+    },
+    "rss_bytes": {
+      "median": 201457664,
+      "p95": 212287488
+    },
+    "browser_ns": {
+      "median": 455088500,
+      "p95": 690595000
+    },
+    "wall_ns": {
+      "median": 5010000000,
+      "p95": 6460000000
+    },
+    "cpu_ns": {
+      "median": 1960000000,
+      "p95": 2250000000
+    },
+    "stages_ns": {
+      "second-board": {
+        "median": 401853834,
+        "p95": 447397874
+      },
+      "rename-star": {
+        "median": 281965833,
+        "p95": 364199749
+      },
+      "delete-board": {
+        "median": 267009646,
+        "p95": 382298290
+      },
+      "create-list": {
+        "median": 228709938,
+        "p95": 321094876
+      },
+      "rename-list": {
+        "median": 178739043,
+        "p95": 276472416
+      },
+      "delete-list": {
+        "median": 199884792,
+        "p95": 240731790
+      },
+      "cancel-card": {
+        "median": 257107063,
+        "p95": 349135125
+      },
+      "edit-card": {
+        "median": 354580812,
+        "p95": 458573460
+      },
+      "card-calendar": {
+        "median": 176860270,
+        "p95": 221917958
+      },
+      "delete-card": {
+        "median": 163650357,
+        "p95": 240099124
+      },
+      "search": {
+        "median": 105515208,
+        "p95": 157060333
+      },
+      "missing-board": {
+        "median": 101963999,
+        "p95": 190329000
+      },
+      "missing-card": {
+        "median": 120026833,
+        "p95": 146232582
+      },
+      "tools-reset": {
+        "median": 165932125,
+        "p95": 217102500
+      },
+      "signup-logout": {
+        "median": 272740730,
+        "p95": 350824959
+      },
+      "login": {
+        "median": 310490936,
+        "p95": 437585250
+      },
+      "wrong-password": {
+        "median": 253283353,
+        "p95": 284430125
+      },
+      "journey": {
+        "median": 350082397,
+        "p95": 416670332
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 933988541,
+        "p95": 1307087875
+      },
+      "Present": {
+        "median": 249143395,
+        "p95": 268289873
+      },
+      "Click": {
+        "median": 1106248625,
+        "p95": 1197082664
+      },
+      "Expect": {
+        "median": 509210166,
+        "p95": 597509671
+      },
+      "Edit": {
+        "median": 672731148,
+        "p95": 716945082
+      },
+      "Type": {
+        "median": 79861853,
+        "p95": 129425125
+      },
+      "Press": {
+        "median": 16936313,
+        "p95": 23637749
+      },
+      "Submit": {
+        "median": 65388227,
+        "p95": 114447873
+      },
+      "Reload": {
+        "median": 543805187,
+        "p95": 852640792
+      }
+    },
+    "commands": null,
+    "paired_delta_ns": {
+      "median": 926819382,
+      "p95": 1904602870
+    },
+    "slower_than_bplus": 40
+  },
+  {
+    "tool": "puppeteer",
+    "runs": 40,
+    "failures": 0,
+    "paired_runs": 40,
+    "e2e_ns": {
+      "median": 4662201265,
+      "p95": 5400682876
+    },
+    "setup_ns": {
+      "median": 491998685,
+      "p95": 597606372
+    },
+    "total_ns": {
+      "median": 5155851873,
+      "p95": 5964975669
+    },
+    "clicks_ns": {
+      "median": 2473288979,
+      "p95": 2618329252
+    },
+    "eval_ns": {
+      "median": 131875,
+      "p95": 303000
+    },
+    "attach_ns": {
+      "median": 18796437,
+      "p95": 22887625
+    },
+    "import_ns": {
+      "median": 80076687,
+      "p95": 108537625
+    },
+    "rss_bytes": {
+      "median": 95084544,
+      "p95": 95846400
+    },
+    "browser_ns": {
+      "median": 453045000,
+      "p95": 522689000
+    },
+    "wall_ns": {
+      "median": 5350000000,
+      "p95": 6180000000
+    },
+    "cpu_ns": {
+      "median": 955000000,
+      "p95": 1110000000
+    },
+    "stages_ns": {
+      "second-board": {
+        "median": 499471792,
+        "p95": 562457331
+      },
+      "rename-star": {
+        "median": 280698875,
+        "p95": 338047293
+      },
+      "delete-board": {
+        "median": 306116958,
+        "p95": 370706208
+      },
+      "create-list": {
+        "median": 252705604,
+        "p95": 329202749
+      },
+      "rename-list": {
+        "median": 167085582,
+        "p95": 199565501
+      },
+      "delete-list": {
+        "median": 202230583,
+        "p95": 281358126
+      },
+      "cancel-card": {
+        "median": 306421667,
+        "p95": 361455209
+      },
+      "edit-card": {
+        "median": 422626979,
+        "p95": 509456957
+      },
+      "card-calendar": {
+        "median": 211248125,
+        "p95": 252878000
+      },
+      "delete-card": {
+        "median": 166600186,
+        "p95": 213646501
+      },
+      "search": {
+        "median": 115999146,
+        "p95": 142422209
+      },
+      "missing-board": {
+        "median": 98334666,
+        "p95": 121373626
+      },
+      "missing-card": {
+        "median": 114984042,
+        "p95": 138440251
+      },
+      "tools-reset": {
+        "median": 153192210,
+        "p95": 196558835
+      },
+      "signup-logout": {
+        "median": 316120250,
+        "p95": 343048331
+      },
+      "login": {
+        "median": 343829332,
+        "p95": 460734500
+      },
+      "wrong-password": {
+        "median": 288955543,
+        "p95": 371102707
+      },
+      "journey": {
+        "median": 410796709,
+        "p95": 508954668
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 773490314,
+        "p95": 1095798792
+      },
+      "Present": {
+        "median": 180739312,
+        "p95": 232013667
+      },
+      "Click": {
+        "median": 1569183668,
+        "p95": 1666640043
+      },
+      "Expect": {
+        "median": 609198459,
+        "p95": 722538542
+      },
+      "Edit": {
+        "median": 905942081,
+        "p95": 993181375
+      },
+      "Type": {
+        "median": 101033874,
+        "p95": 156816167
+      },
+      "Press": {
+        "median": 13975770,
+        "p95": 19322293
+      },
+      "Submit": {
+        "median": 72675480,
+        "p95": 96999042
+      },
+      "Reload": {
+        "median": 449026459,
+        "p95": 654104794
+      }
+    },
+    "commands": null,
+    "paired_delta_ns": {
+      "median": 1461600244,
+      "p95": 1996606612
+    },
+    "slower_than_bplus": 40
+  },
+  {
+    "tool": "wdio-wire",
+    "runs": 40,
+    "failures": 0,
+    "paired_runs": 40,
+    "e2e_ns": {
+      "median": 3365518539,
+      "p95": 4918355043
+    },
+    "setup_ns": {
+      "median": 529843290,
+      "p95": 980157038
+    },
+    "total_ns": {
+      "median": 3914121482,
+      "p95": 5898512081
+    },
+    "clicks_ns": {
+      "median": 1144590437,
+      "p95": 1216747758
+    },
+    "eval_ns": {
+      "median": 435145,
+      "p95": 941166
+    },
+    "attach_ns": {
+      "median": 26891771,
+      "p95": 33893791
+    },
+    "import_ns": {
+      "median": 214217729,
+      "p95": 357185583
+    },
+    "rss_bytes": {
+      "median": 123420672,
+      "p95": 124944384
+    },
+    "browser_ns": {
+      "median": 452170000,
+      "p95": 492945000
+    },
+    "wall_ns": {
+      "median": 4295000000,
+      "p95": 6370000000
+    },
+    "cpu_ns": {
+      "median": 990000000,
+      "p95": 1170000000
+    },
+    "stages_ns": {
+      "second-board": {
+        "median": 324637062,
+        "p95": 371155998
+      },
+      "rename-star": {
+        "median": 196224480,
+        "p95": 335733252
+      },
+      "delete-board": {
+        "median": 203117521,
+        "p95": 338047375
+      },
+      "create-list": {
+        "median": 199830895,
+        "p95": 272671541
+      },
+      "rename-list": {
+        "median": 150542958,
+        "p95": 210011001
+      },
+      "delete-list": {
+        "median": 164413189,
+        "p95": 197116124
+      },
+      "cancel-card": {
+        "median": 235892999,
+        "p95": 349129042
+      },
+      "edit-card": {
+        "median": 273827145,
+        "p95": 363062168
+      },
+      "card-calendar": {
+        "median": 105234834,
+        "p95": 133371541
+      },
+      "delete-card": {
+        "median": 143176104,
+        "p95": 211288541
+      },
+      "search": {
+        "median": 97168354,
+        "p95": 227218667
+      },
+      "missing-board": {
+        "median": 84197813,
+        "p95": 171777041
+      },
+      "missing-card": {
+        "median": 76295833,
+        "p95": 134773915
+      },
+      "tools-reset": {
+        "median": 146121690,
+        "p95": 246758460
+      },
+      "signup-logout": {
+        "median": 186300688,
+        "p95": 307787792
+      },
+      "login": {
+        "median": 261887125,
+        "p95": 473855709
+      },
+      "wrong-password": {
+        "median": 171650750,
+        "p95": 245133168
+      },
+      "journey": {
+        "median": 316573581,
+        "p95": 381006042
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 928361644,
+        "p95": 1609852124
+      },
+      "Present": {
+        "median": 91995876,
+        "p95": 128065960
+      },
+      "Click": {
+        "median": 686741021,
+        "p95": 739433373
+      },
+      "Expect": {
+        "median": 512833689,
+        "p95": 709560291
+      },
+      "Edit": {
+        "median": 463392916,
+        "p95": 491022252
+      },
+      "Type": {
+        "median": 79197166,
+        "p95": 132138752
+      },
+      "Press": {
+        "median": 20151165,
+        "p95": 33694834
+      },
+      "Submit": {
+        "median": 63928250,
+        "p95": 86830669
+      },
+      "Reload": {
+        "median": 534198187,
+        "p95": 867228750
+      }
+    },
+    "commands": null,
+    "paired_delta_ns": {
+      "median": 125579333,
+      "p95": 1529489251
+    },
+    "slower_than_bplus": 31
+  },
+  {
+    "tool": "b-plus-window",
+    "runs": 40,
+    "failures": 0,
+    "paired_runs": 40,
+    "e2e_ns": {
+      "median": 3068129583,
+      "p95": 3461494872
+    },
+    "setup_ns": {
+      "median": 516612479,
+      "p95": 603264754
+    },
+    "total_ns": {
+      "median": 3577925174,
+      "p95": 4045155872
+    },
+    "clicks_ns": {
+      "median": 1072072375,
+      "p95": 1126177252
+    },
+    "eval_ns": {
+      "median": 373791,
+      "p95": 761792
+    },
+    "attach_ns": {
+      "median": 4116958,
+      "p95": 5529042
+    },
+    "import_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "rss_bytes": {
+      "median": 3145728,
+      "p95": 3178496
+    },
+    "browser_ns": {
+      "median": 460332500,
+      "p95": 551581000
+    },
+    "wall_ns": {
+      "median": 3635000000,
+      "p95": 4090000000
+    },
+    "cpu_ns": {
+      "median": 10000000,
+      "p95": 10000000
+    },
+    "stages_ns": {
+      "second-board": {
+        "median": 305878167,
+        "p95": 364254914
+      },
+      "rename-star": {
+        "median": 174518709,
+        "p95": 216774957
+      },
+      "delete-board": {
+        "median": 168338604,
+        "p95": 220266959
+      },
+      "create-list": {
+        "median": 181969812,
+        "p95": 209188874
+      },
+      "rename-list": {
+        "median": 141110166,
+        "p95": 189008583
+      },
+      "delete-list": {
+        "median": 144761728,
+        "p95": 200026790
+      },
+      "cancel-card": {
+        "median": 221063541,
+        "p95": 250202167
+      },
+      "edit-card": {
+        "median": 256151834,
+        "p95": 303633165
+      },
+      "card-calendar": {
+        "median": 102038750,
+        "p95": 129384877
+      },
+      "delete-card": {
+        "median": 134592165,
+        "p95": 202079711
+      },
+      "search": {
+        "median": 83588938,
+        "p95": 111480376
+      },
+      "missing-board": {
+        "median": 76704063,
+        "p95": 86864749
+      },
+      "missing-card": {
+        "median": 75688271,
+        "p95": 89405833
+      },
+      "tools-reset": {
+        "median": 113171896,
+        "p95": 171738665
+      },
+      "signup-logout": {
+        "median": 182569812,
+        "p95": 198894958
+      },
+      "login": {
+        "median": 236222583,
+        "p95": 283995624
+      },
+      "wrong-password": {
+        "median": 164603187,
+        "p95": 227811373
+      },
+      "journey": {
+        "median": 276591917,
+        "p95": 322791127
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 728506165,
+        "p95": 915759418
+      },
+      "Present": {
+        "median": 106192021,
+        "p95": 117486706
+      },
+      "Click": {
+        "median": 649364353,
+        "p95": 680856331
+      },
+      "Expect": {
+        "median": 612156897,
+        "p95": 654415707
+      },
+      "Edit": {
+        "median": 423820792,
+        "p95": 451353835
+      },
+      "Type": {
+        "median": 78656708,
+        "p95": 104743959
+      },
+      "Press": {
+        "median": 18377395,
+        "p95": 23910668
+      },
+      "Submit": {
+        "median": 61090042,
+        "p95": 77630039
+      },
+      "Reload": {
+        "median": 387376853,
+        "p95": 539574163
+      }
+    },
+    "commands": {
+      "median": 347,
+      "p95": 347
+    },
+    "paired_delta_ns": {
+      "median": -176990707,
+      "p95": 83777877
+    },
+    "slower_than_bplus": 4
+  },
+  {
+    "tool": "b-plus-burst-window",
+    "runs": 40,
+    "failures": 0,
+    "paired_runs": 40,
+    "e2e_ns": {
+      "median": 3045032063,
+      "p95": 3744673118
+    },
+    "setup_ns": {
+      "median": 515579314,
+      "p95": 623738961
+    },
+    "total_ns": {
+      "median": 3562518207,
+      "p95": 4304032828
+    },
+    "clicks_ns": {
+      "median": 1065391291,
+      "p95": 1284455789
+    },
+    "eval_ns": {
+      "median": 380166,
+      "p95": 794250
+    },
+    "attach_ns": {
+      "median": 3605145,
+      "p95": 4965917
+    },
+    "import_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "rss_bytes": {
+      "median": 3162112,
+      "p95": 3194880
+    },
+    "browser_ns": {
+      "median": 428751500,
+      "p95": 572449000
+    },
+    "wall_ns": {
+      "median": 3615000000,
+      "p95": 4360000000
+    },
+    "cpu_ns": {
+      "median": 10000000,
+      "p95": 10000000
+    },
+    "stages_ns": {
+      "second-board": {
+        "median": 306445520,
+        "p95": 355446041
+      },
+      "rename-star": {
+        "median": 177775875,
+        "p95": 221877832
+      },
+      "delete-board": {
+        "median": 166359229,
+        "p95": 196974664
+      },
+      "create-list": {
+        "median": 180637938,
+        "p95": 201800125
+      },
+      "rename-list": {
+        "median": 140496208,
+        "p95": 156445664
+      },
+      "delete-list": {
+        "median": 144445043,
+        "p95": 181091376
+      },
+      "cancel-card": {
+        "median": 219698938,
+        "p95": 267811206
+      },
+      "edit-card": {
+        "median": 258076603,
+        "p95": 307844915
+      },
+      "card-calendar": {
+        "median": 102005833,
+        "p95": 140203709
+      },
+      "delete-card": {
+        "median": 135261209,
+        "p95": 150184916
+      },
+      "search": {
+        "median": 82337959,
+        "p95": 103772083
+      },
+      "missing-board": {
+        "median": 74945020,
+        "p95": 96999666
+      },
+      "missing-card": {
+        "median": 71134604,
+        "p95": 98025917
+      },
+      "tools-reset": {
+        "median": 112646625,
+        "p95": 173058375
+      },
+      "signup-logout": {
+        "median": 181585582,
+        "p95": 355553249
+      },
+      "login": {
+        "median": 233797251,
+        "p95": 292393623
+      },
+      "wrong-password": {
+        "median": 166007958,
+        "p95": 305889918
+      },
+      "journey": {
+        "median": 279557209,
+        "p95": 327040627
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 723420835,
+        "p95": 983590209
+      },
+      "Present": {
+        "median": 101767290,
+        "p95": 122009999
+      },
+      "Click": {
+        "median": 651533562,
+        "p95": 710796789
+      },
+      "Expect": {
+        "median": 608332041,
+        "p95": 671275289
+      },
+      "Edit": {
+        "median": 413156479,
+        "p95": 460825585
+      },
+      "Type": {
+        "median": 78736624,
+        "p95": 126745082
+      },
+      "Press": {
+        "median": 18043166,
+        "p95": 24064376
+      },
+      "Submit": {
+        "median": 61796374,
+        "p95": 70905750
+      },
+      "Reload": {
+        "median": 398587231,
+        "p95": 536365748
+      }
+    },
+    "commands": {
+      "median": 347,
+      "p95": 347
+    },
+    "paired_delta_ns": {
+      "median": -179546645,
+      "p95": 355807326
+    },
+    "slower_than_bplus": 6
+  },
+  {
+    "tool": "b-plus-boundary",
+    "runs": 40,
+    "failures": 0,
+    "paired_runs": 40,
+    "e2e_ns": {
+      "median": 2739956356,
+      "p95": 3200332960
+    },
+    "setup_ns": {
+      "median": 515707917,
+      "p95": 654311167
+    },
+    "total_ns": {
+      "median": 3255930566,
+      "p95": 3854644127
+    },
+    "clicks_ns": {
+      "median": 741237602,
+      "p95": 829905003
+    },
+    "eval_ns": {
+      "median": 374562,
+      "p95": 658250
+    },
+    "attach_ns": {
+      "median": 3587250,
+      "p95": 4245166
+    },
+    "import_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "rss_bytes": {
+      "median": 3162112,
+      "p95": 3178496
+    },
+    "browser_ns": {
+      "median": 452267000,
+      "p95": 555821000
+    },
+    "wall_ns": {
+      "median": 3300000000,
+      "p95": 3910000000
+    },
+    "cpu_ns": {
+      "median": 10000000,
+      "p95": 20000000
+    },
+    "stages_ns": {
+      "second-board": {
+        "median": 273713562,
+        "p95": 315658251
+      },
+      "rename-star": {
+        "median": 156381084,
+        "p95": 216736332
+      },
+      "delete-board": {
+        "median": 151485771,
+        "p95": 183802917
+      },
+      "create-list": {
+        "median": 159457168,
+        "p95": 201940751
+      },
+      "rename-list": {
+        "median": 125643729,
+        "p95": 162658248
+      },
+      "delete-list": {
+        "median": 128811521,
+        "p95": 159451085
+      },
+      "cancel-card": {
+        "median": 184607708,
+        "p95": 218742087
+      },
+      "edit-card": {
+        "median": 213703541,
+        "p95": 289779958
+      },
+      "card-calendar": {
+        "median": 92092312,
+        "p95": 118579418
+      },
+      "delete-card": {
+        "median": 127050397,
+        "p95": 158722459
+      },
+      "search": {
+        "median": 73725395,
+        "p95": 98177250
+      },
+      "missing-board": {
+        "median": 68763332,
+        "p95": 113740707
+      },
+      "missing-card": {
+        "median": 77514478,
+        "p95": 97240666
+      },
+      "tools-reset": {
+        "median": 110849625,
+        "p95": 143166832
+      },
+      "signup-logout": {
+        "median": 170053207,
+        "p95": 208714458
+      },
+      "login": {
+        "median": 227714417,
+        "p95": 287207043
+      },
+      "wrong-password": {
+        "median": 157728271,
+        "p95": 261742958
+      },
+      "journey": {
+        "median": 237477500,
+        "p95": 311852710
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 730228813,
+        "p95": 971582125
+      },
+      "Present": {
+        "median": 115735166,
+        "p95": 140327835
+      },
+      "Click": {
+        "median": 456309961,
+        "p95": 545943251
+      },
+      "Expect": {
+        "median": 630477355,
+        "p95": 677309040
+      },
+      "Edit": {
+        "median": 284372626,
+        "p95": 348875414
+      },
+      "Type": {
+        "median": 77934355,
+        "p95": 114114126
+      },
+      "Press": {
+        "median": 17921187,
+        "p95": 25640873
+      },
+      "Submit": {
+        "median": 59580418,
+        "p95": 81736501
+      },
+      "Reload": {
+        "median": 378764250,
+        "p95": 527418500
+      }
+    },
+    "commands": {
+      "median": 347,
+      "p95": 347
+    },
+    "paired_delta_ns": {
+      "median": -473693981,
+      "p95": -58381300
+    },
+    "slower_than_bplus": 2
+  }
+]

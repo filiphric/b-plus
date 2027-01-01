@@ -1,0 +1,1097 @@
+[
+  {
+    "tool": "b-plus",
+    "runs": 20,
+    "failures": 0,
+    "paired_runs": 20,
+    "e2e_ns": {
+      "median": 1284427751,
+      "p95": 1362342745
+    },
+    "setup_ns": {
+      "median": 1161815895,
+      "p95": 1259959333
+    },
+    "total_ns": {
+      "median": 2442680231,
+      "p95": 2596516628
+    },
+    "clicks_ns": {
+      "median": 439973437,
+      "p95": 479129748
+    },
+    "eval_ns": {
+      "median": 369416,
+      "p95": 585000
+    },
+    "attach_ns": {
+      "median": 3616563,
+      "p95": 4104458
+    },
+    "import_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "rss_bytes": {
+      "median": 3096576,
+      "p95": 3129344
+    },
+    "browser_ns": {
+      "median": 366058000,
+      "p95": 417490000
+    },
+    "wall_ns": {
+      "median": 2490000000,
+      "p95": 2640000000
+    },
+    "cpu_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "stages_ns": {
+      "triage": {
+        "median": 326406332,
+        "p95": 347718333
+      },
+      "review-card": {
+        "median": 318406562,
+        "p95": 328835086
+      },
+      "organize-board": {
+        "median": 324983354,
+        "p95": 358991419
+      },
+      "journey": {
+        "median": 309040790,
+        "p95": 359032081
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 191547729,
+        "p95": 225235541
+      },
+      "Expect": {
+        "median": 375353897,
+        "p95": 393436917
+      },
+      "Click": {
+        "median": 329843751,
+        "p95": 361935749
+      },
+      "Reload": {
+        "median": 139241292,
+        "p95": 184041583
+      },
+      "Edit": {
+        "median": 112154332,
+        "p95": 122058959
+      },
+      "Press": {
+        "median": 8406021,
+        "p95": 9487082
+      },
+      "Submit": {
+        "median": 78612043,
+        "p95": 97519709
+      },
+      "Present": {
+        "median": 44642167,
+        "p95": 51484627
+      }
+    },
+    "commands": {
+      "median": 132,
+      "p95": 132
+    },
+    "paired_delta_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "slower_than_bplus": 0
+  },
+  {
+    "tool": "b-plus-burst",
+    "runs": 20,
+    "failures": 0,
+    "paired_runs": 20,
+    "e2e_ns": {
+      "median": 1611700560,
+      "p95": 1732306335
+    },
+    "setup_ns": {
+      "median": 1164557582,
+      "p95": 1359728082
+    },
+    "total_ns": {
+      "median": 2778106392,
+      "p95": 3092034417
+    },
+    "clicks_ns": {
+      "median": 712491941,
+      "p95": 745302418
+    },
+    "eval_ns": {
+      "median": 374563,
+      "p95": 641667
+    },
+    "attach_ns": {
+      "median": 4306104,
+      "p95": 6627583
+    },
+    "import_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "rss_bytes": {
+      "median": 3112960,
+      "p95": 3112960
+    },
+    "browser_ns": {
+      "median": 384905000,
+      "p95": 512277000
+    },
+    "wall_ns": {
+      "median": 2825000000,
+      "p95": 3140000000
+    },
+    "cpu_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "stages_ns": {
+      "triage": {
+        "median": 508705167,
+        "p95": 640078376
+      },
+      "review-card": {
+        "median": 376317540,
+        "p95": 418709583
+      },
+      "organize-board": {
+        "median": 407167374,
+        "p95": 421324540
+      },
+      "journey": {
+        "median": 306661332,
+        "p95": 392337585
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 191421416,
+        "p95": 305153959
+      },
+      "Expect": {
+        "median": 419928108,
+        "p95": 445384458
+      },
+      "Click": {
+        "median": 546568273,
+        "p95": 572306709
+      },
+      "Reload": {
+        "median": 140178166,
+        "p95": 181816291
+      },
+      "Edit": {
+        "median": 167021208,
+        "p95": 195432582
+      },
+      "Press": {
+        "median": 8882458,
+        "p95": 10100292
+      },
+      "Submit": {
+        "median": 78136521,
+        "p95": 85003834
+      },
+      "Present": {
+        "median": 48735250,
+        "p95": 56853457
+      }
+    },
+    "commands": {
+      "median": 132,
+      "p95": 132
+    },
+    "paired_delta_ns": {
+      "median": 325537960,
+      "p95": 460287834
+    },
+    "slower_than_bplus": 19
+  },
+  {
+    "tool": "webdriverio",
+    "runs": 20,
+    "failures": 0,
+    "paired_runs": 20,
+    "e2e_ns": {
+      "median": 1356062893,
+      "p95": 1516012341
+    },
+    "setup_ns": {
+      "median": 1129998459,
+      "p95": 1306650292
+    },
+    "total_ns": {
+      "median": 2522306355,
+      "p95": 2813784588
+    },
+    "clicks_ns": {
+      "median": 446681478,
+      "p95": 523897166
+    },
+    "eval_ns": {
+      "median": 428542,
+      "p95": 660542
+    },
+    "attach_ns": {
+      "median": 25150916,
+      "p95": 31608708
+    },
+    "import_ns": {
+      "median": 170729583,
+      "p95": 268057791
+    },
+    "rss_bytes": {
+      "median": 158064640,
+      "p95": 159268864
+    },
+    "browser_ns": {
+      "median": 398098000,
+      "p95": 492069000
+    },
+    "wall_ns": {
+      "median": 2795000000,
+      "p95": 3210000000
+    },
+    "cpu_ns": {
+      "median": 645000000,
+      "p95": 740000000
+    },
+    "stages_ns": {
+      "triage": {
+        "median": 418845125,
+        "p95": 469523836
+      },
+      "review-card": {
+        "median": 313301751,
+        "p95": 342545669
+      },
+      "organize-board": {
+        "median": 327479268,
+        "p95": 470191208
+      },
+      "journey": {
+        "median": 278147916,
+        "p95": 408753499
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 237660980,
+        "p95": 293017418
+      },
+      "Expect": {
+        "median": 319652875,
+        "p95": 361623876
+      },
+      "Click": {
+        "median": 336808936,
+        "p95": 400709588
+      },
+      "Reload": {
+        "median": 196179416,
+        "p95": 254064790
+      },
+      "Edit": {
+        "median": 108886333,
+        "p95": 143504874
+      },
+      "Press": {
+        "median": 5192041,
+        "p95": 7115958
+      },
+      "Submit": {
+        "median": 87364812,
+        "p95": 106577585
+      },
+      "Present": {
+        "median": 64852686,
+        "p95": 83560541
+      }
+    },
+    "commands": null,
+    "paired_delta_ns": {
+      "median": 69806771,
+      "p95": 241822340
+    },
+    "slower_than_bplus": 17
+  },
+  {
+    "tool": "wdio-stable",
+    "runs": 20,
+    "failures": 0,
+    "paired_runs": 20,
+    "e2e_ns": {
+      "median": 1919440667,
+      "p95": 2003947082
+    },
+    "setup_ns": {
+      "median": 1133212166,
+      "p95": 1332862083
+    },
+    "total_ns": {
+      "median": 3049595790,
+      "p95": 3323609167
+    },
+    "clicks_ns": {
+      "median": 1035987853,
+      "p95": 1078597252
+    },
+    "eval_ns": {
+      "median": 420708,
+      "p95": 715750
+    },
+    "attach_ns": {
+      "median": 24545625,
+      "p95": 26164542
+    },
+    "import_ns": {
+      "median": 131699271,
+      "p95": 213320250
+    },
+    "rss_bytes": {
+      "median": 158048256,
+      "p95": 160481280
+    },
+    "browser_ns": {
+      "median": 387493000,
+      "p95": 437928000
+    },
+    "wall_ns": {
+      "median": 3350000000,
+      "p95": 3640000000
+    },
+    "cpu_ns": {
+      "median": 660000000,
+      "p95": 700000000
+    },
+    "stages_ns": {
+      "triage": {
+        "median": 542192188,
+        "p95": 613214502
+      },
+      "review-card": {
+        "median": 423165247,
+        "p95": 463394167
+      },
+      "organize-board": {
+        "median": 525341542,
+        "p95": 567909665
+      },
+      "journey": {
+        "median": 411007480,
+        "p95": 439980751
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 223868728,
+        "p95": 276279209
+      },
+      "Expect": {
+        "median": 308089394,
+        "p95": 335943998
+      },
+      "Click": {
+        "median": 767766416,
+        "p95": 806102168
+      },
+      "Reload": {
+        "median": 183895353,
+        "p95": 223589626
+      },
+      "Edit": {
+        "median": 269916874,
+        "p95": 304496333
+      },
+      "Press": {
+        "median": 5489979,
+        "p95": 6415709
+      },
+      "Submit": {
+        "median": 84551875,
+        "p95": 96612002
+      },
+      "Present": {
+        "median": 62343792,
+        "p95": 81221332
+      }
+    },
+    "commands": null,
+    "paired_delta_ns": {
+      "median": 644182853,
+      "p95": 717672630
+    },
+    "slower_than_bplus": 20
+  },
+  {
+    "tool": "playwright",
+    "runs": 20,
+    "failures": 0,
+    "paired_runs": 20,
+    "e2e_ns": {
+      "median": 1737623855,
+      "p95": 1960084793
+    },
+    "setup_ns": {
+      "median": 1113911978,
+      "p95": 1307324917
+    },
+    "total_ns": {
+      "median": 2833100189,
+      "p95": 3256099877
+    },
+    "clicks_ns": {
+      "median": 758473292,
+      "p95": 803179747
+    },
+    "eval_ns": {
+      "median": 252770,
+      "p95": 365584
+    },
+    "attach_ns": {
+      "median": 40364958,
+      "p95": 44955125
+    },
+    "import_ns": {
+      "median": 130386770,
+      "p95": 137953917
+    },
+    "rss_bytes": {
+      "median": 166338560,
+      "p95": 168099840
+    },
+    "browser_ns": {
+      "median": 368273000,
+      "p95": 475463000
+    },
+    "wall_ns": {
+      "median": 3110000000,
+      "p95": 3550000000
+    },
+    "cpu_ns": {
+      "median": 980000000,
+      "p95": 1100000000
+    },
+    "stages_ns": {
+      "triage": {
+        "median": 513982315,
+        "p95": 565566083
+      },
+      "review-card": {
+        "median": 391234751,
+        "p95": 448442208
+      },
+      "organize-board": {
+        "median": 464496332,
+        "p95": 587358121
+      },
+      "journey": {
+        "median": 360535458,
+        "p95": 421034959
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 222488750,
+        "p95": 324835457
+      },
+      "Expect": {
+        "median": 352274919,
+        "p95": 362226667
+      },
+      "Click": {
+        "median": 563128415,
+        "p95": 600742872
+      },
+      "Reload": {
+        "median": 216217271,
+        "p95": 286193458
+      },
+      "Edit": {
+        "median": 194735999,
+        "p95": 217352790
+      },
+      "Press": {
+        "median": 4136875,
+        "p95": 8950875
+      },
+      "Submit": {
+        "median": 89461709,
+        "p95": 116964666
+      },
+      "Present": {
+        "median": 95429750,
+        "p95": 100546290
+      }
+    },
+    "commands": null,
+    "paired_delta_ns": {
+      "median": 427336232,
+      "p95": 708838042
+    },
+    "slower_than_bplus": 20
+  },
+  {
+    "tool": "puppeteer",
+    "runs": 20,
+    "failures": 0,
+    "paired_runs": 20,
+    "e2e_ns": {
+      "median": 2016190688,
+      "p95": 2080736795
+    },
+    "setup_ns": {
+      "median": 1150682749,
+      "p95": 1227615251
+    },
+    "total_ns": {
+      "median": 3161592853,
+      "p95": 3307159667
+    },
+    "clicks_ns": {
+      "median": 1092980895,
+      "p95": 1128624831
+    },
+    "eval_ns": {
+      "median": 143333,
+      "p95": 208125
+    },
+    "attach_ns": {
+      "median": 18698979,
+      "p95": 20303875
+    },
+    "import_ns": {
+      "median": 75804958,
+      "p95": 91046000
+    },
+    "rss_bytes": {
+      "median": 93519872,
+      "p95": 93732864
+    },
+    "browser_ns": {
+      "median": 383262500,
+      "p95": 448830000
+    },
+    "wall_ns": {
+      "median": 3350000000,
+      "p95": 3500000000
+    },
+    "cpu_ns": {
+      "median": 495000000,
+      "p95": 560000000
+    },
+    "stages_ns": {
+      "triage": {
+        "median": 614648727,
+        "p95": 662347501
+      },
+      "review-card": {
+        "median": 454108500,
+        "p95": 476727958
+      },
+      "organize-board": {
+        "median": 536114959,
+        "p95": 549000539
+      },
+      "journey": {
+        "median": 409011063,
+        "p95": 434348086
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 192876354,
+        "p95": 222978876
+      },
+      "Expect": {
+        "median": 414170460,
+        "p95": 422730252
+      },
+      "Click": {
+        "median": 803602978,
+        "p95": 839946543
+      },
+      "Reload": {
+        "median": 161175021,
+        "p95": 183119791
+      },
+      "Edit": {
+        "median": 285239396,
+        "p95": 301162375
+      },
+      "Press": {
+        "median": 3039208,
+        "p95": 3314000
+      },
+      "Submit": {
+        "median": 85245292,
+        "p95": 89540916
+      },
+      "Present": {
+        "median": 67869271,
+        "p95": 71002625
+      }
+    },
+    "commands": null,
+    "paired_delta_ns": {
+      "median": 729485312,
+      "p95": 781315250
+    },
+    "slower_than_bplus": 20
+  },
+  {
+    "tool": "wdio-wire",
+    "runs": 20,
+    "failures": 0,
+    "paired_runs": 20,
+    "e2e_ns": {
+      "median": 1303085898,
+      "p95": 1438765503
+    },
+    "setup_ns": {
+      "median": 1123948082,
+      "p95": 1216252000
+    },
+    "total_ns": {
+      "median": 2426374540,
+      "p95": 2655017503
+    },
+    "clicks_ns": {
+      "median": 441589934,
+      "p95": 476912042
+    },
+    "eval_ns": {
+      "median": 448271,
+      "p95": 724833
+    },
+    "attach_ns": {
+      "median": 25942166,
+      "p95": 33627042
+    },
+    "import_ns": {
+      "median": 199497979,
+      "p95": 229051875
+    },
+    "rss_bytes": {
+      "median": 120971264,
+      "p95": 122109952
+    },
+    "browser_ns": {
+      "median": 388706500,
+      "p95": 466755000
+    },
+    "wall_ns": {
+      "median": 2780000000,
+      "p95": 2980000000
+    },
+    "cpu_ns": {
+      "median": 525000000,
+      "p95": 570000000
+    },
+    "stages_ns": {
+      "triage": {
+        "median": 339662522,
+        "p95": 363060084
+      },
+      "review-card": {
+        "median": 319517794,
+        "p95": 387834374
+      },
+      "organize-board": {
+        "median": 334240229,
+        "p95": 377923332
+      },
+      "journey": {
+        "median": 314776125,
+        "p95": 362686290
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 221011228,
+        "p95": 268643959
+      },
+      "Expect": {
+        "median": 318544461,
+        "p95": 333862127
+      },
+      "Click": {
+        "median": 330626481,
+        "p95": 362272794
+      },
+      "Reload": {
+        "median": 196069146,
+        "p95": 271732000
+      },
+      "Edit": {
+        "median": 114786437,
+        "p95": 130541333
+      },
+      "Press": {
+        "median": 8927896,
+        "p95": 11241458
+      },
+      "Submit": {
+        "median": 80943208,
+        "p95": 98969915
+      },
+      "Present": {
+        "median": 37672189,
+        "p95": 50724833
+      }
+    },
+    "commands": null,
+    "paired_delta_ns": {
+      "median": 18520995,
+      "p95": 149123794
+    },
+    "slower_than_bplus": 12
+  },
+  {
+    "tool": "b-plus-window",
+    "runs": 20,
+    "failures": 0,
+    "paired_runs": 20,
+    "e2e_ns": {
+      "median": 1224452520,
+      "p95": 1343191205
+    },
+    "setup_ns": {
+      "median": 1148637020,
+      "p95": 1375004834
+    },
+    "total_ns": {
+      "median": 2375137516,
+      "p95": 2700401666
+    },
+    "clicks_ns": {
+      "median": 390018501,
+      "p95": 416512712
+    },
+    "eval_ns": {
+      "median": 367604,
+      "p95": 540792
+    },
+    "attach_ns": {
+      "median": 4290041,
+      "p95": 5147000
+    },
+    "import_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "rss_bytes": {
+      "median": 3112960,
+      "p95": 3129344
+    },
+    "browser_ns": {
+      "median": 386703000,
+      "p95": 464656000
+    },
+    "wall_ns": {
+      "median": 2435000000,
+      "p95": 2760000000
+    },
+    "cpu_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "stages_ns": {
+      "triage": {
+        "median": 329915666,
+        "p95": 387836419
+      },
+      "review-card": {
+        "median": 318299979,
+        "p95": 336270417
+      },
+      "organize-board": {
+        "median": 295850915,
+        "p95": 327460123
+      },
+      "journey": {
+        "median": 273930269,
+        "p95": 302006961
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 192690501,
+        "p95": 216797249
+      },
+      "Expect": {
+        "median": 380351229,
+        "p95": 397737248
+      },
+      "Click": {
+        "median": 282740813,
+        "p95": 311907211
+      },
+      "Reload": {
+        "median": 139206666,
+        "p95": 178077875
+      },
+      "Edit": {
+        "median": 107784000,
+        "p95": 114354376
+      },
+      "Press": {
+        "median": 9096771,
+        "p95": 11903500
+      },
+      "Submit": {
+        "median": 75907250,
+        "p95": 89389041
+      },
+      "Present": {
+        "median": 35766457,
+        "p95": 44346667
+      }
+    },
+    "commands": {
+      "median": 132,
+      "p95": 132
+    },
+    "paired_delta_ns": {
+      "median": -67283710,
+      "p95": 71172704
+    },
+    "slower_than_bplus": 3
+  },
+  {
+    "tool": "b-plus-burst-window",
+    "runs": 20,
+    "failures": 0,
+    "paired_runs": 20,
+    "e2e_ns": {
+      "median": 1454570501,
+      "p95": 1496502711
+    },
+    "setup_ns": {
+      "median": 1153590729,
+      "p95": 1439617251
+    },
+    "total_ns": {
+      "median": 2601136666,
+      "p95": 3004140787
+    },
+    "clicks_ns": {
+      "median": 600554188,
+      "p95": 624476292
+    },
+    "eval_ns": {
+      "median": 375146,
+      "p95": 643417
+    },
+    "attach_ns": {
+      "median": 3590937,
+      "p95": 4846125
+    },
+    "import_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "rss_bytes": {
+      "median": 3112960,
+      "p95": 3129344
+    },
+    "browser_ns": {
+      "median": 368082500,
+      "p95": 443642000
+    },
+    "wall_ns": {
+      "median": 2650000000,
+      "p95": 3060000000
+    },
+    "cpu_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "stages_ns": {
+      "triage": {
+        "median": 476676189,
+        "p95": 508311167
+      },
+      "review-card": {
+        "median": 356723061,
+        "p95": 394791793
+      },
+      "organize-board": {
+        "median": 341993564,
+        "p95": 361450374
+      },
+      "journey": {
+        "median": 273357042,
+        "p95": 297357919
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 190980333,
+        "p95": 226770209
+      },
+      "Expect": {
+        "median": 398978061,
+        "p95": 409399212
+      },
+      "Click": {
+        "median": 453597896,
+        "p95": 481248625
+      },
+      "Reload": {
+        "median": 139277542,
+        "p95": 190395832
+      },
+      "Edit": {
+        "median": 146688062,
+        "p95": 155604167
+      },
+      "Press": {
+        "median": 8797166,
+        "p95": 9801374
+      },
+      "Submit": {
+        "median": 77300687,
+        "p95": 82223875
+      },
+      "Present": {
+        "median": 32295334,
+        "p95": 43806498
+      }
+    },
+    "commands": {
+      "median": 132,
+      "p95": 132
+    },
+    "paired_delta_ns": {
+      "median": 171861039,
+      "p95": 221352787
+    },
+    "slower_than_bplus": 19
+  },
+  {
+    "tool": "b-plus-boundary",
+    "runs": 20,
+    "failures": 0,
+    "paired_runs": 20,
+    "e2e_ns": {
+      "median": 1114013295,
+      "p95": 1217551334
+    },
+    "setup_ns": {
+      "median": 1157687166,
+      "p95": 1419557833
+    },
+    "total_ns": {
+      "median": 2272239709,
+      "p95": 2498532958
+    },
+    "clicks_ns": {
+      "median": 287578834,
+      "p95": 311484002
+    },
+    "eval_ns": {
+      "median": 371041,
+      "p95": 604000
+    },
+    "attach_ns": {
+      "median": 3584438,
+      "p95": 5326667
+    },
+    "import_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "rss_bytes": {
+      "median": 3096576,
+      "p95": 3129344
+    },
+    "browser_ns": {
+      "median": 380336000,
+      "p95": 427620000
+    },
+    "wall_ns": {
+      "median": 2320000000,
+      "p95": 2550000000
+    },
+    "cpu_ns": {
+      "median": 0,
+      "p95": 0
+    },
+    "stages_ns": {
+      "triage": {
+        "median": 328343562,
+        "p95": 356644750
+      },
+      "review-card": {
+        "median": 285241750,
+        "p95": 326994083
+      },
+      "organize-board": {
+        "median": 267736625,
+        "p95": 346686791
+      },
+      "journey": {
+        "median": 230096292,
+        "p95": 251506624
+      }
+    },
+    "actions_ns": {
+      "Navigate": {
+        "median": 191142313,
+        "p95": 216225166
+      },
+      "Expect": {
+        "median": 375868689,
+        "p95": 410152291
+      },
+      "Click": {
+        "median": 225107772,
+        "p95": 241269582
+      },
+      "Reload": {
+        "median": 134437375,
+        "p95": 157408208
+      },
+      "Edit": {
+        "median": 61114500,
+        "p95": 69168086
+      },
+      "Press": {
+        "median": 8449833,
+        "p95": 9363458
+      },
+      "Submit": {
+        "median": 75972020,
+        "p95": 83787001
+      },
+      "Present": {
+        "median": 41933397,
+        "p95": 52249002
+      }
+    },
+    "commands": {
+      "median": 132,
+      "p95": 132
+    },
+    "paired_delta_ns": {
+      "median": -160059040,
+      "p95": -86648504
+    },
+    "slower_than_bplus": 1
+  }
+]

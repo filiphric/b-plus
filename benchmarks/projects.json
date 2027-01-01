@@ -1,0 +1,23 @@
+{
+  "zag": {
+    "bplus_only": 7,
+    "playwright_only": 12,
+    "paired": 1257,
+    "bplus_ms": 757235,
+    "playwright_ms": 899068
+  },
+  "affine-local": {
+    "bplus_only": 12,
+    "playwright_only": 10,
+    "paired": 278,
+    "bplus_ms": 1089632,
+    "playwright_ms": 1137402
+  },
+  "blocksuite": {
+    "bplus_only": 56,
+    "playwright_only": 75,
+    "paired": 729,
+    "bplus_ms": 3376044,
+    "playwright_ms": 3643205
+  }
+}
