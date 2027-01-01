@@ -90,6 +90,10 @@ kind `.Assert` shows only its message, where `**` marks names and values:
   action started and, for up to 2 seconds, the fetches, scripts and styles it
   requested. It does not wait a fixed time.
 - Downloads go to `.b-plus-cli/downloads` in the directory you ran `open` from.
+- `b-plus test` starts two browsers at a time, and more only while suites wait. Workers
+  take suites from a directory in `.b-plus/`, where making `suite-3` claims the third.
+- Chrome leaves its profile and a socket in the temporary folder. `b-plus test` gives
+  each run a `/tmp/b-plus-*` folder for them and removes it at the end.
 - Recording takes pictures around each command, so don't time recorded runs. The 18
   demo tests took 4.3 s without a recorder and 12.3 s with one, browser start not
   included (median of 3, Chrome 159, pictures at 2x).

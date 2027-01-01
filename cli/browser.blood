@@ -107,11 +107,14 @@ fn firefox_binary(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
     which("firefox")
 }
 
-fn start(program: str, args: Vec<str>, log: str) -> std.sys.IoChild
-    needs { std.sys.Process }
+/// Start a program that logs to a file. It and the programs it starts keep their
+/// temporary files in `temp`, unless that is "".
+fn start(program: str, args: Vec<str>, log: str, temp: str = "") -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Process }
     fails { Failure } {
     let command = std.sys.command(program)
     for a in args { std.sys.arg(mut command, a) }
+    if !temp.is_empty() { command.env = .Some(env_with_temp(temp)) }
     let options = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .File { path: log.clone(), append: false },
@@ -122,6 +125,51 @@ fn start(program: str, args: Vec<str>, log: str) -> std.sys.IoChild
     }
     try { std.sys.spawn_io(command, options)? } catch {
         e => fail Failure { message: "cannot start $program: $e" },
+    }
+}
+
+/// This program's environment, with another directory for temporary files.
+priv fn env_with_temp(temp: str) -> Vec<str> needs { std.sys.Env } {
+    // Chrome on macOS asks the system, not TMPDIR, unless this last one is set.
+    let names: Vec<str> = if on_windows() { ["TMP", "TEMP"] } else { ["TMPDIR", "MAC_CHROMIUM_TMPDIR"] }
+    let out: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if !names.contains(std.text.ascii_upper_str(name)) { out.push("$name=$value") }
+    }
+    let dir = if on_windows() { temp.replace("/", "\\") } else { temp.clone() }
+    for name in names { out.push("$name=$dir") }
+    out
+}
+
+/// A directory for what this run's browsers keep on disk, or "" to leave that in
+/// the system's. Chrome never clears all of it, and nothing of it is worth keeping.
+fn make_browser_temp(driver: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    // A driver from a Linux distribution can be a snap, which has a /tmp of its own.
+    if std.os.target() is .Linux && !driver.starts_with("${cache_root()?}/") { return "" }
+    // Chrome puts a Unix socket in it, and the path of one may not be long.
+    let base = if on_windows() { plain_path(env("TEMP")) } else { "/tmp" }
+    if base.is_empty() { return "" }
+    let pid = std.sys.Process.pid()
+    // A run that was killed may have left one with the same process ID.
+    for n in 0..100 {
+        let dir = std.path.join(base, "b-plus-$pid-$n")
+        try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            std.sys.IoError { .. } => return "",
+        }
+        return dir
+    }
+    ""
+}
+
+/// Remove it once the browsers were ended.
+fn remove_browser_temp(dir: str) needs { std.sys.Clock, std.sys.Fs } {
+    if dir.is_empty() { return }
+    // The last of Chrome's processes may still be writing.
+    for _ in 0..50 {
+        std.sys.Fs.remove_tree(dir) ?? ()
+        if !exists(dir) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
     }
 }
 
@@ -166,11 +214,12 @@ priv fn free_port() -> u16 needs { std.sys.Net } fails { Failure } {
     port
 }
 
-/// Start ChromeDriver and wait until it serves. Returns it and its URL.
-fn start_chromedriver(driver: str, log: str) -> (std.sys.IoChild, str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Failure } {
+/// Start ChromeDriver and wait until it serves. Returns it and its URL. `temp` is
+/// where it and its browsers keep temporary files, or "" for the system's place.
+fn start_chromedriver(driver: str, log: str, temp: str = "") -> (std.sys.IoChild, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Failure } {
     let port = free_port()?
-    let child = start(driver, ["--port=$port"], log)?
+    let child = start(driver, ["--port=$port"], log, temp)?
     try { let _ = wait_for_marker(mut child, log, "started successfully on port ")? } catch {
         Failure { message } => {
             child.abort()

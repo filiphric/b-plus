@@ -31,6 +31,8 @@ pub struct Suite {
     priv group: u64 = 0,
     /// Position of the next declaration.
     priv next: u64 = 0,
+    /// The browser stopped answering.
+    priv lost: bool = false,
     priv entries: Vec<Entry> = [],
     /// Per group: the position of its first declaration, and its hooks.
     priv starts: Vec<u64> = [],
@@ -160,6 +162,29 @@ priv fn Suite.declare(mut t: Suite, title: str, flag: Flag, body: (mut Page) -> 
         },
         .Test => if position == t.at { t.on_page("", body) },
         _ => {},
+    }
+}
+
+/// Whether this worker runs a group, hooks and all. Of the workers that share a
+/// queue, the first to ask does. One whose browser died takes no more, because it
+/// would only fail them.
+priv fn Suite.takes_group(mut t: Suite, group: u64) -> bool needs { Test } {
+    if t.options.queue.is_empty() { return true }
+    if !t.lost { t.lost = !t.browser_answers() }
+    !t.lost && recorder.claim_suite(t.options.queue, group)
+}
+
+priv fn Suite.browser_answers(mut t: Suite) -> bool needs { Test } {
+    match move t.client.take() {
+        .None => false,
+        .Some(client) => {
+            let answers = try {
+                let _ = client.command("browsingContext.getTree", "{\"maxDepth\":0}")?
+                true
+            } catch { bplus.Error { .. } => false }
+            t.hold(move client)
+            answers
+        },
     }
 }
 
@@ -379,6 +404,7 @@ priv fn Suite.run_chosen(mut t: Suite, body: (mut Suite) -> ()) needs { Test } {
         if t.chosen.contains(i) && !groups.contains(group) { groups.push(group) }
     }
     for group in groups {
+        if !t.takes_group(group) { continue }
         t.only_group = group
         let hooks = t.hooks[group - 1]
         if hooks.before_all || hooks.each || hooks.after_all { t.run_hooked(group, body) } else { t.pass(.Run, body) }
@@ -398,7 +424,7 @@ fn select(entries: Vec<Entry>, o: Options) -> Vec<u64> {
     let only = false
     for e in entries { if e.flag is .Only { only = true } }
     let out: Vec<u64> = []
-    // Each worker takes whole suites, so one suite's tests stay in order.
+    // A shard takes whole suites, so one suite's tests stay in order.
     let groups: Vec<u64> = []
     for i in 0..entries.len() {
         if only && !(entries[i].flag is .Only) { continue }
@@ -457,7 +483,7 @@ priv fn Suite.hold_page(mut t: Suite, move page: Page) needs { Test } {
 /// The browser connection is linear: it must be closed before the suite goes.
 priv fn Suite.dispose(move t: Suite) needs { Test } {
     let Suite {
-        mode: _, options: _, name: _, group: _, next: _, entries: _, starts: _, hooks: _, only_group: _, at: _, page,
+        mode: _, options: _, name: _, group: _, next: _, lost: _, entries: _, starts: _, hooks: _, only_group: _, at: _, page,
         trouble: _, chosen: _, client, recorder: _, results: _,
     } = move t
     match move page {
@@ -494,7 +520,7 @@ priv fn list_or_run(mut t: Suite, o: Options, body: (mut Suite) -> ()) -> u8 nee
         return 0
     }
     if positions.is_empty() {
-        // A worker may get no suite of its own.
+        // A shard may hold no suite.
         if o.shards > 1 { return 0 }
         std.sys.Stdio.eprintln("b-plus: no tests match")
         return 1
@@ -564,6 +590,7 @@ fn drive(mut t: Suite, o: Options, session: recorder.Session, move client: bplus
         .Err(failed) => fail bplus.Error { message: failed.message.clone() },
     }
     t.options.browser_version = session.version.clone()
+    if !o.queue.is_empty() { recorder.join_queue(o.queue) }
     t.run_chosen(body)
     match move t.recorder.take() {
         .Some(rec) => rec.finish()?,

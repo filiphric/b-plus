@@ -7,7 +7,7 @@ priv const CONFIG_TEMPLATE: str = r#"# Settings for `b-plus test`. Everything he
 # page.goto("/login") opens this URL with /login.
 # base_url = "http://localhost:3000"
 
-# Suites run at the same time. Default: half the CPU cores.
+# Most suites to run at the same time. Default: half the CPU cores.
 # workers = 4
 
 # Seconds per test, and per action or assertion.

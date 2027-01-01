@@ -34,7 +34,7 @@ holds `e2e/`.
 
 ```toml
 base_url = "http://localhost:3000"   # page.goto("/login") opens /login here; default: web_server.url
-workers = 4                          # suites at once, default: half the CPU cores
+workers = 4                          # most suites at once, default: half the CPU cores
 timeout = 30                         # seconds per test
 action_timeout = 5                   # seconds per action or assertion
 retries = 0                          # run a failed test again; passing then counts as flaky
@@ -460,6 +460,10 @@ These last until the test ends. `b-plus.toml` sets most of them for every test.
 
 Several filters choose the tests that match any of them: `b-plus test todos login`. With
 several `-g`, a test has to match all.
+
+Every worker has a browser of its own and takes the next suite when it is free. More
+browsers start only while suites wait, so a short run may use fewer than `workers`. If
+a browser crashes, the suite it was running fails and the others go on.
 
 The exit code is 0 when everything passed, 1 otherwise. A test that fails and then
 passes on a retry is reported as flaky and counts as passed. Each retry starts with a

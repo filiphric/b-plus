@@ -55,6 +55,9 @@ struct Options {
     /// Run the suites whose number modulo `shards` is `shard`.
     shard: u64 = 0,
     shards: u64 = 1,
+    /// Directory where the workers of a run take suites from, or "" to run every
+    /// chosen suite.
+    queue: str = "",
     /// Exact suite and test names, from the viewer.
     suites: Vec<str> = [],
     titles: Vec<str> = [],
@@ -151,6 +154,7 @@ fn parse(args: Vec<str>) -> Option<Options> {
                 o.shard = part.0
                 o.shards = part.1
             },
+            "--queue" => { o.queue = value },
             "--suite" => o.suites.push(value),
             "--test" => o.titles.push(value),
             "--filter" => o.filters.push(value),

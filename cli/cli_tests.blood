@@ -215,3 +215,26 @@ test "results and retries take their options" {
     assert shown.flag("no-open")
     assert parse(argv("test --retries=2 login"))?.value("retries") == .Some("2")
 }
+
+test "every run keeps its browsers' files in a folder of its own" {
+    provide { std.sys.Host } {
+        let driver = "${cache_root()?}/browsers/1.2.3.4/chromedriver"
+        let first = make_browser_temp(driver)?
+        defer remove_browser_temp(first)
+        let second = make_browser_temp(driver)?
+        defer remove_browser_temp(second)
+        assert exists(first) && exists(second) && first != second
+        // Chrome adds up to 60 bytes, and a socket path has room for 103.
+        assert on_windows() || first.len() < 40
+
+        std.sys.Fs.make_dir_all(std.path.join(first, "profile/Default"))?
+        remove_browser_temp(first)
+        assert !exists(first) && exists(second)
+
+        let names: Vec<str> = if on_windows() { ["TMP", "TEMP"] } else { ["TMPDIR", "MAC_CHROMIUM_TMPDIR"] }
+        for name in names {
+            let set = [e.clone() for e in env_with_temp(second) if std.text.ascii_upper_str(e).starts_with("$name=")]
+            assert set.len() == 1 && set[0].contains(std.path.file_name(second) ?? "?")
+        }
+    }
+}

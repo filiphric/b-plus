@@ -331,51 +331,103 @@ priv fn spawn_worker(plan: Plan, args: Vec<str>) -> std.sys.IoChild needs { std.
 @derive(Copy)
 priv enum Ending { Finished, Crashed, Interrupted }
 
-/// Run the tests in `workers` processes at once, each taking whole suites.
-priv fn run_workers(plan: Plan, s: Settings, driver: str, workers: u64, trace_dir: str, debug: bool, watcher: std.sys.SignalWatcher) -> Ending
-    needs { std.sys.Process, std.sys.Clock, std.sys.Signals }
+/// Browsers that may be starting at the same time. With one, short suites end
+/// sooner, but as many slow suites as workers take longer than with all at once.
+priv const STARTING: u64 = 2
+
+/// Run the tests in up to `most` processes at once, each with a browser of its
+/// own. They take the next suite whenever they are free. Another one starts only
+/// while suites wait, and few at a time: browsers that start together slow each
+/// other down, and a short run ends before it needs all of them. Returns how it
+/// ended and how many processes there were.
+priv fn run_workers(plan: Plan, s: Settings, driver: str, most: u64, trace_dir: str, debug: bool, watcher: std.sys.SignalWatcher) -> (Ending, u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals }
     fails { Failure } {
+    let recording = !trace_dir.is_empty()
+    let queue = std.path.join(plan.work, "queue-${plan.tag}${std.sys.Process.pid()}")
+    std.sys.Fs.remove_tree(queue) ?? ()
+    make_dirs(queue)?
+    defer std.sys.Fs.remove_tree(queue) ?? ()
+
     let running: Vec<std.sys.IoChild> = []
+    let started: u64 = 0
     let problem = ""
-    for i in 0..workers {
-        let args = session_args(plan, s, driver, i)
-        if trace_dir.is_empty() { args.push("--run") } else {
-            args.push(if debug { "--debug" } else { "--trace" })
-            args.push(trace_dir.clone())
-        }
-        args.push("--report")
-        args.push(plan.report_file(i))
-        if workers > 1 || plan.shards > 1 {
-            // Every shards-th suite is ours, and every workers-th of those is its.
-            args.push("--shard")
-            args.push("${i * plan.shards + plan.shard}/${workers * plan.shards}")
-        }
-        for a in plan.chosen { args.push(a.clone()) }
-        match move try { spawn_worker(plan, args)? } {
-            .Ok(child) => running.push(move child),
-            .Err(failed) => {
-                problem = failed.message.clone()
-                break
-            },
-        }
-    }
     let healthy = true
-    let stopped = !problem.is_empty()
-    for worker in move running {
-        if stopped {
-            worker.abort()
+    let stopped = false
+    // A browser that did not come up. The next one would not either.
+    let refused = false
+    loop {
+        if interrupted(watcher) {
+            stopped = true
+            break
+        }
+        // A recording is one run of one worker, so it has no queue.
+        let seen = if recording { recorder.Progress { claimed: plan.suites } } else { recorder.queue_progress(queue) }
+        let waiting = started == 0 || seen.claimed < plan.suites
+        let starting: u64 = 0
+        let left: Vec<std.sys.IoChild> = []
+        for worker in move running {
+            let up = recording || seen.ready.contains(worker.pid().to_u64())
+            if !up && !waiting {
+                // Nothing is left for a browser that is still starting.
+                worker.abort()
+                continue
+            }
+            let status = try { worker.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+            if status is .None {
+                if !up { starting += 1 }
+                left.push(move worker)
+                continue
+            }
+            let exit = try { worker.wait()? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+            if !(exit is .Code { code: 0 } | .Code { code: 1 }) { healthy = false }
+            if !up { refused = true }
+        }
+        running = move left
+        // One that lost its browser is replaced, but not without end.
+        let wanted = waiting && !refused && starting < STARTING && running.len() < most && started < most + plan.suites
+        if wanted {
+            match move try { spawn_worker(plan, worker_args(plan, s, driver, started, queue, trace_dir, debug))? } {
+                .Ok(child) => running.push(move child),
+                .Err(failed) => {
+                    problem = failed.message.clone()
+                    break
+                },
+            }
+            started += 1
             continue
         }
-        match wait_or_stop(move worker, watcher) {
-            .None => { stopped = true },
-            .Some(exit) => {
-                if !(exit is .Code { code: 0 } | .Code { code: 1 }) { healthy = false }
-            },
-        }
+        if running.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(5))
     }
+    for worker in move running { worker.abort() }
     if !problem.is_empty() { fail Failure { message: move problem } }
     // Ctrl+C reaches the workers too, so one may have ended before we looked.
-    if stopped || interrupted(watcher) { Ending.Interrupted } else if healthy { Ending.Finished } else { Ending.Crashed }
+    let ending = if stopped || interrupted(watcher) { Ending.Interrupted } else if healthy { Ending.Finished } else { Ending.Crashed }
+    (ending, started)
+}
+
+/// The arguments of worker number `n`, whose old report goes.
+priv fn worker_args(plan: Plan, s: Settings, driver: str, n: u64, queue: str, trace_dir: str, debug: bool) -> Vec<str>
+    needs { std.sys.Fs } {
+    let report = plan.report_file(n)
+    std.sys.Fs.remove(report) ?? ()
+    let args = session_args(plan, s, driver, n)
+    if trace_dir.is_empty() {
+        for a in ["--run", "--queue", queue.clone()] { args.push(a.clone()) }
+    } else {
+        args.push(if debug { "--debug" } else { "--trace" })
+        args.push(trace_dir.clone())
+    }
+    args.push("--report")
+    args.push(report)
+    if plan.shards > 1 {
+        // Every shards-th suite is for this machine. Its workers share them.
+        args.push("--shard")
+        args.push("${plan.shard}/${plan.shards}")
+    }
+    for a in plan.chosen { args.push(a.clone()) }
+    args
 }
 
 @derive(std.Json)
@@ -540,10 +592,10 @@ priv fn reap_firefox(plan: Plan, workers: u64) needs { std.sys.Fs, std.sys.Proce
 }
 
 /// Start ChromeDriver, unless there is none because every project uses Firefox.
-priv fn maybe_driver(driver: str, log: str) -> (Option<std.sys.IoChild>, str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Failure } {
+priv fn maybe_driver(driver: str, log: str, temp: str) -> (Option<std.sys.IoChild>, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Failure } {
     if driver.is_empty() { return (.None, "") }
-    let (process, url) = start_chromedriver(driver, log)?
+    let (process, url) = start_chromedriver(driver, log, temp)?
     (.Some(move process), url)
 }
 
@@ -578,7 +630,9 @@ priv fn run_in_browser(parts: Vec<Part>, root: str, inv: Invocation, watcher: st
 
     let server = start_server(parts[0].settings, root, std.path.join(results_dir, "web-server.log"), watcher)?
     defer stop(move server)
-    let (driver_process, url) = maybe_driver(driver, std.path.join(parts[0].plan.work, "chromedriver.log"))?
+    let temp = if driver.is_empty() { "" } else { make_browser_temp(driver)? }
+    defer remove_browser_temp(temp)
+    let (driver_process, url) = maybe_driver(driver, std.path.join(parts[0].plan.work, "chromedriver.log"), temp)?
     defer stop(move driver_process)
 
     if inv.flag("ui") {
@@ -594,7 +648,7 @@ priv fn run_in_browser(parts: Vec<Part>, root: str, inv: Invocation, watcher: st
     let most: u64 = 0
     for part in parts { most = std.num.max(most, workers_for(part, inv)) }
     let across = if parts.len() > 1 { " for ${parts.len()} projects" } else { "" }
-    say("Running ${plural(total, "test")}$across using ${plural(most, "worker")}\n")
+    say("Running ${plural(total, "test")}$across using ${if most > 1 { "up to " } else { "" }}${plural(most, "worker")}\n")
     if tracing && parts.any({ part => part.settings.retries > 0 }) { say("A recording runs each test once, without retries.\n") }
 
     let started_ms = (std.time.wall_ns() / 1_000_000).to_u64()
@@ -604,14 +658,21 @@ priv fn run_in_browser(parts: Vec<Part>, root: str, inv: Invocation, watcher: st
     let worst = Ending.Finished
     for part in parts {
         if part.plan.total == 0 { continue }
-        let workers = workers_for(part, inv)
-        for i in 0..workers { std.sys.Fs.remove(part.plan.report_file(i)) ?? () }
+        let most = workers_for(part, inv)
         let trace_dir = if tracing { std.path.join(part.plan.output, "trace") } else { "" }
         if tracing { recordings.push(trace_dir.clone()) }
-        let ending = try { run_workers(part.plan, part.settings, url, workers, trace_dir, debug, watcher)? }
+        let ran = try { run_workers(part.plan, part.settings, url, most, trace_dir, debug, watcher)? }
+        // A worker that replaced one whose browser died has a number past `most`.
+        let (ending, workers) = match ran {
+            .Ok(done) => done,
+            .Err(failed) => {
+                reap_firefox(part.plan, most + part.plan.suites)
+                fail Failure { message: failed.message.clone() }
+            },
+        }
         reap_firefox(part.plan, workers)
         for r in worker_results(part.plan, part.settings, workers) { results.push(r.clone()) }
-        match ending? {
+        match ending {
             .Interrupted => {
                 worst = Ending.Interrupted
                 break
