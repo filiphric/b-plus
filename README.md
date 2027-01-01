@@ -2,14 +2,8 @@
 
 # b-plus
 
-**The fastest test automation framework in the world.**
+**The fastest test automation framework in the world. Built for your agents.**
 
-Test your web app, drive a browser from the terminal, and give your coding agent a
-browser of its own with the [B+ CLI](#b-cli).
-
-b-plus beat Playwright and Puppeteer in **60 out of 60 rounds** across two
-Trello workloads in Chrome. On the 18-test suite, peak client memory was
-**3 MiB** for b-plus and **192 MiB** for Playwright.
 [See the benchmarks ↓](#benchmarks)
 
 ![The test runner window: tests on the left, the page with the used element marked in the middle, the steps of the test on the right](assets/window.png)
