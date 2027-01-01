@@ -50,30 +50,31 @@ installation, use `npx bp` in its place. Both names work in npm scripts.
 
 ### Trello · 18 tests in Chrome
 
-b-plus had the shortest median wall time (**3.79 s**) and lowest peak client
+b-plus had the shortest median wall time (**3.90 s**) and lowest peak client
 memory (**3 MiB**, excluding Chrome and ChromeDriver). After setup, WebdriverIO
-ran the steps slightly faster (3.204 s vs. 3.233 s).
+ran the steps slightly faster (3.222 s vs. 3.292 s). Selenium and WebdriverIO
+checked the page every 10 ms while waiting. Selenium’s default is 500 ms.
 
-<img src="assets/benchmark-wall.png" width="49%" alt="Median client wall time in seconds. b-plus 3.79, WebdriverIO 4.02, Playwright 5.01, Puppeteer 5.35."> <img src="assets/benchmark-memory.png" width="49%" alt="Median peak client memory in MiB. b-plus 3, WebdriverIO 189.2, Playwright 192.1, Puppeteer 90.7.">
-
-[All rounds](benchmarks/rounds.csv) · [Trello results](benchmarks/trello.json) · [80-card boards](benchmarks/boards.json)
+<img src="assets/benchmark-wall.png" width="49%" alt="Median client wall time in seconds. b-plus 3.90, WebdriverIO 4.08, Selenium 4.92, Playwright 5.17, Puppeteer 5.59."> <img src="assets/benchmark-memory.png" width="49%" alt="Median peak client memory in MiB. b-plus 3, WebdriverIO 190, Selenium 126.4, Playwright 198.4, Puppeteer 90.9.">
 
 ### Full command · todo app
 
 Median time from launch to exit, including browser startup and shutdown.
-The 10-test run used defaults. For 50 tests we disabled Cypress’s typing delay.
+For 50 tests we disabled Cypress’s typing delay. Selenium ran with `mvn test` and
+gave every test its own cookies and storage, as b-plus and Playwright do.
 
-<img src="assets/benchmark-command.png" width="49%" alt="10 tests with default settings. b-plus 2.241 s, Playwright 2.500 s, Cypress 4.515 s."> <img src="assets/benchmark-long.png" width="49%" alt="50 tests with Cypress typing delay disabled. b-plus 8.641 s, Playwright 8.771 s, Cypress 13.708 s.">
+<img src="assets/benchmark-command.png" width="49%" alt="10 tests. b-plus 2.481 s, Playwright 2.688 s, Selenium 4.815 s, Cypress 5.020 s."> <img src="assets/benchmark-long.png" width="49%" alt="50 tests with Cypress typing delay disabled. b-plus 8.935 s, Playwright 9.332 s, Selenium 13.653 s, Cypress 13.731 s.">
 
-Both benchmarks used headless Chrome for Testing 159.0.8154.112 on an M4 Pro.
-[Todo results](benchmarks/todo.csv)
+Both benchmarks used headless Chrome for Testing 159.0.8154.112 on an M4 Pro,
+with Selenium 4.55.0 on Java 17.
 
 ### Existing Playwright suites
 
 The experimental b-plus driver saved **7 min 37 s** in summed test time
 across 2,264 tests both drivers passed in Zag, AFFiNE and BlockSuite.
 This excludes 97 Playwright-only and 75 b-plus-only passes.
-[Results by project](benchmarks/projects.json)
+
+[All benchmark results and code →](benchmarks/README.md)
 
 ## What you can do
 

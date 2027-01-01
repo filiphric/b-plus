@@ -1,0 +1,18 @@
+<!doctype html>
+<title>Todos</title>
+<h1>Todos</h1>
+<form>
+  <input placeholder="What needs doing?">
+  <button>Add</button>
+</form>
+<ul></ul>
+<script>
+  document.querySelector('form').onsubmit = event => {
+    event.preventDefault();
+    const input = document.querySelector('input');
+    const item = document.createElement('li');
+    item.textContent = input.value;
+    document.querySelector('ul').append(item);
+    input.value = '';
+  };
+</script>
