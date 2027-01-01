@@ -5,6 +5,7 @@ namespace e2e
 enum Command { List, Run, Trace, Quit }
 
 struct Options {
+    debug: bool = false,
     command: Command = .Run,
     /// WebDriver server on this machine that starts the browser.
     driver: str = "",
@@ -22,11 +23,41 @@ struct Options {
     output: str = "test-results",
     test_timeout_ms: u64 = 30_000,
     action_timeout_ms: u64 = 5000,
+    /// Times a failed test is run again. Recorded runs never retry.
+    retries: u64 = 0,
     width: u64 = 1280,
     height: u64 = 720,
+    /// Device pixel ratio times 100, or 0 for the browser's own.
+    scale_percent: u64 = 0,
+    /// The project of b-plus.toml the run is for, or "".
+    label: str = "",
+    /// "chrome" through `driver`, or "firefox", which each run starts itself.
+    browser: str = "chrome",
+    browser_version: str = "",
+    /// The program of Firefox, whether it shows, and where its profile goes.
+    firefox: str = "",
+    headed: bool = false,
+    profile: str = "",
+    /// Settings about the device, as name and value.
+    emulate: Vec<(str, str)> = [],
+    /// CSS media features in effect.
+    media: Vec<(str, str)> = [],
+    /// Storage state file every test starts with, or "".
+    state: str = "",
+    /// Where the pictures of expect_screenshot are, and whether to redo them.
+    snapshots: str = "snapshots",
+    update_snapshots: bool = false,
+    /// Record each test on its own: "on", "retain-on-failure",
+    /// "on-first-retry" or "".
+    record: str = "",
+    /// "on", "retain-on-failure" or "". Firefox only.
+    video: str = "",
     /// Run the suites whose number modulo `shards` is `shard`.
     shard: u64 = 0,
     shards: u64 = 1,
+    /// Directory where the workers of a run take suites from, or "" to run every
+    /// chosen suite.
+    queue: str = "",
     /// Exact suite and test names, from the viewer.
     suites: Vec<str> = [],
     titles: Vec<str> = [],
@@ -34,9 +65,11 @@ struct Options {
     /// `filters`, and every one of `grep`.
     filters: Vec<str> = [],
     grep: Vec<str> = [],
+    /// Text that must not occur there.
+    grep_invert: Vec<str> = [],
 }
 
-const USAGE: str = "usage: tests --driver URL --caps FILE [--app URL] (--run | --list | --trace DIR | --quit DIR)"
+const USAGE: str = "usage: tests --driver URL --caps FILE [--app URL] (--run | --list | --trace DIR | --debug DIR | --quit DIR)"
 
 priv fn number(text: str) -> Option<u64> {
     try { .Some(std.num.parse_u64(text)?) } catch {
@@ -64,9 +97,15 @@ fn parse(args: Vec<str>) -> Option<Options> {
             i += 1
             continue
         }
+        if name == "--headed" || name == "--update-snapshots" {
+            if name == "--headed" { o.headed = true } else { o.update_snapshots = true }
+            i += 1
+            continue
+        }
         if i + 1 >= args.len() { return .None }
         let value = args[i + 1].clone()
         match name {
+            "--debug" => { o.command = .Trace; o.debug = true; o.dir = value },
             "--trace" => { o.command = .Trace; o.dir = value },
             "--quit" => { o.command = .Quit; o.dir = value },
             "--driver" => { o.driver = value },
@@ -83,6 +122,27 @@ fn parse(args: Vec<str>) -> Option<Options> {
                 let .Some(n) = number(value) else { return .None }
                 o.action_timeout_ms = n
             },
+            "--retries" => {
+                let .Some(n) = number(value) else { return .None }
+                o.retries = n
+            },
+            "--label" => { o.label = value },
+            "--scale" => {
+                let .Some(n) = number(value) else { return .None }
+                o.scale_percent = n
+            },
+            "--browser" => { o.browser = value },
+            "--firefox" => { o.firefox = value },
+            "--profile" => { o.profile = value },
+            "--state" => { o.state = value },
+            "--snapshots" => { o.snapshots = value },
+            "--record" => { o.record = value },
+            "--video" => { o.video = value },
+            "--emulate" => {
+                let parts = std.text.splitn(value, "=", 2)
+                if parts.len() != 2 { return .None }
+                o.emulate.push((parts[0].clone(), parts[1].clone()))
+            },
             "--viewport" => {
                 let .Some(size) = pair(value, "x") else { return .None }
                 o.width = size.0
@@ -94,10 +154,12 @@ fn parse(args: Vec<str>) -> Option<Options> {
                 o.shard = part.0
                 o.shards = part.1
             },
+            "--queue" => { o.queue = value },
             "--suite" => o.suites.push(value),
             "--test" => o.titles.push(value),
             "--filter" => o.filters.push(value),
             "--grep" => o.grep.push(value),
+            "--grep-invert" => o.grep_invert.push(value),
             _ => return .None,
         }
         i += 2

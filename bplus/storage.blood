@@ -1,0 +1,187 @@
+namespace bplus
+
+// Cookies, localStorage and storage state in Playwright's file format.
+
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub path: str = "/",
+    /// Seconds since the epoch, or -1 for a session cookie.
+    pub expires: i64 = -1,
+    pub http_only: bool = false,
+    pub secure: bool = false,
+    /// "Strict", "Lax" or "None".
+    pub same_site: str = "Lax",
+}
+
+/// The localStorage of one origin.
+pub struct Origin {
+    pub origin: str,
+    pub items: Vec<(str, str)>,
+}
+
+pub struct State {
+    pub cookies: Vec<Cookie>,
+    pub origins: Vec<Origin>,
+}
+
+priv fn capitalized(word: str) -> str {
+    if word == "strict" { return "Strict" }
+    if word == "none" { return "None" }
+    "Lax"
+}
+
+priv fn parse_cookies(raw: str) -> Vec<Cookie> fails { std.json.Bad } {
+    let out: Vec<Cookie> = []
+    let list = std.json.Cursor.new(raw).field("result")?.field("cookies")?
+    while list.next_elem()? is .Some(c) {
+        let value = c.field("value")?
+        out.push(Cookie {
+            name: c.field("name")?.as_str()?,
+            value: value.str_or("value", "")?,
+            domain: c.str_or("domain", "")?,
+            path: c.str_or("path", "/")?,
+            expires: c.opt_i64("expiry")? ?? -1,
+            http_only: c.bool_or("httpOnly", false)?,
+            secure: c.bool_or("secure", false)?,
+            same_site: capitalized(c.str_or("sameSite", "lax")?),
+        })
+    }
+    out
+}
+
+/// Cookies live in a user context. Without one this means the default one.
+priv fn partition(user_context: str) -> str {
+    if user_context.is_empty() { return "" }
+    "\"partition\":{\"type\":\"storageKey\",\"userContext\":${std.json.encode(user_context)}}"
+}
+
+pub fn Client.cookies(mut c: Client, user_context: str = "") -> Vec<Cookie>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let raw = c.command("storage.getCookies", "{${partition(user_context)}}")?
+    try { parse_cookies(raw)? } catch { std.json.Bad { .. } => fail Error { message: "invalid cookie reply" } }
+}
+
+pub fn Client.set_cookie(mut c: Client, cookie: Cookie, user_context: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let fields: Vec<str> = [
+        "\"name\":${std.json.encode(cookie.name)}",
+        "\"value\":{\"type\":\"string\",\"value\":${std.json.encode(cookie.value)}}",
+        "\"domain\":${std.json.encode(cookie.domain)}",
+        "\"path\":${std.json.encode(cookie.path)}",
+        "\"httpOnly\":${cookie.http_only}",
+        "\"secure\":${cookie.secure}",
+        "\"sameSite\":${std.json.encode(std.text.ascii_lower_str(cookie.same_site))}",
+    ]
+    if cookie.expires >= 0 { fields.push("\"expiry\":${cookie.expires}") }
+    let scope = if user_context.is_empty() { "" } else { ",${partition(user_context)}" }
+    let _ = c.command("storage.setCookie", "{\"cookie\":{${std.text.join(fields, ",")}}$scope}")?
+}
+
+/// Delete the cookies with this name, or all of them.
+pub fn Client.delete_cookies(mut c: Client, name: str = "", user_context: str = "")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let fields: Vec<str> = []
+    if !name.is_empty() { fields.push("\"filter\":{\"name\":${std.json.encode(name)}}") }
+    if !user_context.is_empty() { fields.push(partition(user_context)) }
+    let _ = c.command("storage.deleteCookies", "{${std.text.join(fields, ",")}}")?
+}
+
+priv fn cookie_json(c: Cookie) -> str {
+    "{\"name\":${std.json.encode(c.name)},\"value\":${std.json.encode(c.value)},\"domain\":${std.json.encode(c.domain)},\"path\":${std.json.encode(c.path)},\"expires\":${c.expires},\"httpOnly\":${c.http_only},\"secure\":${c.secure},\"sameSite\":${std.json.encode(c.same_site)}}"
+}
+
+priv fn origin_json(o: Origin) -> str {
+    let items: Vec<str> = []
+    for item in o.items { items.push("{\"name\":${std.json.encode(item.0)},\"value\":${std.json.encode(item.1)}}") }
+    "{\"origin\":${std.json.encode(o.origin)},\"localStorage\":[${std.text.join(items, ",")}]}"
+}
+
+/// The state as a storage state file.
+pub fn state_json(s: State) -> str {
+    let cookies: Vec<str> = []
+    for c in s.cookies { cookies.push(cookie_json(c)) }
+    let origins: Vec<str> = []
+    for o in s.origins { origins.push(origin_json(o)) }
+    let body = "{\"cookies\":[${std.text.join(cookies, ",")}],\"origins\":[${std.text.join(origins, ",")}]}"
+    try { std.json.format_pretty(body)? } catch { std.json.Bad { .. } => body.clone() }
+}
+
+priv fn parse_origin(o: std.json.Cursor) -> Origin fails { std.json.Bad } {
+    let items: Vec<(str, str)> = []
+    if o.opt_field("localStorage")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(e) { items.push((e.field("name")?.as_str()?, e.field("value")?.as_str()?)) }
+    }
+    Origin { origin: o.field("origin")?.as_str()?, items }
+}
+
+/// Read a storage state file.
+pub fn parse_state(text: str) -> State fails { std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let cookies: Vec<Cookie> = []
+    if root.opt_field("cookies")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(c) {
+            // Playwright writes fractional seconds here.
+            let expires: i64 = if c.opt_f64("expires")? is .Some(e) { e.to_i64() } else { -1 }
+            cookies.push(Cookie {
+                name: c.field("name")?.as_str()?,
+                value: c.field("value")?.as_str()?,
+                domain: c.field("domain")?.as_str()?,
+                path: c.str_or("path", "/")?,
+                expires,
+                http_only: c.bool_or("httpOnly", false)?,
+                secure: c.bool_or("secure", false)?,
+                same_site: c.str_or("sameSite", "Lax")?,
+            })
+        }
+    }
+    let origins: Vec<Origin> = []
+    if root.opt_field("origins")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(o) { origins.push(parse_origin(o)?) }
+    }
+    State { cookies, origins }
+}
+
+/// The localStorage of the current page, or None for a page without an origin.
+pub fn Client.local_storage(mut c: Client) -> Option<Origin>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let atom = "() => location.origin === 'null' ? '' : JSON.stringify({origin: location.origin, localStorage: Object.entries(localStorage).map(([name, value]) => ({name, value}))})"
+    let text = string_value(c.call_function(atom)?)?
+    if text.is_empty() { return .None }
+    try { .Some(parse_origin(std.json.Cursor.new(text))?) } catch {
+        std.json.Bad { .. } => fail Error { message: "invalid localStorage reply" },
+    }
+}
+
+/// Add entries to the localStorage of the current page.
+pub fn Client.fill_local_storage(mut c: Client, items: Vec<(str, str)>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let pairs: Vec<str> = []
+    for item in items { pairs.push("[${std.json.encode(item.0)},${std.json.encode(item.1)}]") }
+    let list = std.json.encode("[${std.text.join(pairs, ",")}]")
+    let _ = c.call_function("data => { for (const [k, v] of JSON.parse(data)) localStorage.setItem(k, v); }", "[{\"type\":\"string\",\"value\":$list}]")?
+}
+
+/// Set an origin's localStorage without asking its server: on a blank page that
+/// stands in for it. Leaves the current tab on that page.
+pub fn Client.visit_origin(mut c: Client, o: Origin)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let address = "${o.origin}/__b-plus_state__"
+    c.route(Route { pattern: address.clone(), body: "<!doctype html>", content_type: "text/html", fulfill: true, headers: [], remove_headers: [] })?
+    let outcome = try {
+        c.navigate(address)?
+        c.fill_local_storage(o.items)?
+    }
+    let _ = c.unroute(address)?
+    outcome?
+}

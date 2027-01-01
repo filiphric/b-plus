@@ -51,7 +51,7 @@ test "the history lists runs with commands, newest first" {
         assert found[0].ended
         assert found[0].totals == Totals { passed: 1, failed: 1, pending: 0 }
         assert found[0].tests.len() == 2
-        let first = found[0].tests[0]
+        let first = found[0].tests[0].clone()
         assert (first.suite, first.title, first.commands, first.spent_us) == ("boards", "creates a board", 4, 350_000)
         assert first.status is .Passed
         assert history(place.join("missing")?).is_empty()

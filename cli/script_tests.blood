@@ -1,0 +1,84 @@
+namespace bpcli
+
+priv fn did(mut s: Script, now: u64, kind: str, target: str, text: str = "") {
+    s.act(now, "A", Act { kind: kind.clone(), target: target.clone(), text: text.clone() })
+}
+
+priv fn started() -> Script {
+    let s = Script { base_url: "http://localhost:3000" }
+    s.start("A")
+    s
+}
+
+test "actions become lines once nothing can change them" {
+    let s = started()
+    s.loading(1, "A", "http://localhost:3000/login")
+    did(mut s, 5000, "fill", "getByLabel('Name')", "Ann \"$$5\"\n")
+    did(mut s, 5100, "check", "#terms")
+    assert s.ready(5050) == ["page.goto(\"/login\")?"]
+    assert s.ready(5650) == [r#"page.fill("getByLabel('Name')", "Ann \"$$5\"\n")?"#]
+    assert s.end() == [r##"page.check("#terms")?"##]
+}
+
+test "two clicks in a row are a double click, on one element" {
+    let s = started()
+    did(mut s, 100, "click", "#a")
+    did(mut s, 200, "click", "#b")
+    did(mut s, 300, "dblclick", "#b")
+    assert s.end() == [r##"page.click("#a")?"##, r##"page.dblclick("#b")?"##]
+}
+
+test "a page that an action opens is not a goto" {
+    let s = started()
+    s.loading(1, "A", "http://localhost:3000/")
+    did(mut s, 4000, "click", "text=Next")
+    s.loading(4300, "A", "http://localhost:3000/next")
+    s.loading(9000, "A", "https://example.com/")
+    s.loading(15000, "A", "https://example.com/")
+    assert s.end() == [r#"page.goto("/")?"#, r#"page.click("text=Next")?"#, r#"page.goto("https://example.com/")?"#, "page.reload()?"]
+}
+
+test "tabs of the page and of the person" {
+    let s = started()
+    did(mut s, 100, "click", "text=Open")
+    s.opened(150, "B", true)
+    s.act(1000, "B", Act { kind: "click", target: "#b" })
+    s.act(2000, "A", Act { kind: "click", target: "#a" })
+    s.opened(3000, "C", false)
+    s.closed(9000, "C")
+    did(mut s, 9100, "press", "", "Enter")
+    assert s.end() == [
+        r#"page.wait_for_popup { p => try p.click("text=Open") }?"#, r##"page.click("#b")?"##,
+        "page.select_tab(0)?", r##"page.click("#a")?"##, "page.new_tab()?", "page.select_tab(0)?", r#"page.press("Enter")?"#,
+    ]
+}
+
+test "tabs that go with the browser are not closed by the test" {
+    let s = started()
+    did(mut s, 100, "click", "#a")
+    s.closed(5000, "A")
+    assert s.over()
+    assert s.end() == [r##"page.click("#a")?"##]
+}
+
+test "frames, held keys, dialogs, downloads and checks" {
+    let s = started()
+    s.act(1, "A", Act { kind: "click", target: "#pay" }, "frameLocator('#f').")
+    s.act(2, "A", Act { kind: "click", target: "getByText('Go')", modifiers: ["Shift"] }, "frameLocator('#f').")
+    s.downloading()
+    s.answered(3, true, "")
+    s.answered(4, false, "x")
+    did(mut s, 5, "expect_checked", "#c", "false")
+    did(mut s, 6, "expect_text", "#t", "Hi")
+    assert s.end() == [
+        r#"page.click("frameLocator('#f').locator('#pay')")?"#,
+        r#"let _ = page.wait_for_download { p => try p.click_with("frameLocator('#f').getByText('Go')", e2e.Click { modifiers: ["Shift"] }) }?"#,
+        "page.accept_dialog()?", "page.dismiss_dialog()?", r##"page.expect_checked("#c", false)?"##, r##"page.expect_text("#t", "Hi")?"##,
+    ]
+}
+
+test "a suite is named after its file" {
+    assert suite_name("") == "recorded"
+    assert suite_name("/a/tests/Check-out 2.blood") == "check_out_2"
+    assert suite_name("2.blood") == "recorded"
+}

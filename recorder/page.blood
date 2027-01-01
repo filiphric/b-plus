@@ -68,7 +68,7 @@ priv fn view_atom() -> str {
 }
 
 priv fn current_context(mut page: bplus.Client) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { bplus.Error } {
     let raw = page.command("browsingContext.getTree", r#"{"maxDepth":0}"#)?
     try {
@@ -82,7 +82,7 @@ priv fn current_context(mut page: bplus.Client) -> str
 /// names, a JSON string with a selector or a JavaScript function. A document
 /// that is going away answers with an empty view.
 priv fn observe(mut page: bplus.Client, context: str, find: str, ms: u64, scroll: bool) -> View
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let expression = std.json.encode("(${view_atom()})($find,$ms,$scroll)")
     let params = "{\"target\":{\"context\":$context,\"sandbox\":\"b-plus-trace\"},\"expression\":$expression,\"awaitPromise\":true}"
     try {

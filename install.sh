@@ -11,7 +11,7 @@
 #   B_PLUS_NO_MODIFY_PATH  set to 1 to leave shell startup files alone
 set -eu
 
-BLOOD_RELEASE=0.0.22
+BLOOD_RELEASE=0.0.30
 REPO=${B_PLUS_REPO:-filiphric/b-plus}
 GITHUB=${B_PLUS_GITHUB:-https://github.com}
 
@@ -167,7 +167,8 @@ detect_platform() {
   case "$(uname -s)" in
     Darwin) os=darwin ;;
     Linux) os=linux ;;
-    *) die "b-plus runs on macOS and Linux" ;;
+    MINGW* | MSYS* | CYGWIN*) die "On Windows, install b-plus from PowerShell: irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex" ;;
+    *) die "b-plus runs on macOS, Linux and Windows" ;;
   esac
   case "$(uname -m)" in
     arm64 | aarch64) arch=arm64 ;;
@@ -224,6 +225,15 @@ check_tools() {
     has clang || missing "Tests need clang 16 or newer: install it with your package manager"
     has git || missing "Tests need git: install it with your package manager"
     has unzip || missing "Downloading Chrome needs unzip: install it with your package manager"
+    # What the test runner window draws with. Servers and CI go without.
+    if [ -x "$dest/bin/b-plus-ui" ]; then
+      "$dest/bin/b-plus-ui" --help >"$log" 2>&1 || true
+      library=$(sed -n 's/.*loading shared libraries: \([^:]*\):.*/\1/p' "$log")
+      if [ -z "$library" ] && has ldconfig && ! ldconfig -p | grep -q 'libvulkan\.so\.1'; then library=libvulkan.so.1; fi
+      if [ -n "$library" ]; then
+        missing "b-plus test --ui needs $library. Debian and Ubuntu: sudo apt install libvulkan1 mesa-vulkan-drivers libwayland-client0 libxkbcommon0 libxcb-randr0 libharfbuzz0b libfontconfig1"
+      fi
+    fi
   fi
 }
 
@@ -233,7 +243,18 @@ compile() { (cd "$1" && "$blood" pkg fetch && "$blood" build "$2" -o "$3"); }
 build_from() {
   has git || die "git is needed to build b-plus from source"
   run "Building b-plus" compile "$1" bpcli.main bin/b-plus || die_with_log "b-plus did not build"
-  if [ "$os" = darwin ]; then
+  window=1
+  if [ "$os" = linux ]; then
+    # It needs more than b-plus does, which this names when it is not there.
+    if BLOOD_CC=$(sh "$1/scripts/linux-ui.sh" 2>"$log"); then
+      export BLOOD_CC
+    else
+      window=
+      missing "No test runner window (b-plus test --ui), because it cannot be built here:"
+      sed 's/^/    /' "$log"
+    fi
+  fi
+  if [ -n "$window" ]; then
     run "Building the test window" compile "$1" viewer.main bin/b-plus-ui ||
       missing "The test runner window did not build, so b-plus test --ui will not work"
   fi

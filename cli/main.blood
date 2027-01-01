@@ -2,10 +2,15 @@ namespace bpcli
 
 pub fn main() -> u8
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix } {
-    let argv = std.os.args()
-    // How `open` starts a session process.
-    if argv.len() == 2 && argv[0] == "__daemon" { return run_daemon(argv[1]) }
-    // What `test --ui` runs before each run of the tests.
-    if argv.len() == 2 && argv[0] == "__ui-build" { return ui_build(argv[1]) }
-    run_client(argv)
+    // Downloads of browsers and fetches of the tests go over HTTPS with Blood's
+    // own TLS, as before Blood 0.0.27 made it a capability of its own.
+    provide { tls.Unaudited } {
+        let argv = std.os.args()
+        // How `open` starts a session process.
+        if argv.len() == 2 && argv[0] == "__daemon" { return run_daemon(argv[1]) }
+        // What `test --ui` runs before each run of the tests.
+        if argv.len() == 2 && argv[0] == "__ui-build" { return ui_build(argv[1]) }
+        if argv.len() > 2 && argv[0] == "__ui-run" { return ui_run(argv[1], argv.view_of()[2..].to_vec()) }
+        run_client(argv)
+    }
 }

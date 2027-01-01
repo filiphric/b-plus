@@ -1,0 +1,112 @@
+namespace e2e
+
+// A clock the test controls, in place of the page's own.
+
+/// (at, still) => replaces Date, and with `still` timers and animation frames
+/// too, which then only move in `advance`. Runs in the page's realm, before its
+/// scripts. b-plus waits in a realm of its own, on real time.
+priv fn clock_atom() -> str {
+    r#"(at, still) => {
+  const known = globalThis.__bplusClock;
+  if (known) { known.now = at; return; }
+  const RealDate = Date;
+  const clock = {now: at};
+  Object.defineProperty(globalThis, '__bplusClock', {value: clock});
+  const Fake = function Date(...args) {
+    if (!new.target) return new RealDate(clock.now).toString();
+    const made = args.length ? new RealDate(...args) : new RealDate(clock.now);
+    return Object.setPrototypeOf(made, new.target.prototype);
+  };
+  Fake.prototype = RealDate.prototype;
+  Fake.prototype.constructor = Fake;
+  Object.assign(Fake, {now: () => clock.now, parse: RealDate.parse, UTC: RealDate.UTC});
+  globalThis.Date = Fake;
+  if (!still) return;
+  const start = at, origin = performance.timeOrigin;
+  const due = new Map();
+  let last = 0;
+  const add = (fn, wait, args, every) => {
+    due.set(++last, {at: clock.now + Math.max(every ? 1 : 0, Number(wait) || 0), fn, args, every});
+    return last;
+  };
+  const drop = id => { due.delete(Number(id)); };
+  const call = (fn, args) => {
+    try { typeof fn === 'function' ? fn(...args) : (0, eval)(String(fn)); } catch (e) { reportError(e); }
+  };
+  globalThis.setTimeout = (fn, wait, ...args) => add(fn, wait, args);
+  globalThis.setInterval = (fn, wait, ...args) => add(fn, wait, args, Math.max(1, Number(wait) || 0));
+  globalThis.clearTimeout = globalThis.clearInterval = drop;
+  globalThis.requestAnimationFrame = fn => { const id = add(() => fn(performance.now()), 16 - (clock.now - start) % 16, []); return id; };
+  globalThis.cancelAnimationFrame = drop;
+  globalThis.requestIdleCallback = fn => add(() => fn({didTimeout: false, timeRemaining: () => 50}), 1, []);
+  globalThis.cancelIdleCallback = drop;
+  Performance.prototype.now = () => clock.now - start;
+  Object.defineProperty(Performance.prototype, 'timeOrigin', {get: () => start, configurable: true});
+  // Promise callbacks run between timers, as they do in real time.
+  const channel = new MessageChannel();
+  const turn = () => new Promise(done => { channel.port1.onmessage = done; channel.port2.postMessage(0); });
+  clock.advance = async ms => {
+    const end = clock.now + ms;
+    await turn();
+    for (;;) {
+      let next, id;
+      for (const [key, timer] of due) if (timer.at <= end && (!next || timer.at < next.at)) { next = timer; id = key; }
+      if (!next) break;
+      clock.now = Math.max(clock.now, next.at);
+      if (next.every) next.at = clock.now + next.every; else due.delete(id);
+      call(next.fn, next.args);
+      await turn();
+    }
+    clock.now = end;
+    return String(clock.now);
+  };
+}"#
+}
+
+/// Give this clock to documents the test opens from now on.
+priv fn Page.preload_clock(mut p: Page, still: bool) needs { Test } fails { bplus.Error } {
+    if !p.clock_script.is_empty() {
+        let _ = p.bidi.command("script.removePreloadScript", "{\"script\":${std.json.encode(p.clock_script)}}")?
+        p.clock_script = ""
+    }
+    let script = std.json.encode("() => (${clock_atom()})(${p.clock_ms}, $still)")
+    let raw = p.bidi.command("script.addPreloadScript", "{\"functionDeclaration\":$script,\"userContexts\":[${std.json.encode(p.user)}]}")?
+    p.clock_script = result_field(raw, "script")?
+}
+
+/// Milliseconds since 1970 of a time, as JavaScript reads it. "" is now.
+priv fn Page.moment(mut p: Page, name: str, time: str) -> i64 needs { Test } fails { bplus.Error } {
+    if time.is_empty() { return std.time.wall_ns() / 1_000_000 }
+    // The sandbox still has the real Date.
+    let text = bplus.string_value(p.bidi.call_function("text => String(new Date(text).getTime())",
+        "[{\"type\":\"string\",\"value\":${std.json.encode(time)}}]")?)?
+    std.num.parse_i64(text) ?? fail bplus.Error { message: "$name: \"$time\" is not a date, write one as 2026-01-31T12:00:00Z" }
+}
+
+priv fn Page.set_clock(mut p: Page, name: str, time: str, still: bool) needs { Test } fails { bplus.Error } {
+    p.clock_ms = p.moment(name, time)?
+    p.preload_clock(still)?
+    let _ = p.bidi.call_function("() => { (${clock_atom()})(${p.clock_ms}, $still); }", "[]", "")?
+}
+
+/// Make `Date` always say this time. Timers keep running.
+pub fn Page.set_fixed_time(mut p: Page, time: str) needs { Test } fails { bplus.Error } {
+    p.set_clock("set_fixed_time", time, false)?
+}
+
+/// Stop the page's clock at this time, or now. Dates, timers, animation frames
+/// and performance.now() stand still until `advance_clock`. Call it before the
+/// page opens. CSS animations run on.
+pub fn Page.install_clock(mut p: Page, time: str = "") needs { Test } fails { bplus.Error } {
+    p.set_clock("install_clock", time, true)?
+}
+
+/// Move a clock from `install_clock` on, running the timers that come due.
+pub fn Page.advance_clock(mut p: Page, ms: u64) needs { Test } fails { bplus.Error } {
+    if p.clock_script.is_empty() { fail bplus.Error { message: "advance_clock: call install_clock first" } }
+    p.act(step("advance_clock", "$ms ms")) { mut c =>
+        try { let _ = c.evaluate_string("__bplusClock.advance ? __bplusClock.advance($ms) : Promise.reject(Error('the time is fixed, use install_clock'))")? }
+    }?
+    p.clock_ms += ms.to_i64()
+    p.preload_clock(true)?
+}

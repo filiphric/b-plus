@@ -23,6 +23,8 @@ priv fn shortcuts(mut v: ui.View<Msg>) {
     let letter = ink(mut v, TEXT, medium(12.0))
     v.col("shade", ui.Box { style: shade, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         v.on_click(.Shortcuts(false))
+        // Keys bound under it do not work while it covers the window.
+        v.key(.Escape, ui.Mods {}, .Shortcuts(false))
         v.col("card", ui.Box { style: card, w: fixed(360.0), pad: inset(20.0, 12.0, 14.0, 14.0) }) { mut v =>
             v.on_click(.Shortcuts(true))
             v.row("head", ui.Box { h: fixed(36.0), align: .Center }) { mut v =>

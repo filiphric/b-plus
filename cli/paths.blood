@@ -2,10 +2,27 @@ namespace bpcli
 
 fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
 
+fn on_windows() -> bool { std.os.target() is .Windows }
+
+/// A path with "/" between its parts, as `std.path.join` and `parent` expect.
+/// Windows reports "\" and takes either.
+pub fn plain_path(path: str) -> str { if on_windows() { path.replace("\\", "/") } else { path.clone() } }
+
+/// What the file of a program is called on this system.
+pub fn program_file(name: str) -> str { if on_windows() { "$name.exe" } else { name.clone() } }
+
+/// %LOCALAPPDATA%, where Windows programs keep what belongs to one user.
+fn local_app_data() -> str needs { std.sys.Env } fails { Failure } {
+    let dir = plain_path(env("LOCALAPPDATA"))
+    if dir.is_empty() { fail Failure { message: "LOCALAPPDATA is not set" } }
+    dir
+}
+
 /// Per-user directory for sessions, profiles and downloaded browsers.
 pub fn cache_root() -> str needs { std.sys.Env } fails { Failure } {
     let custom = env("BPLUS_CACHE_DIR")
-    if !custom.is_empty() { return custom }
+    if !custom.is_empty() { return plain_path(custom) }
+    if on_windows() { return std.path.join(local_app_data()?, "b-plus") }
     let home = env("HOME")
     if home.is_empty() { fail Failure { message: "HOME is not set" } }
     if std.os.target() is .MacOs { return std.path.join(home, "Library/Caches/b-plus") }

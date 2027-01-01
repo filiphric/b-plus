@@ -7,15 +7,35 @@ priv const CONFIG_TEMPLATE: str = r#"# Settings for `b-plus test`. Everything he
 # page.goto("/login") opens this URL with /login.
 # base_url = "http://localhost:3000"
 
-# Suites run at the same time. Default: half the CPU cores.
+# Most suites to run at the same time. Default: half the CPU cores.
 # workers = 4
 
 # Seconds per test, and per action or assertion.
 # timeout = 30
 # action_timeout = 5
 
+# Run a failed test again. One that then passes is reported as flaky.
+# retries = 1
+
 # viewport = "1280x720"
 # headed = false
+
+# Run a failed test again. One that then passes is reported as flaky.
+# retries = 1
+
+# Record tests: on, retain-on-failure or on-first-retry. Open a recording with
+# b-plus show-trace test-results/traces/<test>.
+# trace = "on-first-retry"
+
+# What the page sees: browser = "firefox", device = "iPhone 15", locale = "sk-SK",
+# timezone = "Europe/Bratislava", color_scheme = "dark". To run the tests once
+# for each of several, give each a project:
+# [[project]]
+# name = "desktop"
+#
+# [[project]]
+# name = "phone"
+# device = "iPhone 15"
 
 # Start your app before the tests. A server that already answers is used as is,
 # and its url is the base_url unless you set one.
@@ -28,11 +48,10 @@ priv const CONFIG_TEMPLATE: str = r#"# Settings for `b-plus test`. Everything he
 
 priv const WORKSPACE_TEMPLATE: str = r#"Workspace {
     members: ["tests", ".b-plus/lib/*", ".b-plus/runner"]
-    toolchain: "0.0.22"
+    toolchain: "0.0.30"
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 "#
@@ -139,6 +158,7 @@ pub fn init_project(inv: Invocation) -> u8
     say("\nNext:")
     say("  b-plus test                run the tests")
     if !viewer_binary()?.is_empty() { say("  b-plus test --ui           watch them step by step") }
+    say("  b-plus results             see how they went over time")
     say("  b-plus install --skills    teach your coding agent b-plus")
     0
 }

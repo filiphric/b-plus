@@ -1,7 +1,7 @@
 name: release
 
 # Push a tag such as v0.1.0 to publish it: a GitHub release with one archive per
-# platform (which install.sh downloads), and the npm package when NPM_TOKEN is set.
+# platform (which install.sh and install.ps1 download), and the npm package when NPM_TOKEN is set.
 # Run by hand, it only tests and packages, to check a commit before tagging it.
 on:
   push:
@@ -19,18 +19,61 @@ jobs:
           - { runner: macos-15, platform: darwin-arm64 }
           - { runner: ubuntu-24.04, platform: linux-x64 }
           - { runner: ubuntu-24.04-arm, platform: linux-arm64 }
+          - { runner: windows-2022, platform: windows-x64 }
     runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood
+      - name: Install what the window needs on Linux
+        if: runner.os == 'Linux'
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=0.0.22 sh
+          sudo apt-get update
+          sudo apt-get install -y clang-19 libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libharfbuzz-dev libfontconfig-dev libfreetype-dev mesa-vulkan-drivers xvfb
+          sudo sh scripts/linux-ui.sh install
+      - name: Install Blood
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://blood-lang.org/install.ps1 -OutFile "$env:RUNNER_TEMP\blood-install.ps1"
+          & "$env:RUNNER_TEMP\blood-install.ps1" -Version 0.0.30
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=0.0.30 sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Test
-        run: npm test
+        run: sh scripts/dev.sh test
       - name: Package
-        run: npm run dist
+        run: sh scripts/dev.sh dist
+      - name: Smoke test the window on Linux
+        if: runner.os == 'Linux'
+        run: |
+          # Ubuntu forbids the sandbox of a Chrome that no package installed.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cd "$(mktemp -d)"
+          bp=$GITHUB_WORKSPACE/dist/b-plus-${{ matrix.platform }}/bin/b-plus
+          "$bp" init
+          "$bp" test --trace
+          # It stays open until it is told to end, which is what 124 says.
+          status=0
+          timeout 10 xvfb-run -a "$bp" show-trace || status=$?
+          test "$status" = 124
+      - name: Smoke test the install on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:B_PLUS_ARCHIVE = "$pwd\dist\b-plus-windows-x64.zip"
+          $env:B_PLUS_HOME = "$env:RUNNER_TEMP\b-plus"
+          .\install.ps1
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\app" | Set-Location
+          b-plus init
+          b-plus test
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Smoke test the npm package
+        if: runner.os != 'Windows'
         run: |
           npm run package
           archive=$(npm pack ./dist/npm --silent --pack-destination "$RUNNER_TEMP")
@@ -38,14 +81,14 @@ jobs:
           npm init -y
           npm install -D "$RUNNER_TEMP/$archive"
           npx bp init
-          if [ "$RUNNER_OS" = macOS ]; then
-            test -x node_modules/bplus-cli/vendor/darwin-arm64/bin/demo
-            npx bp demo --help
-          fi
+          test -x node_modules/bplus-cli/vendor/${{ matrix.platform }}/bin/demo
+          npx bp demo --help
       - uses: actions/upload-artifact@v4
         with:
           name: b-plus-${{ matrix.platform }}
-          path: dist/b-plus-${{ matrix.platform }}.tar.gz
+          path: |
+            dist/b-plus-${{ matrix.platform }}.tar.gz
+            dist/b-plus-${{ matrix.platform }}.zip
 
   publish:
     needs: build
@@ -62,7 +105,7 @@ jobs:
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip --generate-notes
       - uses: actions/setup-node@v4
         if: env.NODE_AUTH_TOKEN != ''
         with:

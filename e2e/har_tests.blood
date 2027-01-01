@@ -1,0 +1,18 @@
+namespace e2e
+
+test "a HAR file from other tools is read" {
+    let text = r#"{"log":{"version":"1.2","pages":[],"entries":[
+      {"startedDateTime":"2026-01-01T00:00:00Z","time":1,"_x":1,"request":{"method":"GET","url":"https://a.test/b?c=*","headers":[]},
+       "response":{"status":200,"headers":[{"name":":status","value":"200"},{"name":"Content-Encoding","value":"br"},{"name":"X-A","value":"1"}],
+         "content":{"size":2,"mimeType":"image/png","text":"AAE=","encoding":"base64"}}},
+      {"request":{"method":"POST","url":"https://a.test/b","headers":[]},"response":{"status":-1,"headers":[],"content":{}}},
+      {"request":{"method":"GET","url":"https://a.test/big","headers":[]},"response":{"status":404,"headers":[],"content":{"_file":"1.txt"}}}]}}"#
+    let all = parse_har(text)?
+    assert all.len() == 2
+    assert all[0].url == "https://a.test/b?c=*"
+    assert all[0].answer.base64 && all[0].answer.body == "AAE=" && all[0].answer.content_type == "image/png"
+    assert all[0].answer.headers == [("X-A", "1")]
+    assert all[1].file == "1.txt" && all[1].answer.status == 404
+    let refused = try { parse_har("{}")? }
+    assert refused is .Err(_)
+}

@@ -85,7 +85,7 @@ priv fn sides(mut v: ui.View<Msg>, before: bool) {
     let b = v.measure_text("After", font) + 26.0
     let track = v.style(ui.Style { bg: .Some(rgb(RAISED)), corners: .Capsule, transition: .Snap })
     let thumb = v.style(ui.Style { bg: .Some(rgb(TEXT)), corners: .Capsule, transition: .Snap })
-    let at = v.spring("side", if before { 0.0 } else { 1.0 }, ui.motion.SNAP)
+    let at = v.spring("side", if before { 0.0 } else { 1.0 }, motion.SNAP)
     v.stack("sides", ui.Box { style: track, w: fixed(a + b + 6.0), h: fixed(32.0) }) { mut v =>
         v.row("under", ui.Box { h: .Fill, pad: inset(3.0 + at * a, 3.0, 0.0, 3.0) }) { mut v =>
             v.rect("thumb", ui.Box { style: thumb, w: fixed(a + (b - a) * at), h: .Fill })

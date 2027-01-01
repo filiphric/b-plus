@@ -35,18 +35,15 @@ pub linear struct Browser {
 }
 
 fn which(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    for dir in env("PATH").split(":") {
-        if dir.is_empty() { continue }
-        let path = std.path.join(dir, name)
-        if exists(path) { return path }
-    }
-    ""
+    plain_path(std.sys.which(name, .BinaryOnly) ?? "")
 }
 
 /// Chrome for Testing's name for this platform.
 pub fn cft_platform() -> str {
     if std.os.target() is .MacOs {
         if std.os.host_arch_raw() is .Some(.X86_64) { "mac-x64" } else { "mac-arm64" }
+    } else if on_windows() {
+        "win64"
     } else {
         if std.os.host_arch_raw() is .Some(.Aarch64) { "linux-arm64" } else { "linux64" }
     }
@@ -57,13 +54,13 @@ pub fn chrome_binary(root: str) -> str {
     let app = if platform.starts_with("mac") {
         "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
     } else {
-        "chrome"
+        program_file("chrome")
     }
     std.path.join(std.path.join(root, "chrome-$platform"), app)
 }
 
 pub fn driver_binary(root: str) -> str {
-    std.path.join(std.path.join(root, "chromedriver-${cft_platform()}"), "chromedriver")
+    std.path.join(std.path.join(root, "chromedriver-${cft_platform()}"), program_file("chromedriver"))
 }
 
 priv fn version_number(part: str) -> u64 {
@@ -99,7 +96,7 @@ pub fn installed_root() -> str needs { std.sys.Env, std.sys.Fs } fails { Failure
     if best.is_empty() { "" } else { std.path.join(browsers, best) }
 }
 
-priv fn firefox_binary(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
+fn firefox_binary(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if !explicit.is_empty() { return explicit.clone() }
     let custom = env("BPLUS_FIREFOX")
     if !custom.is_empty() { return custom }
@@ -110,11 +107,14 @@ priv fn firefox_binary(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
     which("firefox")
 }
 
-fn start(program: str, args: Vec<str>, log: str) -> std.sys.IoChild
-    needs { std.sys.Process }
+/// Start a program that logs to a file. It and the programs it starts keep their
+/// temporary files in `temp`, unless that is "".
+fn start(program: str, args: Vec<str>, log: str, temp: str = "") -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Process }
     fails { Failure } {
     let command = std.sys.command(program)
     for a in args { std.sys.arg(mut command, a) }
+    if !temp.is_empty() { command.env = .Some(env_with_temp(temp)) }
     let options = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .File { path: log.clone(), append: false },
@@ -125,6 +125,51 @@ fn start(program: str, args: Vec<str>, log: str) -> std.sys.IoChild
     }
     try { std.sys.spawn_io(command, options)? } catch {
         e => fail Failure { message: "cannot start $program: $e" },
+    }
+}
+
+/// This program's environment, with another directory for temporary files.
+priv fn env_with_temp(temp: str) -> Vec<str> needs { std.sys.Env } {
+    // Chrome on macOS asks the system, not TMPDIR, unless this last one is set.
+    let names: Vec<str> = if on_windows() { ["TMP", "TEMP"] } else { ["TMPDIR", "MAC_CHROMIUM_TMPDIR"] }
+    let out: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if !names.contains(std.text.ascii_upper_str(name)) { out.push("$name=$value") }
+    }
+    let dir = if on_windows() { temp.replace("/", "\\") } else { temp.clone() }
+    for name in names { out.push("$name=$dir") }
+    out
+}
+
+/// A directory for what this run's browsers keep on disk, or "" to leave that in
+/// the system's. Chrome never clears all of it, and nothing of it is worth keeping.
+fn make_browser_temp(driver: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    // A driver from a Linux distribution can be a snap, which has a /tmp of its own.
+    if std.os.target() is .Linux && !driver.starts_with("${cache_root()?}/") { return "" }
+    // Chrome puts a Unix socket in it, and the path of one may not be long.
+    let base = if on_windows() { plain_path(env("TEMP")) } else { "/tmp" }
+    if base.is_empty() { return "" }
+    let pid = std.sys.Process.pid()
+    // A run that was killed may have left one with the same process ID.
+    for n in 0..100 {
+        let dir = std.path.join(base, "b-plus-$pid-$n")
+        try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            std.sys.IoError { .. } => return "",
+        }
+        return dir
+    }
+    ""
+}
+
+/// Remove it once the browsers were ended.
+fn remove_browser_temp(dir: str) needs { std.sys.Clock, std.sys.Fs } {
+    if dir.is_empty() { return }
+    // The last of Chrome's processes may still be writing.
+    for _ in 0..50 {
+        std.sys.Fs.remove_tree(dir) ?? ()
+        if !exists(dir) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
     }
 }
 
@@ -169,11 +214,12 @@ priv fn free_port() -> u16 needs { std.sys.Net } fails { Failure } {
     port
 }
 
-/// Start ChromeDriver and wait until it serves. Returns it and its URL.
-fn start_chromedriver(driver: str, log: str) -> (std.sys.IoChild, str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Failure } {
+/// Start ChromeDriver and wait until it serves. Returns it and its URL. `temp` is
+/// where it and its browsers keep temporary files, or "" for the system's place.
+fn start_chromedriver(driver: str, log: str, temp: str = "") -> (std.sys.IoChild, str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Failure } {
     let port = free_port()?
-    let child = start(driver, ["--port=$port"], log)?
+    let child = start(driver, ["--port=$port"], log, temp)?
     try { let _ = wait_for_marker(mut child, log, "started successfully on port ")? } catch {
         Failure { message } => {
             child.abort()
@@ -202,7 +248,7 @@ fn tail(text: str) -> str {
 }
 
 priv fn webdriver(method: str, url: str, body: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Failure } {
     let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.LiteralLookup, http.ClientFetch(config) } {
@@ -260,7 +306,7 @@ pub fn chrome_args(width: u64, height: u64, headed: bool) -> Vec<str> needs { st
         "--disable-renderer-backgrounding",
     ]
     if !headed { args.push("--headless") }
-    if !(std.os.target() is .MacOs) {
+    if !(std.os.target() is .MacOs | .Windows) {
         // Containers have a small /dev/shm.
         args.push("--disable-dev-shm-usage")
         if is_root() { args.push("--no-sandbox") }
@@ -269,7 +315,7 @@ pub fn chrome_args(width: u64, height: u64, headed: bool) -> Vec<str> needs { st
 }
 
 priv fn launch_chrome(config: Config, profile: str, temporary: bool) -> Browser
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Failure } {
     let (driver, found) = browser_binaries()?
     if driver.is_empty() { fail Failure { message: not_installed() } }
@@ -371,7 +417,7 @@ priv fn launch_firefox(config: Config, profile: str, temporary: bool) -> Browser
 
 /// Start the configured browser. Temporary profiles are removed on quit.
 pub fn launch(config: Config) -> Browser
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Failure } {
     let temporary = config.profile.is_empty() && !config.persistent
     let profile = if !config.profile.is_empty() {
@@ -391,7 +437,7 @@ pub fn launch(config: Config) -> Browser
 
 /// Close the WebDriver session, stop the process group and clean up.
 pub fn quit(move browser: Browser)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let Browser { name: _, process, pid: _, ws_url: _, session_url, profile, temporary_profile, version: _ } = move browser
     if !session_url.is_empty() {
         let _ = webdriver("DELETE", session_url, "") ?? ""

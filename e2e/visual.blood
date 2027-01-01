@@ -1,0 +1,181 @@
+namespace e2e
+
+// Screenshots compared with the ones in the project's snapshots/.
+
+/// What `expect_screenshot` looks at. Everything is optional.
+pub struct Shot {
+    /// One element instead of the viewport.
+    pub target: str = "",
+    pub full_page: bool = false,
+    /// Elements that differ between runs, covered before the picture is taken.
+    pub mask: Vec<str> = [],
+    /// Pixels that may differ.
+    pub max_diff_pixels: u64 = 0,
+    /// How far a pixel's color may be off before it counts, 0 to 100.
+    pub threshold_percent: u64 = 20,
+}
+
+/// Ends animations, hides the text cursor and covers what is masked.
+priv fn freeze_atom() -> str {
+    r#"async masks => {
+  globalThis.__bplusUnfreeze?.();
+  await document.fonts?.ready;
+  const undo = [];
+  for (const a of document.getAnimations()) {
+    try {
+      if (Number.isFinite(Number(a.effect?.getComputedTiming().endTime))) { a.finish(); continue; }
+      const at = a.currentTime;
+      a.pause();
+      a.currentTime = 0;
+      undo.push(() => { a.currentTime = at; a.play(); });
+    } catch {}
+  }
+  const root = document.documentElement, caret = root.style.caretColor;
+  root.style.caretColor = 'transparent';
+  undo.push(() => { root.style.caretColor = caret; });
+  for (const find of masks) for (const e of find()) {
+    const r = e.getBoundingClientRect(), cover = document.createElement('div');
+    const style = {position: 'absolute', left: r.left + scrollX + 'px', top: r.top + scrollY + 'px', width: r.width + 'px',
+      height: r.height + 'px', background: '#ff00ff', zIndex: 2147483647, margin: 0, pointerEvents: 'none'};
+    for (const key in style) cover.style[key] = style[key];
+    root.append(cover);
+    undo.push(() => cover.remove());
+  }
+  globalThis.__bplusUnfreeze = () => { undo.forEach(f => f()); delete globalThis.__bplusUnfreeze; };
+  return '';
+}"#
+}
+
+/// (wanted, got, threshold) in base64 => '{"different":n,"note":...,"picture":base64}'
+priv fn compare_atom() -> str {
+    r#"async (wanted, got, threshold) => {
+  const read = async text => {
+    const raw = atob(text), bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return createImageBitmap(new Blob([bytes], {type: 'image/png'}));
+  };
+  const pixels = image => {
+    const c = new OffscreenCanvas(image.width, image.height).getContext('2d', {willReadFrequently: true});
+    c.drawImage(image, 0, 0);
+    return c.getImageData(0, 0, image.width, image.height).data;
+  };
+  const [a, b] = await Promise.all([read(wanted), read(got)]);
+  if (a.width !== b.width || a.height !== b.height) {
+    return JSON.stringify({different: a.width * a.height, note: 'size expected ' + a.width + 'x' + a.height + ', got ' + b.width + 'x' + b.height, picture: ''});
+  }
+  const x = pixels(a), y = pixels(b), canvas = new OffscreenCanvas(a.width, a.height), ctx = canvas.getContext('2d');
+  const out = ctx.createImageData(a.width, a.height), d = out.data;
+  // The distance between two colors as an eye sees it, in YIQ.
+  const limit = 35215 * threshold * threshold;
+  let different = 0;
+  for (let i = 0; i < x.length; i += 4) {
+    const r = x[i] - y[i], g = x[i + 1] - y[i + 1], l = x[i + 2] - y[i + 2];
+    const light = r * 0.29889531 + g * 0.58662247 + l * 0.11448223;
+    const p = r * 0.59597799 - g * 0.2741761 - l * 0.32180189, q = r * 0.21147017 - g * 0.52261711 + l * 0.31114694;
+    const bad = 0.5053 * light * light + 0.299 * p * p + 0.1957 * q * q > limit;
+    const gray = 255 - (255 - (x[i] + x[i + 1] + x[i + 2]) / 3) * 0.2;
+    d[i] = bad ? 230 : gray; d[i + 1] = bad ? 0 : gray; d[i + 2] = bad ? 20 : gray; d[i + 3] = 255;
+    if (bad) different++;
+  }
+  if (!different) return JSON.stringify({different, note: '', picture: ''});
+  ctx.putImageData(out, 0, 0);
+  const bytes = new Uint8Array(await (await canvas.convertToBlob()).arrayBuffer());
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 32768) text += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return JSON.stringify({different, note: '', picture: btoa(text)});
+}"#
+}
+
+@derive(std.Json)
+priv struct Comparison { different: u64 = 0, note: str = "", picture: str = "" }
+
+priv fn compare(mut c: bplus.Client, wanted: str, got: str, threshold_percent: u64) -> Comparison
+    needs { Test } fails { bplus.Error } {
+    // In the page's own world: Firefox keeps pixels from the sandbox.
+    let text = bplus.string_value(c.call_function("(a, b) => (${compare_atom()})(a, b, $threshold_percent / 100)",
+        "[{\"type\":\"string\",\"value\":\"$wanted\"},{\"type\":\"string\",\"value\":\"$got\"}]", "")?)?
+    try { std.json.decode<Comparison>(text)? } catch {
+        std.json.Bad { .. } => fail bplus.Error { message: "cannot compare the screenshots" },
+    }
+}
+
+/// Browsers and systems draw text differently, so each has pictures of its own.
+priv fn platform() -> str {
+    match std.os.target() {
+        .MacOs => "macos",
+        .Linux => "linux",
+        _ => "other",
+    }
+}
+
+priv fn take(mut c: bplus.Client, shot: Shot, ms: u64) -> str needs { Test } fails { bplus.Error } {
+    if shot.target.is_empty() { return c.screenshot(shot.full_page)? }
+    c.screenshot_with(bplus.Query.target(shot.target), ms)?
+}
+
+/// Two pictures in a row that are the same.
+priv fn take_still(mut c: bplus.Client, shot: Shot, until: u64, ms: u64) -> str needs { Test } fails { bplus.Error } {
+    let last = take(mut c, shot, ms)?
+    loop {
+        let next = take(mut c, shot, ms)?
+        if next == last { return next }
+        if std.sys.Clock.now() >= until { fail bplus.Error { message: "timeout: the page does not stop changing" } }
+        last = next
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// The page, or one element, looks like its picture in snapshots/. The first
+/// run writes the picture and fails, so look at it and commit it. `b-plus test
+/// --update-snapshots` writes the pictures again.
+pub fn Page.expect_screenshot(mut p: Page, name: str, shot: Shot = Shot {}) needs { Test } fails { bplus.Error } {
+    let ms = p.left()?
+    let browser = if p.options.label.is_empty() { p.options.browser.clone() } else { slug(p.options.label) }
+    let base = "${slug(name)}-$browser-${platform()}"
+    let path = std.path.join(std.path.join(p.options.snapshots, slug(p.suite)), "$base.png")
+    let failed = std.path.join(p.options.output, "${slug(p.suite)}-${slug(p.title)}-${slug(name)}")
+    let update = p.options.update_snapshots
+    let masks: Vec<str> = []
+    for target in shot.mask { masks.push("(${bplus.Query.target(target).function})") }
+    let message = if shot.target.is_empty() { "the page looks like **${shown(name)}**" } else { "**${shown(shot.target)}** looks like **${shown(name)}**" }
+    p.act(step("expect_screenshot", message, shot.target, .Assert)) { mut c =>
+        try {
+            let until = std.sys.Clock.now() + ms * 1_000_000
+            let _ = c.call_function("() => (${freeze_atom()})([${std.text.join(masks, ",")}])")?
+            let outcome = try { check_picture(mut c, shot, path, failed, update, until, ms)? }
+            let _ = c.call_function("() => { globalThis.__bplusUnfreeze?.(); }") ?? ""
+            outcome?
+        }
+    }?
+}
+
+priv fn check_picture(mut c: bplus.Client, shot: Shot, path: str, failed: str, update: bool, until: u64, ms: u64)
+    needs { Test } fails { bplus.Error } {
+    let stored = std.sys.Fs.read(path) ?? []
+    if stored.is_empty() {
+        save_base64("expect_screenshot", path, take_still(mut c, shot, until, ms)?)?
+        if update { return }
+        fail bplus.Error { message: "there was no picture to compare with. Wrote $path: look at it, commit it and run the test again" }
+    }
+    let wanted = std.enc.base64_str(stored, .Standard)
+    let got: str = ""
+    let result = Comparison {}
+    loop {
+        got = take(mut c, shot, ms)?
+        if got == wanted { return }
+        result = compare(mut c, wanted, got, shot.threshold_percent)?
+        if result.different <= shot.max_diff_pixels { return }
+        if update || std.sys.Clock.now() >= until { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if update { return save_base64("expect_screenshot", path, take_still(mut c, shot, until, ms)?)? }
+    save_base64("expect_screenshot", "$failed-actual.png", got)?
+    save_bytes("expect_screenshot", "$failed-expected.png", stored)?
+    let parts = "$failed-expected.png, $failed-actual.png"
+    if !result.picture.is_empty() {
+        save_base64("expect_screenshot", "$failed-diff.png", result.picture)?
+        parts.push(", $failed-diff.png")
+    }
+    let what = if result.note.is_empty() { "${result.different} pixels differ" } else { result.note.clone() }
+    fail bplus.Error { message: "timeout: $what. Compare $parts" }
+}

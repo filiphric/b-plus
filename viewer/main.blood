@@ -59,7 +59,10 @@ pub fn main() -> u8 {
             if load(dir) is .Some(run) { state.open_saved(run.clone(), dir) }
         }
         if o.runner.is_empty() && o.trace.is_empty() { state.side = .Runs }
-        window(mut state, o)
+        if !window(mut state, o) {
+            std.sys.Stdio.eprintln("b-plus-ui: the window did not open. `b-plus test` runs the same tests in the terminal.")
+            return 1
+        }
         0
     }
 }

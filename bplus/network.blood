@@ -1,11 +1,69 @@
 namespace bplus
 
+/// A request on its way to the server.
+pub struct Request {
+    pub url: str,
+    pub method: str,
+    pub headers: Vec<(str, str)> = [],
+    /// What it sends, or "" without a body.
+    pub body: str = "",
+}
+
+/// The value of a header, or "".
+pub fn Request.header(r: Request, name: str) -> str { header_of(r.headers, std.text.ascii_lower_str(name)) }
+
+/// A response, from the server or in place of one.
+pub struct Answer {
+    pub status: u64 = 200,
+    pub body: str = "",
+    /// Used unless `headers` has a content-type.
+    pub content_type: str = "application/json",
+    pub headers: Vec<(str, str)> = [],
+    /// The body is base64, for images and other data.
+    pub base64: bool = false,
+}
+
+/// The value of a header, or "".
+pub fn Answer.header(a: Answer, name: str) -> str { header_of(a.headers, std.text.ascii_lower_str(name)) }
+
+/// What a request or response carried.
+pub struct Body {
+    pub text: str = "",
+    /// It is not text, so this is base64.
+    pub base64: bool = false,
+}
+
+/// What to change about a request before it reaches the server. Empty fields
+/// stay as they are.
+pub struct Change {
+    pub url: str = "",
+    pub method: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub remove_headers: Vec<str> = [],
+    pub body: Option<str> = .None,
+}
+
+/// What becomes of a routed request.
+pub enum Reply {
+    /// Answer without asking the server.
+    Fulfill(Answer),
+    /// Let it reach the server, changed or as it is.
+    Continue(Change),
+    Abort,
+}
+
 /// How to answer requests whose URL matches `pattern`. Globs support `*`
 /// (within a path segment), `**` (across segments) and `{a,b}` groups.
 pub struct Route {
     pub pattern: str,
+    /// The pattern is a URL as it is, not a glob.
+    pub exact: bool = false,
+    /// Only requests with this method, or any when it is empty.
+    pub method: str = "",
     pub status: u64 = 200,
     pub body: str = "",
+    /// The body is base64.
+    pub base64: bool = false,
     pub content_type: str = "",
     /// Headers set on a fulfilled response, or on a request that continues.
     pub headers: Vec<(str, str)>,
@@ -14,12 +72,48 @@ pub struct Route {
     /// Answer with the status and body instead of reaching the server.
     pub fulfill: bool = false,
     pub abort: bool = false,
+    /// Let the request wait for take_held() and reply().
+    pub hold: bool = false,
+    /// Changes to the request besides its headers.
+    pub change: Option<Change> = .None,
+    /// How long to hold the answer back.
+    pub delay_ms: u64 = 0,
+    /// Stop after this many requests, or never when 0.
+    pub times: u64 = 0,
     pub hits: u64 = 0,
+}
+
+/// A request that waits for a reply().
+pub struct Held {
+    pub request: Request,
+    priv id: str,
+    priv context: str,
+    priv cookies: bool,
+}
+
+/// A command that answers a request later.
+priv struct Delayed { due: u64, method: str, params: str }
+
+/// Send the held back answers whose time has come. Returns when the next is due.
+priv fn send_due(mut c: Client) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let next: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let now = std.sys.Clock.now()
+    for d in std.mem.take(mut c.delayed) {
+        if d.due <= now {
+            c.post(d.method, d.params)?
+        } else {
+            next = std.num.min(next, d.due)
+            c.delayed.push(d.clone())
+        }
+    }
+    next
 }
 
 /// Answer matching requests from now on. Later routes take precedence.
 pub fn Client.route(mut c: Client, move r: Route)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if c.intercept.is_empty() {
         let _ = c.command("session.subscribe", r#"{"events":["network.beforeRequestSent"]}"#)?
@@ -34,7 +128,7 @@ pub fn Client.route(mut c: Client, move r: Route)
 /// Drop the routes with this pattern, or every route when it is empty.
 /// Returns how many were removed.
 pub fn Client.unroute(mut c: Client, pattern: str = "") -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let before = c.routes.len()
     if pattern.is_empty() {
@@ -53,13 +147,19 @@ pub fn Client.unroute(mut c: Client, pattern: str = "") -> u64
 
 pub fn Client.routes(c: Client) -> Vec<Route> { c.routes.clone() }
 
-priv struct Blocked {
-    id: str,
-    url: str,
-    headers: Vec<(str, str)>,
+priv fn header_pairs(list: std.json.Cursor) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let items = list
+    while items.next_elem()? is .Some(h) {
+        let value = h.field("value")?
+        if value.field("type")?.as_str()? == "string" {
+            out.push((h.field("name")?.as_str()?, value.field("value")?.as_str()?))
+        }
+    }
+    out
 }
 
-priv fn blocked_request(raw: str, intercept: str) -> Option<Blocked> fails { std.json.Bad } {
+priv fn blocked_request(raw: str, intercept: str) -> Option<Held> fails { std.json.Bad } {
     let params = std.json.Cursor.new(raw).field("params")?
     if !params.field("isBlocked")?.as_bool()? { return .None }
     let ours = false
@@ -69,17 +169,21 @@ priv fn blocked_request(raw: str, intercept: str) -> Option<Blocked> fails { std
     }
     if !ours { return .None }
     let request = params.field("request")?
-    let headers: Vec<(str, str)> = []
-    let list = request.field("headers")?
-    while list.next_elem()? is .Some(h) {
-        let value = h.field("value")?
-        if value.field("type")?.as_str()? == "string" {
-            headers.push((h.field("name")?.as_str()?, value.field("value")?.as_str()?))
-        }
+    let cookies = false
+    if request.opt_field("cookies")? is .Some(list) {
+        let some = list
+        cookies = some.next_elem()? is .Some(_)
     }
-    let id = request.field("request")?.as_str()?
-    let url = request.field("url")?.as_str()?
-    .Some(Blocked { id, url, headers })
+    .Some(Held {
+        id: request.field("request")?.as_str()?,
+        context: params.str_or("context", "") ?? "",
+        cookies,
+        request: Request {
+            url: request.field("url")?.as_str()?,
+            method: request.field("method")?.as_str()?,
+            headers: header_pairs(request.field("headers")?)?,
+        },
+    })
 }
 
 priv fn header_json(headers: Vec<(str, str)>) -> str {
@@ -100,51 +204,204 @@ priv fn has_header(headers: Vec<(str, str)>, name: str) -> bool {
     false
 }
 
+priv fn header_of(headers: Vec<(str, str)>, name: str) -> str {
+    for h in headers {
+        if std.text.ascii_lower_str(h.0) == name { return h.1.clone() }
+    }
+    ""
+}
+
+/// The route for a request: the latest one that matches and is not used up.
+priv fn route_for(c: Client, r: Request) -> Option<u64> {
+    let at = c.routes.len()
+    while at > 0 {
+        at -= 1
+        let used_up = c.routes[at].times > 0 && c.routes[at].hits >= c.routes[at].times
+        if used_up || !(c.routes[at].method.is_empty() || c.routes[at].method == r.method) { continue }
+        let fits = if c.routes[at].exact { c.routes[at].pattern == r.url } else { glob_matches(c.routes[at].pattern, r.url) }
+        if fits { return .Some(at) }
+    }
+    .None
+}
+
 priv fn resolve_blocked(mut c: Client, raw: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let found = try { blocked_request(raw, c.intercept)? } catch {
         std.json.Bad { .. } => fail Error { message: "invalid network event" },
     }
-    let .Some(req) = found else { return }
-    let id = std.json.encode(req.id)
-    let at = c.routes.len()
-    while at > 0 {
-        at -= 1
-        if !glob_matches(c.routes[at].pattern, req.url) { continue }
-        c.routes[at].hits += 1
-        if c.routes[at].abort {
-            c.post("network.failRequest", "{\"request\":$id}")?
-        } else if c.routes[at].fulfill {
-            let status = c.routes[at].status
-            let body = std.json.encode(c.routes[at].body)
-            let headers = c.routes[at].headers.clone()
-            if !has_header(headers, "content-type") {
-                let kind = if c.routes[at].content_type.is_empty() {
-                    "text/plain;charset=utf-8"
-                } else {
-                    c.routes[at].content_type.clone()
-                }
-                headers.push(("content-type", kind))
-            }
-            let list = header_json(headers)
-            c.post("network.provideResponse", """
-                {"request":$id,"statusCode":$status,"headers":$list,"body":{"type":"string","value":$body}}
-                """)?
-        } else {
-            let headers: Vec<(str, str)> = []
-            for h in req.headers {
-                let name = std.text.ascii_lower_str(h.0)
-                let dropped = c.routes[at].remove_headers.any({ r => std.text.ascii_lower_str(r) == name })
-                if !dropped && !has_header(c.routes[at].headers, name) { headers.push(h.clone()) }
-            }
-            for h in c.routes[at].headers { headers.push(h.clone()) }
-            let list = header_json(headers)
-            c.post("network.continueRequest", "{\"request\":$id,\"headers\":$list}")?
-        }
+    let .Some(blocked) = found else { return }
+    let id = std.json.encode(blocked.id)
+    let own = c.passing.contains(blocked.request.url)
+    let chosen: Option<u64> = if own { .None } else { route_for(c, blocked.request) }
+    let .Some(at) = chosen else { return c.post("network.continueRequest", "{\"request\":$id}")? }
+    c.routes[at].hits += 1
+    if c.routes[at].hold {
+        c.held.push(blocked)
         return
     }
-    c.post("network.continueRequest", "{\"request\":$id}")?
+    let (method, params) = reply_command(standing_reply(c.routes[at]), blocked.request, id)
+    let delay = c.routes[at].delay_ms
+    if delay == 0 { return c.post(method, params)? }
+    c.delayed.push(Delayed { due: std.sys.Clock.now() + delay * 1_000_000, method, params })
+}
+
+/// What a route does by itself.
+priv fn standing_reply(route: Route) -> Reply {
+    if route.abort { return Reply.Abort }
+    if route.change is .Some(change) { return Reply.Continue(change.clone()) }
+    if !route.fulfill {
+        return Reply.Continue(Change { headers: route.headers.clone(), remove_headers: route.remove_headers.clone() })
+    }
+    let kind = if route.content_type.is_empty() { "text/plain;charset=utf-8" } else { route.content_type.clone() }
+    Reply.Fulfill(Answer { status: route.status, body: route.body.clone(), content_type: kind, headers: route.headers.clone(), base64: route.base64 })
+}
+
+/// The oldest waiting request whose URL matches, if one has come. Its body is
+/// known when collect_bodies() was called before.
+pub fn Client.take_held(mut c: Client, pattern: str) -> Option<Held>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    for i in 0..c.held.len() {
+        if !glob_matches(pattern, c.held[i].request.url) { continue }
+        let held = c.held.remove(i) ?? return .None
+        let method = held.request.method.clone()
+        if method != "GET" && method != "HEAD" { held.request.body = c.body_text(held.id, "request") ?? "" }
+        return .Some(held)
+    }
+    .None
+}
+
+/// Say what becomes of a waiting request.
+pub fn Client.reply(mut c: Client, held: Held, reply: Reply)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let (method, params) = reply_command(reply, held.request, std.json.encode(held.id))
+    let _ = c.command(method, params)?
+}
+
+/// Forget the waiting requests, when their page is gone.
+pub fn Client.drop_held(mut c: Client) { c.held.clear() }
+
+/// The command that gives a blocked request its reply.
+priv fn reply_command(reply: Reply, r: Request, id: str) -> (str, str) {
+    match reply {
+        .Abort => ("network.failRequest", "{\"request\":$id}"),
+        .Fulfill(answer) => {
+            let headers = answer.headers.clone()
+            if !has_header(headers, "content-type") { headers.push(("content-type", answer.content_type.clone())) }
+            // The page may only read another origin's answer if that allows it.
+            let origin = header_of(r.headers, "origin")
+            if !origin.is_empty() && origin != "null" && !has_header(headers, "access-control-allow-origin") {
+                headers.push(("access-control-allow-origin", origin))
+                headers.push(("access-control-allow-credentials", "true"))
+            }
+            let body = std.json.encode(answer.body)
+            let form = if answer.base64 { "base64" } else { "string" }
+            ("network.provideResponse",
+                "{\"request\":$id,\"statusCode\":${answer.status},\"headers\":${header_json(headers)},\"body\":{\"type\":\"$form\",\"value\":$body}}")
+        },
+        .Continue(change) => {
+            let fields: Vec<str> = ["\"request\":$id"]
+            if !change.url.is_empty() { fields.push("\"url\":${std.json.encode(change.url)}") }
+            if !change.method.is_empty() { fields.push("\"method\":${std.json.encode(change.method)}") }
+            if change.body is .Some(body) { fields.push("\"body\":{\"type\":\"string\",\"value\":${std.json.encode(body)}}") }
+            if !change.headers.is_empty() || !change.remove_headers.is_empty() {
+                let headers: Vec<(str, str)> = []
+                for h in r.headers {
+                    let name = std.text.ascii_lower_str(h.0)
+                    let dropped = change.remove_headers.any({ r => std.text.ascii_lower_str(r) == name })
+                    if !dropped && !has_header(change.headers, name) { headers.push(h.clone()) }
+                }
+                for h in change.headers { headers.push(h.clone()) }
+                fields.push("\"headers\":${header_json(headers)}")
+            }
+            ("network.continueRequest", "{${std.text.join(fields, ",")}}")
+        },
+    }
+}
+
+/// The body of a "request" or "response" that a data collector saw, as text.
+pub fn Client.body_text(mut c: Client, request: str, kind: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let body = c.body_data(request, kind)?
+    if body.base64 { fail Error { message: "the $kind body is not text" } }
+    body.text.clone()
+}
+
+/// The same for any body. Text comes as text, however the browser sent it.
+pub fn Client.body_data(mut c: Client, request: str, kind: str) -> Body
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let raw = c.command("network.getData", "{\"dataType\":\"$kind\",\"request\":${std.json.encode(request)}}")?
+    try {
+        let bytes = std.json.Cursor.new(raw).field("result")?.field("bytes")?
+        let value = bytes.field("value")?.as_str()?
+        if bytes.field("type")?.as_str()? != "base64" { return Body { text: value } }
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(value), .Standard)?
+        let text = try { std.text.from_utf8(decoded)? } catch { std.Malformed { .. } => return Body { text: value, base64: true } }
+        Body { text }
+    } catch {
+        std.json.Bad { .. } => fail Error { message: "invalid body reply" },
+        std.Malformed { .. } => fail Error { message: "invalid body reply" },
+    }
+}
+
+/// Keep request or response bodies for body_text(). Returns the collector.
+pub fn Client.collect_bodies(mut c: Client, kinds: Vec<str>, user_context: str = "") -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let scope = if user_context.is_empty() { "" } else { ",\"userContexts\":[${std.json.encode(user_context)}]" }
+    let raw = c.command("network.addDataCollector", "{\"dataTypes\":${std.json.encode(kinds)},\"maxEncodedDataSize\":20000000$scope}")?
+    try { std.json.Cursor.new(raw).field("result")?.field("collector")?.as_str()? } catch {
+        std.json.Bad { .. } => fail Error { message: "missing collector ID" },
+    }
+}
+
+priv fn fetch_atom() -> str {
+    r#"input => {
+  const {url, method, headers, body, credentials} = JSON.parse(input);
+  const init = {method, headers: [], credentials, cache: 'no-store'};
+  for (const pair of headers) if (!/^(sec-|proxy-|host$|cookie$|origin$|referer$|user-agent$|content-length$|connection$|accept-encoding$)/i.test(pair[0])) init.headers.push(pair);
+  if (body && method !== 'GET' && method !== 'HEAD') init.body = body;
+  return fetch(url, init).then(async r => JSON.stringify({status: r.status, body: await r.text(),
+    headers: [...r.headers].filter(([name]) => !['content-encoding', 'content-length', 'transfer-encoding'].includes(name))}));
+}"#
+}
+
+@derive(std.Json)
+priv struct Fetched { status: u64 = 0, body: str = "", headers: Vec<Vec<str>> = [] }
+
+/// What the server answers to a waiting request, which goes on waiting. Its
+/// page asks with a fetch, so this is for data and not for the page itself.
+pub fn Client.fetch_held(mut c: Client, held: Held) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let r = held.request.clone()
+    let origin = header_of(r.headers, "origin")
+    let credentials = if !held.cookies && !origin.is_empty() { "same-origin" } else { "include" }
+    let sent: Vec<Vec<str>> = []
+    for h in r.headers { sent.push([h.0.clone(), h.1.clone()]) }
+    let input = "{\"url\":${std.json.encode(r.url)},\"method\":${std.json.encode(r.method)},\"headers\":${std.json.encode(sent)},\"body\":${std.json.encode(r.body)},\"credentials\":\"$credentials\"}"
+    let before = c.target.clone()
+    c.target = std.json.encode(held.context)
+    c.passing.push(r.url.clone())
+    let answer = try { fetched(mut c, input)? }
+    let _ = c.passing.pop() ?? ""
+    c.target = before
+    answer?
+}
+
+priv fn fetched(mut c: Client, input: str) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    let text = string_value(c.call_function(fetch_atom(), "[{\"type\":\"string\",\"value\":${std.json.encode(input)}}]")?)?
+    let got = try { std.json.decode<Fetched>(text)? } catch {
+        std.json.Bad { .. } => fail Error { message: "invalid fetch reply" },
+    }
+    let headers: Vec<(str, str)> = []
+    for h in got.headers { if h.len() == 2 { headers.push((h[0].clone(), h[1].clone())) } }
+    Answer { status: got.status, body: got.body.clone(), content_type: "text/plain", headers }
 }
 
 /// `*` matches within a path segment, `**` across segments, `{a,b}` either.
@@ -155,6 +412,32 @@ pub fn glob_matches(pattern: str, url: str) -> bool {
         if glob_bytes(std.bytes.of_str(expanded), std.bytes.of_str(url)) { return true }
     }
     false
+}
+
+/// The same glob as JavaScript regular expressions, any of which may match, for
+/// code that runs in the page.
+pub fn glob_regexes(pattern: str) -> Vec<str> {
+    let full = if pattern.starts_with("/") { "**$pattern" } else { pattern.clone() }
+    let out: Vec<str> = []
+    for expanded in expand_braces(full) {
+        let source = "^"
+        let star = false
+        for cp in expanded.chars() {
+            if cp == '*' {
+                if star { source.push("[^]*") }
+                star = !star
+                continue
+            }
+            if star { source.push("[^/]*") }
+            star = false
+            let c = std.text.from_scalar(cp)
+            if "\\^$$.+?()[]{}|/".contains(c) { source.push("\\") }
+            source.push(c)
+        }
+        if star { source.push("[^/]*") }
+        out.push("$source$$")
+    }
+    out
 }
 
 priv fn expand_braces(pattern: str) -> Vec<str> {

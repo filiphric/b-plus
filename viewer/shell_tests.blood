@@ -160,6 +160,14 @@ test "keys work on the run and leave the filter alone" {
     assert s.asks.len() == 1
 }
 
+test "escape closes the shortcuts" {
+    let s = demo()
+    s.shortcuts = true
+    let g = glass(s)
+    g.press(mut s, .Escape)
+    assert !s.shortcuts
+}
+
 test "the pulse shows a step under the pointer and pins it by a click" {
     let s = demo()
     let g = glass(s)

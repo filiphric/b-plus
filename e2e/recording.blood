@@ -1,0 +1,67 @@
+namespace e2e
+
+// Recordings and videos of single tests. Unlike a recorded run, which is one
+// timeline, these leave the tests running side by side.
+
+/// Whether this attempt is to be recorded.
+priv fn wants(mode: str, retry: u64) -> bool {
+    match mode {
+        "on" | "retain-on-failure" => true,
+        "on-first-retry" => retry == 1,
+        _ => false,
+    }
+}
+
+priv fn Page.own_name(p: Page, retry: u64) -> str {
+    let name = "${slug(p.suite)}-${slug(p.title)}"
+    if retry == 0 { name } else { "$name-retry$retry" }
+}
+
+/// Start the test's own recording and video, if the run is to have them.
+fn Page.start_own_recording(mut p: Page, retry: u64) needs { Test } fails { bplus.Error } {
+    if wants(p.options.video, retry) {
+        let raw = p.bidi.command("browsingContext.startScreencast", "{\"context\":${std.json.encode(p.bidi.context()?)}}")?
+        p.video = result_field(raw, "screencast")?
+        p.video_path = result_field(raw, "path")?
+    }
+    if !wants(p.options.record, retry) { return }
+    let dir = std.path.join(std.path.join(p.options.output, "traces"), p.own_name(retry))
+    std.sys.Fs.remove_tree(dir) ?? ()
+    let base = p.base_url.clone()
+    let info = recorder.Info {
+        name: p.options.name.clone(),
+        browser: p.options.browser.clone(),
+        browser_version: p.options.browser_version.clone(),
+        base_url: if base.is_empty() || base.ends_with("/") { base } else { "$base/" },
+        tests: [trace.Planned { suite: p.suite.clone(), title: p.title.clone() }],
+        width: p.options.width,
+        height: p.options.height,
+    }
+    p.recorder = .Some(recorder.Recorder.open(mut p.bidi, dir, move info)?)
+    p.recording = dir
+}
+
+/// Finish them, and throw away what the run does not keep.
+fn Page.stop_own_recording(mut p: Page, mut outcome: Outcome, retry: u64) needs { Test } {
+    let passed = outcome.status == "passed"
+    if !p.video.is_empty() {
+        let stopped = p.bidi.command("browsingContext.stopScreencast", "{\"screencast\":${std.json.encode(p.video)}}") ?? ""
+        if !stopped.is_empty() && !(passed && p.options.video == "retain-on-failure") {
+            let path = std.path.join(p.options.output, "${p.own_name(retry)}.webm")
+            let film = std.sys.Fs.read(p.video_path) ?? []
+            std.sys.Fs.write(path, film) ?? ()
+            outcome.video = path
+        }
+        std.sys.Fs.remove(p.video_path) ?? ()
+    }
+    if p.recording.is_empty() { return }
+    match move p.recorder.take() {
+        .Some(rec) => rec.detach(mut p.bidi) ?? (),
+        .None => {},
+    }
+    if passed && p.options.record == "retain-on-failure" {
+        std.sys.Fs.remove_tree(p.recording) ?? ()
+    } else {
+        outcome.trace = p.recording.clone()
+    }
+}

@@ -1,0 +1,129 @@
+namespace e2e
+
+// Requests the test sends itself, without the page: to set up data, to log in
+// quickly or to check what the server stored.
+
+priv fn cookie_fits(c: bplus.Cookie, host: str, path: str, secure: bool) -> bool {
+    let domain = std.text.ascii_lower_str(c.domain)
+    let bare = if domain.starts_with(".") { domain[1..domain.len()].clone() } else { domain.clone() }
+    let same = host == bare || (domain.starts_with(".") && host.ends_with(".$bare"))
+    let below = c.path.is_empty() || c.path == "/" || path == c.path ||
+        path.starts_with(if c.path.ends_with("/") { c.path.clone() } else { "${c.path}/" })
+    same && below && (secure || !c.secure || host == "localhost" || host == "127.0.0.1")
+}
+
+/// "host" and "/path" of a URL.
+fn host_and_path(url: str) -> (str, str) {
+    let parts = std.text.splitn(url, "/", 4)
+    let authority = if parts.len() > 2 { parts[2].clone() } else { "" }
+    let rest = if parts.len() > 3 { "/${parts[3]}" } else { "/" }
+    (std.text.ascii_lower_str(authority.split(":")[0]), rest.split("?")[0].clone())
+}
+
+/// A Set-Cookie header, and whether it deletes the cookie. None when it is not
+/// one.
+fn read_set_cookie(line: str, host: str) -> Option<(bplus.Cookie, bool)> {
+    let parts = line.split(";")
+    let pair = std.text.splitn(parts[0], "=", 2)
+    if pair.len() != 2 || pair[0].trim().is_empty() { return .None }
+    let c = bplus.Cookie { name: pair[0].trim().clone(), value: pair[1].trim().clone(), domain: host.clone(), path: "/" }
+    let gone = false
+    for i in 1..parts.len() {
+        let attribute = std.text.splitn(parts[i].trim(), "=", 2)
+        let value = if attribute.len() > 1 { attribute[1].trim().clone() } else { "" }
+        match std.text.ascii_lower_str(attribute[0]) {
+            "domain" => if !value.is_empty() { c.domain = if value.starts_with(".") { value } else { ".$value" } },
+            "path" => if value.starts_with("/") { c.path = value },
+            "secure" => { c.secure = true },
+            "httponly" => { c.http_only = true },
+            "samesite" => {
+                c.same_site = match std.text.ascii_lower_str(value) { "strict" => "Strict", "none" => "None", _ => "Lax" }
+            },
+            "max-age" => { gone = value == "0" || value.starts_with("-") },
+            "expires" => { gone = gone || value.contains(" 1970 ") || value.contains("-1970 ") },
+            _ => {},
+        }
+    }
+    .Some((c, gone))
+}
+
+/// Where a redirect leads.
+fn follow(from: str, location: str) -> str {
+    if location.contains("://") { return location.clone() }
+    if location.starts_with("//") { return "${from.split("//")[0]}$location" }
+    if location.starts_with("/") { return "${origin_of(from)}$location" }
+    let bare = from.split("?")[0].clone()
+    let parts = bare.split("/")
+    if parts.len() < 4 { return "$bare/$location" }
+    let kept: Vec<str> = []
+    for i in 0..parts.len() - 1 { kept.push(parts[i].clone()) }
+    "${std.text.join(kept, "/")}/$location"
+}
+
+priv fn send(method: str, url: str, body: str, headers: Vec<(str, str)>, ms: u64) -> http.ClientResponse
+    needs { Test } fails { bplus.Error } {
+    let .Some(verb) = verb_of(method) else { fail bplus.Error { message: "request: unknown method \"$method\"" } }
+    let request = http.ClientRequest {
+        method: verb, url: url.clone(),
+        timeout: http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms },
+    }
+    if !body.is_empty() { request.body = .Text { data: body.clone() } }
+    for h in headers {
+        request.headers.set(h.0, h.1) ?? fail bplus.Error { message: "request: ${h.0} is not a valid header" }
+    }
+    provide { std.sys.Dns.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try { http.Client.execute(request)? } catch { e => fail bplus.Error { message: "request: $method $url: $e" } }
+    }
+}
+
+priv fn verb_of(method: str) -> Option<http.Method> {
+    match method {
+        "GET" => .Some(http.Method.Get),
+        "POST" => .Some(http.Method.Post),
+        "PUT" => .Some(http.Method.Put),
+        "PATCH" => .Some(http.Method.Patch),
+        "DELETE" => .Some(http.Method.Delete),
+        "HEAD" => .Some(http.Method.Head),
+        _ => .None,
+    }
+}
+
+/// Send a request from the test and return the answer, whatever its status. It
+/// carries the test's cookies, and cookies in the answer are set for the page
+/// too. A body is JSON unless `headers` has a content-type.
+pub fn Page.request(mut p: Page, method: str, url: str, body: str = "", headers: Vec<(str, str)> = []) -> Response
+    needs { Test } fails { bplus.Error } {
+    let at = resolve_url(p.base_url, url)?
+    let (verb, sent) = (method.clone(), body.clone())
+    for _ in 0..10 {
+        let (host, path) = host_and_path(at)
+        let all = headers.clone()
+        let given: Vec<str> = []
+        for h in headers { given.push(std.text.ascii_lower_str(h.0)) }
+        if !sent.is_empty() && !given.contains("content-type") { all.push(("content-type", "application/json")) }
+        if !given.contains("cookie") {
+            let pairs: Vec<str> = []
+            for c in p.cookies()? { if cookie_fits(c, host, path, at.starts_with("https:")) { pairs.push("${c.name}=${c.value}") } }
+            if !pairs.is_empty() { all.push(("cookie", std.text.join(pairs, "; "))) }
+        }
+        let got = send(verb, at, sent, all, p.left()?)?
+        for line in got.headers.get_all("set-cookie") {
+            let .Some(change) = read_set_cookie(line, host) else { continue }
+            if change.1 { p.bidi.delete_cookies(change.0.name, p.user)? } else { p.bidi.set_cookie(change.0, p.user)? }
+        }
+        let status = got.status.to_u64()
+        let location = got.header("location") ?? ""
+        if status >= 301 && status <= 308 && status != 304 && !location.is_empty() {
+            at = follow(at, location)
+            if status <= 303 && verb != "HEAD" {
+                verb = "GET"
+                sent = ""
+            }
+            continue
+        }
+        let pairs: Vec<(str, str)> = []
+        for h in got.headers.entries() { pairs.push((h.name.clone(), std.text.from_utf8(h.value) ?? "")) }
+        return Response { url: at, method: verb, status, headers: pairs, body: std.text.from_utf8(got.body) ?? "", request_body: sent }
+    }
+    fail bplus.Error { message: "request: $method $url: more than 10 redirects" }
+}

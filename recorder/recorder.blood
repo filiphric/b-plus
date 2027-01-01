@@ -15,11 +15,16 @@ pub struct Step {
 }
 
 pub struct Info {
+    pub debug: bool = false,
     pub name: str,
     pub browser: str = "",
     pub browser_version: str = "",
     pub base_url: str = "",
     pub tests: Vec<trace.Planned> = [],
+    /// The size of the page, when the caller has just set it: a new tab can
+    /// take a moment to have it. 0 asks the page.
+    pub width: u64 = 0,
+    pub height: u64 = 0,
 }
 
 /// Writes a trace directory: an event log plus pictures of the page around
@@ -34,30 +39,34 @@ pub struct Recorder {
     priv base_url: str,
     priv start_ns: u64,
     priv started_ms: u64,
+    priv debug: bool = false,
     priv steps: u64 = 0,
     priv images: u64 = 0,
     priv last_data: str = "",
     priv last_file: str = "",
     priv url: str = "",
+    priv subscription: str = "",
 }
 
 /// Start a trace in `dir`, which must not hold one yet. The client needs a
 /// selected context.
 pub fn Recorder.open(mut page: bplus.Client, dir: str, move info: Info) -> Recorder
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
     fails { bplus.Error } {
     let context = current_context(mut page)?
-    let _ = page.subscribe([
+    let subscription = page.subscribe([
         "log.entryAdded", "network.responseCompleted", "network.fetchError",
         "browsingContext.load", "browsingContext.navigationStarted",
         "browsingContext.historyUpdated", "browsingContext.fragmentNavigated",
     ])?
     let r = Recorder {
+        debug: info.debug,
         dir: dir.clone(),
         context: move context,
         base_url: info.base_url.clone(),
         start_ns: std.sys.Clock.now(),
         started_ms: std.time.wall_ns().to_u64() / 1_000_000,
+        subscription,
     }
     let view = observe(mut page, r.context, "\"\"", 0, false)
     try {
@@ -74,8 +83,8 @@ pub fn Recorder.open(mut page: bplus.Client, dir: str, move info: Info) -> Recor
         browser: move info.browser,
         browser_version: move info.browser_version,
         base_url: move info.base_url,
-        width: view.w,
-        height: view.h,
+        width: if info.width > 0 { info.width } else { view.w },
+        height: if info.height > 0 { info.height } else { view.h },
         tests: move info.tests,
     })?
     r
@@ -104,19 +113,29 @@ pub fn Recorder.finish(mut r: Recorder, error: Option<str> = .None)
     write(r, trace.Event.End { at: now(r), error: error.clone() })?
 }
 
+/// Finish, and leave the client as it was before open().
+pub fn Recorder.detach(mut r: Recorder, mut page: bplus.Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
+    fails { bplus.Error } {
+    r.finish()?
+    page.unsubscribe(r.subscription)?
+}
+
 /// Run one command and record it: `rec.step(mut page, s) { mut p => try p.click(css) }`.
 /// A failure is recorded and raised again.
 pub fn Recorder.step(mut r: Recorder, mut page: bplus.Client, s: Step, body: (mut bplus.Client) -> Result<(), bplus.Error>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
     fails { bplus.Error } {
     r.steps += 1
     let id = r.steps
+    // The test may have gone to another tab since the last step.
+    r.context = std.json.encode(page.context()?)
     write(r, trace.Event.StepStart {
         at: now(r), id, kind: s.kind, name: s.name.clone(), message: s.message.clone(), target: s.target.clone(),
     })?
     let before: Option<trace.Snapshot> = .None
     let point: Option<trace.Point> = .None
-    if s.kind is .Action {
+    if r.debug { capture_state(r, mut page, s, "before")? } else if s.kind is .Action {
         // The command waits for its target too. Waiting here first puts the
         // target in the picture; the command still does its own checks.
         let view = observe(mut page, r.context, find(s), 1000, s.pointer)
@@ -125,10 +144,14 @@ pub fn Recorder.step(mut r: Recorder, mut page: bplus.Client, s: Step, body: (mu
     }
     let outcome = body(mut page)
     let error: Option<str> = if outcome is .Err(e) { .Some(e.message.clone()) } else { .None }
+    r.context = std.json.encode(page.context()?)
     // Input can take a moment to show, and hover styles change no DOM. Only an
     // assertion, which sends no input, can share the previous picture.
-    let view = observe(mut page, r.context, find(s), 0, false)
-    let after = snapshot(mut r, mut page, move view, s.kind is .Assert)?
+    let after: Option<trace.Snapshot> = .None
+    if r.debug { capture_state(r, mut page, s, "after")? } else {
+        let view = observe(mut page, r.context, find(s), 0, false)
+        after = snapshot(mut r, mut page, move view, s.kind is .Assert)?
+    }
     drain(mut r, mut page)?
     write(r, trace.Event.StepEnd { at: now(r), id, error, before, after, point })?
     outcome?
@@ -166,7 +189,7 @@ priv fn drain(mut r: Recorder, mut page: bplus.Client) needs { std.sys.Fs } fail
 /// since the last picture shares it. Pages that cannot be captured right now,
 /// such as one that is being replaced, have no picture.
 priv fn snapshot(mut r: Recorder, mut page: bplus.Client, move view: View, reuse: bool) -> Option<trace.Snapshot>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
     fails { bplus.Error } {
     if reuse && view.still && !r.last_file.is_empty() { return .Some(picture(r, move view)) }
     let context = r.context.clone()
@@ -198,4 +221,36 @@ priv fn snapshot(mut r: Recorder, mut page: bplus.Client, move view: View, reuse
 
 priv fn picture(r: Recorder, move view: View) -> trace.Snapshot {
     trace.Snapshot { file: r.last_file.clone(), width: view.w, height: view.h, url: move view.url, boxes: move view.boxes }
+}
+
+/// Keep state separate from the event stream so a failed-step lookup stays small.
+priv fn capture_state(r: Recorder, mut page: bplus.Client, s: Step, side: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, tls.Tls }
+    fails { bplus.Error } {
+    let tree = bplus.snapshot_function("")
+    let query = find(s)
+    let atom = """
+    () => {
+      const snapshot = ($tree);
+      const find = ($query);
+      let target = '';
+      try {
+        const nodes = typeof find === 'function' ? Array.from(find()) : find ? [...document.querySelectorAll(find)] : [];
+        if (find) target = 'matches: ' + nodes.length + '\\n' + nodes.slice(0, 3).map(e => {
+          const copy = e.cloneNode(false);
+          for (const a of [...copy.attributes]) {
+            if (!/^(id|class|name|type|role|disabled|checked|hidden|aria-.*|data-testid)$/.test(a.name)) copy.removeAttribute(a.name);
+          }
+          return copy.outerHTML.slice(0, 1024);
+        }).join('\\n') + '\\n';
+      } catch { target = 'target unavailable\\n'; }
+      const state = snapshot(globalThis.__debugNext || 0, '', false, 0, true);
+      globalThis.__debugNext = state[1];
+      return target + state[0];
+    }
+    """
+    let remote = page.call_function(atom, "[]", "b-plus-debug") ?? return
+    let state = bplus.string_value(remote) ?? return
+    let path = std.path.join(r.dir, "${r.steps}-$side.txt")
+    std.sys.Fs.write_atomic(path, state) ?? fail bplus.Error { message: "cannot write $path" }
 }

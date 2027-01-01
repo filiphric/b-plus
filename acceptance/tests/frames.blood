@@ -1,0 +1,52 @@
+namespace tests
+
+priv const HOST: str = r#"
+<style>body { margin: 0 } iframe { position: absolute; left: 50px; top: 400px; width: 300px; height: 150px; border: 3px solid }</style>
+<h1>Host</h1>
+<iframe id="pay" srcdoc="<style>body{margin:0}</style><div style='height:300px'></div>
+  <input aria-label='Card'><button onclick='document.title=1;out.textContent=card()'>Pay</button>
+  <label><input type='checkbox'>Save</label><select><option>a</option><option>b</option></select>
+  <p id='out'></p><iframe id='deep' srcdoc='<button onclick=this.textContent=&quot;Done&quot;>Deep</button>'></iframe>
+  <script>const card=()=>'paid with '+document.querySelector('input').value</script>"></iframe>"#
+
+pub fn frames(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("act and assert inside an iframe") { page => try {
+        page.set_content(HOST)?
+        page.fill("frameLocator('#pay').getByLabel('Card')", "4242")?
+        page.click("frameLocator('#pay').getByRole('button', { name: 'Pay' })")?
+        page.expect_text("frameLocator('#pay').locator('#out')", "paid with 4242")?
+        page.expect_value("locator('#pay').contentFrame().getByLabel('Card')", "4242")?
+        page.check("frameLocator('#pay').getByLabel('Save')")?
+        page.expect_checked("frameLocator('#pay').getByLabel('Save')")?
+        page.select_option("frameLocator('#pay').locator('select')", "b")?
+        page.expect_value("frameLocator('#pay').locator('select')", "b")?
+        // The page itself is still the one the test acts on.
+        page.expect_text("h1", "Host")?
+    } }
+
+    t.test("a frame inside a frame") { page => try {
+        page.set_content(HOST)?
+        page.click("frameLocator('#pay').frameLocator('#deep').getByRole('button')")?
+        page.expect_text("frameLocator('#pay').frameLocator('#deep').getByRole('button')", "Done")?
+    } }
+
+    t.test("a frame of another site") { page => try {
+        page.route("**/framed.html", "<button onclick=\"this.textContent = 'Clicked'\">Other</button>", 200, "text/html")?
+        show(mut page, "<h1>Host</h1><iframe src='http://localhost:4179/framed.html' style='margin:200px'></iframe>")?
+        page.click("frameLocator('iframe').getByRole('button')")?
+        page.expect_text("frameLocator('iframe').getByRole('button')", "Clicked")?
+    } }
+
+    t.test("a covered frame is not clicked through") { page => try {
+        page.set_content("<iframe srcdoc='<button>In</button>'></iframe><div style='position:fixed;inset:0'></div>")?
+        page.set_action_timeout(500)
+        refused(try { page.click("frameLocator('iframe').getByRole('button')")? }, "")?
+    } }
+
+    t.test("a frame that is not there is waited for") { page => try {
+        page.set_content("<script>setTimeout(() => document.body.innerHTML = '<iframe srcdoc=\"<p>Late</p>\"></iframe>', 300)</script>")?
+        page.expect_text("frameLocator('iframe').locator('p')", "Late")?
+        page.set_action_timeout(200)
+        refused(try { page.expect_visible("frameLocator('#none').locator('p')")? }, "no frame matches")?
+    } }
+}

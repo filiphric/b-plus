@@ -1,0 +1,412 @@
+namespace bpcli
+
+// `b-plus results`: the runs `b-plus test` keeps, as one page that opens in any
+// browser. A column of squares is a run and a row is a test. The page has no
+// script: squares explain themselves on hover, and the rest folds with what
+// HTML and CSS do on their own. The colors are the window's, viewer/theme.blood,
+// plus a green for passed tests and a yellow for flaky ones.
+
+priv const SHOWN: u64 = 50
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv const MARK: str = r##"<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#111111"/><g transform="translate(13 11)"><path fill="#ededed" d="M9 9V0h15a12 12 0 0 1 7.937 21A12 12 0 0 1 24 42H9v-9h6v3h9a6 6 0 0 0 0-12v-6a6 6 0 0 0 0-12h-9v3z"/><path fill="#e5132b" d="M9 9h6v9h9v6h-9v9H9v-9H0v-6h9z"/></g></svg>"##
+
+priv const STYLE: str = r##"
+:root{color-scheme:dark;--pass:#2a9d74;--flaky:#eab308}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#080808;color:#ededed;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1180px;margin:0 auto;padding:32px 24px 96px}
+i,em{font-style:normal}
+u,s{text-decoration:none}
+code{font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}
+small,header p,footer{color:#8c8c8c;font-size:12px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:14px;margin-bottom:28px}
+header svg{width:40px;height:40px}
+h1{font-size:20px;line-height:1.3}
+h2{font-size:14px;margin:40px 0 12px}
+.latest{margin-left:auto;text-align:right}
+.latest strong{display:block;font-size:22px;line-height:1.3;font-variant-numeric:tabular-nums}
+.latest em{margin-left:8px}
+.latest em.k,i.k em{color:var(--flaky)}
+.bad,.latest em.f,i.f em{color:#ff4153}
+#only{accent-color:#e5132b;margin-right:7px;vertical-align:-1px}
+#only+label{color:#b8b8b8;font-size:12px}
+#only:checked~.graph .ok{display:none}
+.graph{margin-top:14px}
+.line{display:grid;grid-template-columns:minmax(110px,260px) repeat(var(--n),minmax(0,13px)) 52px;column-gap:3px;align-items:center;margin-bottom:3px}
+.line>a{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;padding-right:10px;color:#b8b8b8;font-size:13px;line-height:1.4;text-decoration:none}
+.line>a[href]:hover{color:#fff}
+.line>b{text-align:right;color:#8c8c8c;font-size:12px;font-weight:500;font-variant-numeric:tabular-nums}
+.line>b.bad{color:#ff4153}
+.dates>s{white-space:nowrap;color:#8c8c8c;font-size:11px}
+.suite{margin:14px 0 6px;color:#8c8c8c;font-size:12px;font-weight:600}
+.line>i,.legend i{display:block;aspect-ratio:1;border-radius:3px;background:#1a1a1a}
+.line>i.p,.legend i.p{background:var(--pass)}
+.line>i.f,.legend i.f{background:#e5132b}
+.line>i.k,.legend i.k{background:var(--flaky)}
+.line>i.s,.legend i.s{background:none;box-shadow:inset 0 0 0 1px #474747}
+.line>i:hover{outline:2px solid #fff}
+i>span{display:none}
+i:hover>span{display:block;position:fixed;left:50%;bottom:16px;transform:translateX(-50%);width:max-content;min-width:260px;max-width:min(560px,calc(100vw - 32px));z-index:9;pointer-events:none;padding:12px 14px;background:#111;border:1px solid #303030;border-radius:10px;box-shadow:0 12px 40px #000;line-height:1.6}
+span code{display:block;margin-top:6px;color:#d8959b;white-space:pre-wrap;word-break:break-word}
+.line.trend{align-items:center;margin-top:12px}
+.line.trend>a{color:#8c8c8c;font-size:12px}
+.line.trend>i{aspect-ratio:auto;height:56px;display:flex;flex-direction:column;gap:1px;overflow:hidden;background:none}
+u.p{background:var(--pass)}
+u.f{background:#e5132b}
+u.k{background:var(--flaky)}
+.trend u,.split u{display:block;min-height:3px;min-width:3px}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:16px;color:#8c8c8c;font-size:12px}
+.legend span{display:flex;align-items:center;gap:6px}
+.legend i{width:11px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.tile{background:#111;border-radius:12px;padding:16px 18px}
+.tile p{color:#b8b8b8;font-size:12px}
+.tile strong{display:block;margin:2px 0;font-size:34px;line-height:1.25;font-variant-numeric:tabular-nums}
+.tile small{display:block}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;padding:0 14px 8px 0;color:#8c8c8c;font-size:12px;font-weight:500;white-space:nowrap}
+td{padding:9px 14px 9px 0;border-top:1px solid #1f1f1f;font-variant-numeric:tabular-nums;white-space:nowrap}
+td b{display:block;font-weight:500}
+td.name{white-space:normal;min-width:180px}
+td.why{width:100%;max-width:0}
+td code{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:#d8959b}
+tr:target{background:#230b0f}
+.split{display:flex;gap:1px;width:110px;height:8px;overflow:hidden;border-radius:4px}
+.split u{height:100%}
+details{margin-top:20px}
+summary{cursor:pointer;color:#b8b8b8;font-size:13px;margin-bottom:12px}
+footer{margin-top:40px}
+@media (max-width:600px){
+main{padding:20px 12px 96px}
+.line{grid-template-columns:repeat(var(--n),minmax(0,13px)) 44px;column-gap:1px}
+.line>a{grid-column:1/-1}
+.line>i{border-radius:1px}
+.dates>span{display:none}
+.dates>s.more{visibility:hidden}
+}
+"##
+
+/// Results by how they went.
+@derive(Copy)
+priv struct Tally { passed: u64 = 0, flaky: u64 = 0, failed: u64 = 0, skipped: u64 = 0 }
+
+priv fn count(mut t: Tally, status: str) {
+    match status {
+        "passed" => t.passed += 1,
+        "flaky" => t.flaky += 1,
+        "failed" => t.failed += 1,
+        _ => t.skipped += 1,
+    }
+}
+
+/// Skipped tests say nothing about how the tests do.
+priv fn ran(t: Tally) -> u64 { t.passed + t.flaky + t.failed }
+
+/// The results of the runs from `from` on.
+priv fn tally_of(runs: Vec<PastRun>, from: u64) -> Tally {
+    let t = Tally {}
+    for i in from..runs.len() {
+        for r in runs[i].results { count(mut t, r.status) }
+    }
+    t
+}
+
+/// "96.4%". One miss never rounds up to 100%, nor one hit down to 0%.
+priv fn percent(part: u64, whole: u64) -> str {
+    if whole == 0 { return "–" }
+    let tenths = (part * 1000 + whole / 2) / whole
+    if tenths == 0 && part > 0 { tenths = 1 }
+    if tenths == 1000 && part < whole { tenths = 999 }
+    if tenths % 10 == 0 { "${tenths / 10}%" } else { "${tenths / 10}.${tenths % 10}%" }
+}
+
+priv fn escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&#39;").replace("\"", "&quot;")
+}
+
+/// The start of a long text.
+priv fn start_of(text: str) -> str {
+    let end = std.text.floor_char_boundary(text, 300)
+    let short: str = text[0..end]
+    if end < text.len() { "$short…" } else { short.clone() }
+}
+
+/// When a run began, where the user is.
+priv struct Moment { day: str, clock: str }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn moment(ms: u64, offset_s: i64) -> Moment {
+    let local = (ms / 1000).to_i64() + offset_s
+    let date = std.time.civil_from_days(local / 86_400)
+    let minutes = local % 86_400 / 60
+    Moment { day: "${date.day.to_u64()} ${MONTHS[date.month.to_u64() - 1]}", clock: "${two(minutes / 60)}:${two(minutes % 60)}" }
+}
+
+/// A test across the runs shown.
+priv struct Row {
+    suite: str,
+    title: str,
+    /// For each run, where the test is among its results.
+    cells: Vec<Option<u64>>,
+    tally: Tally = Tally {},
+    /// The time it took in the runs that ran it, added up.
+    ms: u64 = 0,
+    /// Its newest failure.
+    error: str = "",
+}
+
+priv fn rank(status: str) -> u64 {
+    match status { "failed" => 3, "flaky" => 2, "passed" => 1, _ => 0 }
+}
+
+/// The tests of the runs: suites by name, and the tests of a suite in the order
+/// the fullest run has them, so running one test alone does not reorder them.
+priv fn test_rows(runs: Vec<PastRun>) -> Vec<Row> {
+    let order: Vec<u64> = [runs.len() - 1 - i for i in 0..runs.len()]
+    order.sort_by { a, b => runs[b].results.len().cmp(runs[a].results.len()) }
+    let rows: Vec<Row> = []
+    let found: Map<str, u64> = Map.new()
+    for r in order {
+        for i in 0..runs[r].results.len() {
+            let key = "${runs[r].results[i].suite}\n${runs[r].results[i].title}"
+            let at = found.lookup(key) ?? rows.len()
+            if at == rows.len() {
+                found.insert(key, at)
+                rows.push(Row {
+                    suite: runs[r].results[i].suite.clone(), title: runs[r].results[i].title.clone(),
+                    cells: [Option<u64>.None for _ in runs],
+                })
+            }
+            // Two tests of one name share a square, which shows the worse one.
+            let worse = if rows[at].cells[r] is .Some(old) { rank(runs[r].results[i].status) > rank(runs[r].results[old].status) } else { true }
+            if worse { rows[at].cells[r] = .Some(i) }
+        }
+    }
+    for row in mut rows {
+        for r in 0..runs.len() {
+            let .Some(i) = row.cells[r] else { continue }
+            let went = rank(runs[r].results[i].status)
+            count(mut row.tally, runs[r].results[i].status)
+            if went > 0 { row.ms += runs[r].results[i].ms }
+            if went >= 2 { row.error = runs[r].results[i].error.clone() }
+        }
+    }
+    rows.sort_by { a, b => a.suite.cmp(b.suite) }
+    rows
+}
+
+priv fn troubled(t: Tally) -> bool { t.failed + t.flaky > 0 }
+
+priv fn class_of(status: str) -> str {
+    match status { "passed" => "p", "flaky" => "k", "failed" => "f", _ => "s" }
+}
+
+priv fn status_word(status: str) -> str {
+    match status { "passed" => "Passed", "flaky" => "Flaky", "failed" => "Failed", _ => "Skipped" }
+}
+
+/// One test in one run, with what it says under the pointer.
+priv fn square(mut out: str, x: PastResult, at: Moment) {
+    let time = if x.status == "skipped" { "" } else { " · ${seconds(x.ms)}" }
+    let tries = if x.status == "flaky" { " · passed on retry ${x.retries}" }
+        else if x.retries > 0 { " · ${x.retries + 1} tries" }
+        else { "" }
+    out.push("<i class='${class_of(x.status)}'><span><b>${escape(x.title)}</b> <small>${escape(x.suite)}</small><br>")
+    out.push("<em>${status_word(x.status)}</em> · ${at.day}, ${at.clock}$time$tries")
+    if !x.error.is_empty() { out.push("<code>${escape(start_of(x.error))}</code>") }
+    out.push("</span></i>")
+}
+
+/// A piece of a bar, as long as its share.
+priv fn piece(mut out: str, kind: str, n: u64) {
+    if n > 0 { out.push("<u class='$kind' style='flex:$n'></u>") }
+}
+
+priv fn pieces(mut out: str, t: Tally) {
+    piece(mut out, "p", t.passed)
+    piece(mut out, "k", t.flaky)
+    piece(mut out, "f", t.failed)
+}
+
+/// The dates over the columns, where the day changes and there is room.
+priv fn dates(mut out: str, when: Vec<Moment>) {
+    out.push("<div class='line dates'><span></span>")
+    let free: u64 = 0
+    let shown: u64 = 0
+    for r in 0..when.len() {
+        if r >= free && (r == 0 || when[r].day != when[r - 1].day) {
+            // A narrow screen has room for every other date.
+            out.push("<s${if shown % 2 == 1 { " class='more'" } else { "" }}>${when[r].day}</s>")
+            shown += 1
+            free = r + 5
+        } else {
+            out.push("<s></s>")
+        }
+    }
+    out.push("</div>")
+}
+
+/// The squares, and under them how each run went as a whole.
+priv fn graph(mut out: str, runs: Vec<PastRun>, rows: Vec<Row>, when: Vec<Moment>) {
+    if rows.any({ r => troubled(r.tally) }) && rows.any({ r => !troubled(r.tally) }) {
+        out.push("<input type='checkbox' id='only'><label for='only'>Only tests that failed or flaked</label>")
+    }
+    out.push("<section class='graph' style='--n:${runs.len()}'>")
+    dates(mut out, when)
+    for i in 0..rows.len() {
+        if i == 0 || rows[i].suite != rows[i - 1].suite {
+            let name = rows[i].suite.clone()
+            let fine = !rows.any({ r => r.suite == name && troubled(r.tally) })
+            out.push("<div class='suite${if fine { " ok" } else { "" }}'>${escape(name)}</div>")
+        }
+        let t = rows[i].tally
+        let title = escape(rows[i].title)
+        out.push("<div class='line${if troubled(t) { "" } else { " ok" }}'><a href='#t$i' title='$title'>$title</a>")
+        for r in 0..runs.len() {
+            if rows[i].cells[r] is .Some(x) { square(mut out, runs[r].results[x], when[r]) }
+            else { out.push("<i></i>") }
+        }
+        out.push("<b${if t.failed > 0 { " class='bad'" } else { "" }} title='passed first time'>${percent(t.passed, ran(t))}</b></div>")
+    }
+    out.push("<div class='line trend'><a>Each run</a>")
+    for r in 0..runs.len() {
+        let t = tally_of([runs[r].clone()], 0)
+        out.push("<i>")
+        pieces(mut out, t)
+        let missing = runs[r].planned - std.num.min(runs[r].planned, runs[r].results.len())
+        let early = if missing > 0 { "<br><em class='bad'>Ended early: $missing of ${runs[r].planned} did not run</em>" } else { "" }
+        out.push("<span><b>${when[r].day}, ${when[r].clock}</b> <small>${seconds(runs[r].ms)}</small><br>${t.passed} passed, ${t.flaky} flaky, ${t.failed} failed, ${t.skipped} skipped$early</span></i>")
+    }
+    out.push("</div><div class='legend'><span><i class='p'></i>Passed</span><span><i class='k'></i>Flaky</span><span><i class='f'></i>Failed</span>")
+    out.push("<span><i class='s'></i>Skipped</span><span><i></i>Not in the run</span><span>A column is a run, the newest on the right.</span></div></section>")
+}
+
+priv fn tile(mut out: str, label: str, value: str, bad: bool, note: str) {
+    out.push("<div class='tile'><p>$label</p><strong${if bad { " class='bad'" } else { "" }}>$value</strong><small>$note</small></div>")
+}
+
+priv fn median_ms(runs: Vec<PastRun>) -> u64 {
+    let times: Vec<u64> = [r.ms for r in runs]
+    std.slice.sort(mut times)
+    times[times.len() / 2]
+}
+
+/// The rates over everything shown.
+priv fn rates(mut out: str, runs: Vec<PastRun>, tests: u64) {
+    let all = tally_of(runs, 0)
+    let n = ran(all)
+    let recent = tally_of(runs, if runs.len() > 10 { runs.len() - 10 } else { 0 })
+    let lately = if runs.len() > 10 { " · ${percent(recent.passed, ran(recent))} in the last 10 runs" } else { "" }
+    out.push("<h2>Rates</h2><section class='tiles'>")
+    tile(mut out, "Pass rate", percent(all.passed, n), false, "${all.passed} of ${plural(n, "result")} passed first time$lately")
+    tile(mut out, "Failure rate", percent(all.failed, n), all.failed > 0, "${plural(all.failed, "result")} failed")
+    let blind = all.flaky == 0 && !runs.any({ r => r.retries > 0 })
+    if blind {
+        tile(mut out, "Flakiness rate", "–", false, "Retries were off. Set <code>retries = 1</code> in b-plus.toml to find flaky tests.")
+    } else {
+        tile(mut out, "Flakiness rate", percent(all.flaky, n), false, "${plural(all.flaky, "result")} failed, then passed on a retry")
+    }
+    tile(mut out, "Runs", "${runs.len()}", false, "${plural(tests, "test")} · ${seconds(median_ms(runs))} for a typical run")
+    out.push("</section>")
+}
+
+priv fn table(mut out: str, rows: Vec<Row>, picked: Vec<u64>) {
+    out.push("<div class='scroll'><table><thead><tr><th>Test</th><th>Results</th><th>Passed</th><th>Flaky</th><th>Failed</th><th>Avg. time</th><th>Last failure</th></tr></thead><tbody>")
+    for i in picked {
+        let t = rows[i].tally
+        let n = ran(t)
+        out.push("<tr id='t$i'><td class='name'><b>${escape(rows[i].title)}</b><small>${escape(rows[i].suite)}</small></td><td><div class='split'>")
+        pieces(mut out, t)
+        out.push("</div></td><td>${percent(t.passed, n)}</td><td>${percent(t.flaky, n)}</td>")
+        out.push("<td${if t.failed > 0 { " class='bad'" } else { "" }}>${percent(t.failed, n)}</td>")
+        out.push("<td>${if n > 0 { seconds(rows[i].ms / n) } else { "–" }}</td>")
+        let first: str = rows[i].error.lines().get_cloned(0) ?? ""
+        out.push("<td class='why'><code title='${escape(start_of(rows[i].error))}'>${escape(start_of(first))}</code></td></tr>")
+    }
+    out.push("</tbody></table></div>")
+}
+
+/// How much of the time a test did not simply pass, in millionths.
+priv fn trouble(t: Tally) -> u64 { if ran(t) == 0 { 0 } else { (t.failed + t.flaky) * 1_000_000 / ran(t) } }
+
+/// Test by test: the ones that need attention first, worst on top.
+priv fn breakdown(mut out: str, rows: Vec<Row>) {
+    let bad: Vec<u64> = []
+    let fine: Vec<u64> = []
+    for i in 0..rows.len() {
+        if troubled(rows[i].tally) { bad.push(i) } else { fine.push(i) }
+    }
+    bad.sort_by { a, b =>
+        if trouble(rows[a].tally) == trouble(rows[b].tally) { rows[b].tally.failed.cmp(rows[a].tally.failed) }
+        else { trouble(rows[b].tally).cmp(trouble(rows[a].tally)) }
+    }
+    out.push("<h2>Needs attention</h2>")
+    if bad.is_empty() { out.push("<p><small>No test failed or flaked in these runs.</small></p>") }
+    else { table(mut out, rows, bad) }
+    if !fine.is_empty() {
+        out.push("<details><summary>${plural(fine.len(), "test")} that never failed or flaked</summary>")
+        table(mut out, rows, fine)
+        out.push("</details>")
+    }
+}
+
+priv fn heading(mut out: str, name: str, runs: Vec<PastRun>, when: Vec<Moment>) {
+    let last = runs.len() - 1
+    let t = tally_of(runs, last)
+    let span = if when[0].day == when[last].day { when[0].day.clone() } else { "${when[0].day} – ${when[last].day}" }
+    out.push("<header>$MARK<div><h1>${escape(name)}</h1><p>Test results · ${plural(runs.len(), "run")}, $span</p></div>")
+    out.push("<div class='latest'><strong>+${t.passed}")
+    if t.flaky > 0 { out.push("<em class='k' title='flaky'>↻${t.flaky}</em>") }
+    if t.failed > 0 { out.push("<em class='f' title='failed'>−${t.failed}</em>") }
+    out.push("</strong><p>Latest run · ${when[last].day}, ${when[last].clock} · ${seconds(runs[last].ms)}</p></div></header>")
+}
+
+/// The page for `runs`, oldest first and at least one. `offsets` holds, for each
+/// of them, how many seconds local time was ahead of UTC.
+pub fn results_page(name: str, runs: Vec<PastRun>, offsets: Vec<i64>) -> str {
+    let when = [moment(runs[i].started_ms, offsets[i]) for i in 0..runs.len()]
+    let rows = test_rows(runs)
+    let out = "<!doctype html>\n<html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    out.push("<title>${escape(name)} – test results</title><style>$STYLE</style></head><body><main>")
+    heading(mut out, name, runs, when)
+    graph(mut out, runs, rows, when)
+    rates(mut out, runs, rows.len())
+    breakdown(mut out, rows)
+    out.push("<footer>Rates count every test result in the runs shown. Skipped tests are left out.</footer></main></body></html>\n")
+    out
+}
+
+priv fn zone_offset(ms: u64) -> i64 needs { std.sys.Clock } {
+    try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 })? } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Hand a file to the desktop's browser. Where there is none, the path that was
+/// printed has to do.
+priv fn open_in_browser(path: str) needs { std.sys.Process } {
+    let command = std.sys.command(if std.os.target() is .MacOs { "open" } else { "xdg-open" })
+    std.sys.arg(mut command, path)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let helper = std.sys.spawn_io(command, options) ?? return
+    match move helper.detach() { .Ok(_) => {}, .Err(std.sys.IoDetachError { child, .. }) => child.abort() }
+}
+
+/// `results`: write the page of past runs and open it.
+pub fn show_results(inv: Invocation) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { Failure } {
+    let project = find_project(inv.cwd, inv.value("config") ?? "")?
+    let wanted = if inv.value("runs") is .Some(n) { std.num.max(1, count_number(n)?) } else { SHOWN }
+    let runs = load_runs(project.root, wanted)
+    if runs.is_empty() { fail Failure { message: "no test runs are kept yet. `b-plus test` keeps each one." } }
+    let offsets = [zone_offset(r.started_ms) for r in runs]
+    let path = if inv.value("filename") is .Some(file) { resolve_path(inv.cwd, file) }
+        else { std.path.join(project.root, "test-results/report.html") }
+    let _ = write_text(path, results_page(project_name(project.root), runs, offsets))?
+    say("${plural(runs.len(), "run")} in ${shown_path(inv.cwd, path)}")
+    if !inv.flag("no-open") && env("CI").is_empty() { open_in_browser(path) }
+    0
+}

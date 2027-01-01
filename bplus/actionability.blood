@@ -19,9 +19,12 @@ priv fn window_arg(policy: Stability) -> str {
 pub fn action_atom() -> str {
     let helpers = checks()
     """
-    (target, ms, edit, point, windowMs = null) => new Promise((resolve, reject) => {
+    (target, ms, edit, point, windowMs = null, at = null, presses = 1) => new Promise((resolve, reject) => {
       const query = typeof target === 'function' ? target : () => document.querySelectorAll(target);
-      let prior, box, frame, last = 'not attached', scrolled, initial, since, recheck;
+      let prior, box, frame, last = 'not attached', scrolled, nudged, initial, since, recheck;
+      // Only the latest look may end in a press.
+      const turn = globalThis.__bplusTurn = (globalThis.__bplusTurn || 0) + 1;
+      const framed = window !== window.parent;
       const timer = setTimeout(() => finish('timeout: ' + last), ms);
       function stop() {
         clearTimeout(timer);
@@ -53,6 +56,7 @@ pub fn action_atom() -> str {
           cancelAnimationFrame(frame);
           recheck = null;
         }
+        if (globalThis.__bplusTurn !== turn) return finish('superseded');
         try {
           const nodes = query();
           if (nodes.length > 1) return finish('multiple elements');
@@ -62,7 +66,15 @@ pub fn action_atom() -> str {
           if (!visible(el, r)) return again('not visible');
           if (disabled(el)) return again('disabled');
           if (edit && !editable(el)) return again('not editable');
-          const {left,right,top,bottom,inside,hit} = center(el,r);
+          if (at && (at.x > r.width || at.y > r.height)) {
+            return finish('the position is outside the ' + Math.round(r.width) + 'x' + Math.round(r.height) + ' element');
+          }
+          // Scrolling "nearest" also brings a frame's own position into view.
+          if (framed && el !== nudged) {
+            el.scrollIntoView({block:'nearest', inline:'nearest', behavior:'instant'});
+            nudged = el;
+          }
+          const {left,right,top,bottom,inside,hit} = at ? spot(el,r,at) : center(el,r);
           if (!hit || !within(el, hit)) {
             if (el !== scrolled) {
               el.scrollIntoView({block:'center', inline:'center', behavior:'instant'});
@@ -108,8 +120,16 @@ pub fn action_atom() -> str {
           // pointerdown. Block a misdirected press, and never replay a delivered one.
           let state = 'no pointerdown';
           const events = ['pointerdown','mousedown','pointerup','mouseup','click','contextmenu','auxclick'];
+          let expected = presses;
+          function unhook() {
+            for (const name of events) window.removeEventListener(name, guard, true);
+          }
           function guard(e) {
-            if (!e.isTrusted) return;
+            // Enter in a form clicks its button, and that is no press of ours.
+            if (!e.isTrusted || (e.type === 'click' && e.detail === 0 && !e.pointerType)) return;
+            // Nobody asks how a press went when it opens a dialog, so the guard
+            // ends with the press and not with the answer.
+            if ((e.type === 'click' || e.type === 'auxclick') && --expected === 0) setTimeout(unhook);
             if (e.type === 'pointerdown') {
               const current = el.getBoundingClientRect();
               const matches = query();
@@ -129,7 +149,7 @@ pub fn action_atom() -> str {
           const expiry = setTimeout(cleanup, 15000);
           function cleanup() {
             clearTimeout(expiry);
-            for (const name of events) window.removeEventListener(name, guard, true);
+            unhook();
             delete globalThis.__bplusFinish;
             let active = document.activeElement;
             while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
@@ -141,6 +161,7 @@ pub fn action_atom() -> str {
           for (const name of events) window.addEventListener(name, guard, true);
           // SafariDriver's viewport actions use unzoomed window points.
           const scale = point ? outerWidth / innerWidth : 1;
+          if (at && !point) return finish('at:' + Math.floor(left) + ':' + Math.floor(top));
           finish(point ? 'point:' + Math.round((left+right)*scale/2) + ':' + Math.round((top+bottom)*scale/2) : el);
         } catch (e) {
           stop();
@@ -169,15 +190,15 @@ pub fn finish_atom() -> str {
     "globalThis.__bplusFinish?.() ?? 'new document'"
 }
 
-priv fn sandbox(mut c: Client, expression: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+priv fn sandbox(mut c: Client, expression: str, watching: bool = false) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let ctx = target(c)?
     let expr = std.json.encode(expression)
     let params = """
         {"target":{"context":$ctx,"sandbox":"b-plus"},"expression":$expr,"awaitPromise":true}
         """
-    let raw = c.command("script.evaluate", params)?
+    let raw = run(mut c, "script.evaluate", params, watching)?
     try {
         let reply = std.json.Cursor.new(raw).field("result")?
         if reply.field("type")?.as_str()? == "exception" {
@@ -201,6 +222,8 @@ priv fn sandbox(mut c: Client, expression: str) -> str
 pub struct Query {
     pub function: str,
     pub label: str,
+    /// The matches are inside a frame that has to be entered first.
+    pub framed: bool = false,
 }
 
 pub fn Query.css(css: str) -> Query {
@@ -216,13 +239,20 @@ pub struct Press {
     pub edit: bool = false,
     /// WebDriver modifier values held while pressing.
     pub modifiers: Vec<str> = [],
+    /// Where to press, in pixels from the element's top left corner. None is
+    /// the middle of the part that is in view.
+    pub at: Option<(u64, u64)> = .None,
+    /// How long the button stays down.
+    pub hold_ms: u64 = 0,
+    /// Press with a finger instead of the mouse.
+    pub touch: bool = false,
     pub timeout_ms: u64 = 5000,
 }
 
 /// Click one visible, enabled, stable target that receives pointer events.
 /// Use edit=true when the next operation will type text into this element.
 pub fn Client.click(mut c: Client, css: str, edit: bool = false, timeout_ms: u64 = 5000)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     c.click_with(Query.css(css), Press { edit, timeout_ms })?
 }
@@ -230,10 +260,29 @@ pub fn Client.click(mut c: Client, css: str, edit: bool = false, timeout_ms: u64
 /// The same checks as click, for any query and any button, count or modifiers.
 /// Returns once the press is delivered, including when it opens a dialog.
 pub fn Client.click_with(mut c: Client, query: Query, press: Press)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Error } {
+    if !query.framed { return deliver(mut c, query, press, false)? }
+    let page = c.context()?
+    let outcome = try {
+        let (inner, left) = c.into_frames(query, true, press.timeout_ms)?
+        let here = press.clone()
+        here.timeout_ms = left
+        deliver(mut c, inner, here, true)?
+    }
+    c.select(page)
+    outcome?
+}
+
+priv fn deliver(mut c: Client, query: Query, press: Press, in_frame: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     let start = std.sys.Clock.now()
     let point = !c.safari_session.is_empty()
+    let at = match press.at {
+        .Some(spot) => "{x:${spot.0},y:${spot.1}}",
+        .None => "null",
+    }
     let atom = action_atom()
     let window = window_arg(c.stability)
     let label = query.label.clone()
@@ -241,20 +290,32 @@ pub fn Client.click_with(mut c: Client, query: Query, press: Press)
         let elapsed = (std.sys.Clock.now() - start) / 1_000_000
         if elapsed >= press.timeout_ms { fail Error { message: "timeout: target changed before pressing $label" } }
         let left = press.timeout_ms - elapsed
-        let result = sandbox(mut c, "($atom)(${query.function},$left,${press.edit},$point,$window)")?
-        if (point && !result.starts_with("point:")) || (!point && !result.starts_with("node:")) {
+        let looked = try { sandbox(mut c, "($atom)(${query.function},$left,${press.edit},$point,$window,$at,${press.count})", true)? }
+        let result = match move looked {
+            .Ok(found) => found,
+            .Err(Error { message }) => {
+                // Nothing is pressed yet, so look again on the page that comes.
+                if !page_changed(message) || elapsed + PAGE_CHANGE_MS >= press.timeout_ms { fail Error { message: message.clone() } }
+                std.sys.Clock.sleep(std.time.millis(PAGE_CHANGE_MS.to_i64()))
+                continue
+            },
+        }
+        let placed = if point { result.starts_with("point:") } else { result.starts_with("node:") || result.starts_with("at:") }
+        if !placed {
             fail Error { message: "$result for $label" }
         }
         let sent = try {
             if point {
                 safari_click(mut c, result)?
             } else {
-                press_node(mut c, result[5..result.len()], press)?
+                press_at(mut c, result, press)?
             }
             true
         } catch {
             Error { message } => {
                 if c.prompt { return }
+                // The press closed its own window, before Firefox was done with it.
+                if !press.edit && message.contains("DiscardedBrowsingContext") { return }
                 if !message.contains("no such node") && !message.contains("stale element reference") {
                     let _ = sandbox(mut c, finish_atom()) ?? "detached"
                     fail Error { message: "$label: $message" }
@@ -271,10 +332,25 @@ pub fn Client.click_with(mut c: Client, query: Query, press: Press)
                 fail Error { message: "$label: $message" }
             },
         }
+        // The check inside a frame cannot see what the page puts on top of it.
+        if in_frame && sent && state == "no pointerdown" {
+            fail Error { message: "$label: something outside the frame received the press" }
+        }
         if state == "retry" || state == "no pointerdown" { continue }
         if sent && (state == "clicked" || (!press.edit && state == "new document")) { return }
         fail Error { message: "$label: $state" }
     }
+}
+
+/// How long to wait before looking at a page again that was just loading.
+const PAGE_CHANGE_MS: u64 = 10
+
+/// A script got no answer because another page took the place of its own. A tab
+/// or a frame that is gone for good says "no such frame" instead.
+fn page_changed(message: str) -> bool {
+    !message.contains("no such frame") &&
+        (message.contains("navigated") || message.contains("Cannot find context") || message.contains("context was destroyed") ||
+            message.contains("destroyed before query") || message.contains("AbortError"))
 }
 
 priv fn torn_down(message: str) -> bool {

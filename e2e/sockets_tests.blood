@@ -1,0 +1,18 @@
+namespace e2e
+
+test "a message with * stands for many" {
+    assert text_fits("ping", "ping")
+    assert !text_fits("ping", "ping ")
+    assert text_fits("*", "")
+    assert text_fits("*\"id\":*}", "{\"type\":\"a\",\"id\":7}")
+    assert text_fits("a*b*c", "a1b2b3c")
+    assert !text_fits("a*b*c", "a1c")
+    assert !text_fits("ab*bc", "abc")
+    assert !text_fits("a*", "ba")
+}
+
+test "a glob is the same thing in the page" {
+    assert bplus.glob_regexes("**/chat") == [r"^[^]*\/chat$"]
+    assert bplus.glob_regexes("/a/*.js") == [r"^[^]*\/a\/[^/]*\.js$"]
+    assert bplus.glob_regexes("ws://{a,b}.test/?x=*") == [r"^ws:\/\/a\.test\/\?x=[^/]*$", r"^ws:\/\/b\.test\/\?x=[^/]*$"]
+}

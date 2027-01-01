@@ -17,6 +17,15 @@ pub struct Client {
     priv prompt: bool = false,
     priv routes: Vec<Route>,
     priv intercept: str = "",
+    /// Requests that wait for the caller's reply.
+    priv held: Vec<Held> = [],
+    /// Answers to routed requests that are held back.
+    priv delayed: Vec<Delayed> = [],
+    /// URLs that routes let through once, while b-plus fetches them itself.
+    priv passing: Vec<str> = [],
+    /// Events by name that stay readable after take_events(), and those seen.
+    priv keeping: Set<str>,
+    priv kept: Vec<str> = [],
     /// Timing for checked clicks. Low-level input never uses this setting.
     pub stability: Stability = .TwoFrames,
     /// Events kept for take_events() before a command fails.
@@ -27,7 +36,7 @@ pub struct Client {
 
 /// Attach to an existing local WebDriver session. The session owner quits the browser.
 pub fn Client.attach(url: str, safari_session: str = "") -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     if !url.starts_with("ws://127.0.0.1:") {
         fail Error { message: "expected a loopback WebDriver WebSocket URL" }
@@ -45,23 +54,23 @@ pub fn Client.attach(url: str, safari_session: str = "") -> Client
             http.WsConnError.Protocol(.BadUpgrade { status: 0, .. }) => firefox_socket(url)?,
             e => fail Error { message: "WebSocket connect: $e" },
         }
-        Client { socket: move socket, sequence: 0, events: [], safari_session: safari_session.clone(), ignored: [], routes: [] }
+        Client { socket: move socket, sequence: 0, events: [], safari_session: safari_session.clone(), ignored: [], routes: [], keeping: [] }
     }
 }
 
 /// Like attach, but also registers the socket with `poller` under `token`, so an
 /// event loop can wait for browser messages next to its own descriptors.
 pub fn Client.attach_polled(url: str, mut poller: std.sys.Poller, token: u64) -> Client
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if !url.starts_with("ws://127.0.0.1:") {
         fail Error { message: "expected a loopback WebDriver WebSocket URL" }
     }
     let socket = polled_socket(url, mut poller, token)?
-    Client { socket: move socket, sequence: 0, events: [], safari_session: "", ignored: [], routes: [] }
+    Client { socket: move socket, sequence: 0, events: [], safari_session: "", ignored: [], routes: [], keeping: [] }
 }
 
-pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     http.WsConn.close(move c.socket, http.WsClose.normal(), 200)
 }
 
@@ -69,6 +78,37 @@ pub fn Client.commands(c: Client) -> u64 { c.sequence }
 
 pub fn Client.take_events(mut c: Client) -> Vec<str> {
     std.mem.take(mut c.events)
+}
+
+priv const NO_SUBSCRIPTION: str = "this browser is too old for b-plus: it gives event subscriptions no ID. Use a newer version."
+
+/// Subscribe to events and keep them apart from take_events(), which a recorder
+/// empties. With `user_context` only its tabs count. Returns the subscription.
+pub fn Client.keep_events(mut c: Client, names: Vec<str>, user_context: str = "") -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    for name in names { let _ = c.keeping.insert(name.clone()) }
+    let scope = if user_context.is_empty() { "" } else { ",\"userContexts\":[${std.json.encode(user_context)}]" }
+    let raw = c.command("session.subscribe", "{\"events\":${std.json.encode(names)}$scope}")?
+    try { std.json.Cursor.new(raw).field("result")?.field("subscription")?.as_str()? } catch {
+        std.json.Bad { .. } => fail Error { message: NO_SUBSCRIPTION },
+    }
+}
+
+/// How many events keep_events() has kept so far.
+pub fn Client.kept_count(c: Client) -> u64 { c.kept.len() }
+
+/// The kept events from position `from` on.
+pub fn Client.kept_since(c: Client, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..c.kept.len() { out.push(c.kept[i].clone()) }
+    out
+}
+
+/// Stop keeping events and forget the kept ones. Does not unsubscribe.
+pub fn Client.forget_events(mut c: Client) {
+    c.keeping = []
+    c.kept = []
 }
 
 /// Whether a user prompt is showing. Needs userPromptOpened and
@@ -99,6 +139,10 @@ priv fn classify(raw: str, expected: u64) -> bool fails { Error, std.json.Bad } 
     if kind == "error" {
         let code = root.field("error")?.as_str()?
         let detail = root.field("message")?.as_str()?
+        // Browsers add BiDi commands release by release.
+        if code == "unknown command" {
+            fail Error { message: "unknown command: this browser does not know ${detail.replace("unknown command: ", "")}. A newer version may." }
+        }
         fail Error { message: "$code: $detail" }
     }
     if kind != "success" || root.field("id")?.as_u64()? != expected {
@@ -133,26 +177,27 @@ priv fn late_reply(mut c: Client, raw: str) -> bool {
 
 /// The next text message, or None once `until` passes.
 priv fn next_message(mut c: Client, until: u64) -> Option<str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     while std.sys.Clock.now() < until {
-        let event = try { c.socket.next_event(until)? } catch {
-            http.WsConnError.Transport(.Timeout {}) => return .None,
-            e => fail Error { message: "WebSocket read: $e" },
-        }
-        let .Some(item) = event else { fail Error { message: "WebSocket EOF" } }
-        match move item {
-            .Message(.Text(raw)) => return .Some(raw),
-            .Closed(reason) => fail Error { message: "WebSocket closed: $reason" },
-            .Message(.Binary(_)) => fail Error { message: "unexpected binary frame" },
-            _ => (),
+        let stop = if c.delayed.is_empty() { until } else { std.num.min(until, send_due(mut c)?) }
+        let event = try { c.socket.next_event(stop)? }
+        match move event {
+            .Ok(.Some(.Message(.Text(raw)))) => return .Some(raw),
+            .Ok(.Some(.Closed(reason))) => fail Error { message: "WebSocket closed: $reason" },
+            .Ok(.Some(.Message(.Binary(_)))) => fail Error { message: "unexpected binary frame" },
+            .Ok(.Some(_)) => (),
+            .Ok(.None) => fail Error { message: "WebSocket EOF" },
+            // Time for a held back answer, or to give up.
+            .Err(http.WsConnError.Transport(.Timeout {})) => (),
+            .Err(e) => fail Error { message: "WebSocket read: $e" },
         }
     }
     .None
 }
 
 priv fn transmit(mut c: Client, method: str, params: str) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if !valid_params(params) { fail Error { message: "$method: expected one JSON parameter object" } }
     c.sequence += 1
@@ -167,12 +212,13 @@ priv fn transmit(mut c: Client, method: str, params: str) -> u64
 /// Keep an event for take_events(), track dialogs and answer routed requests.
 /// True when the event opened a user prompt.
 priv fn absorb(mut c: Client, move raw: str) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let name = event_method(raw)
     if name == "browsingContext.userPromptOpened" { c.prompt = true }
     if name == "browsingContext.userPromptClosed" { c.prompt = false }
     if name == "network.beforeRequestSent" && !c.intercept.is_empty() { resolve_blocked(mut c, raw)? }
+    if c.keeping.contains(name) { c.kept.push(raw.clone()) }
     if c.events.len() >= c.event_limit { fail Error { message: "drain BiDi events with take_events()" } }
     let opened = name == "browsingContext.userPromptOpened"
     c.events.push(move raw)
@@ -181,7 +227,17 @@ priv fn absorb(mut c: Client, move raw: str) -> bool
 
 /// Send a BiDi command with a JSON object as params. Returns the complete success envelope.
 pub fn Client.command(mut c: Client, method: str, params: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Error } {
+    run(mut c, method, params, false)?
+}
+
+/// `watching` is for a script that only looks at the page, and can be sent
+/// again. Firefox freezes a page that it leaves and never answers the script
+/// that waits there, so this gives up when another page comes, if the caller
+/// subscribed to browsingContext.navigationCommitted. Chrome answers by itself.
+fn run(mut c: Client, method: str, params: str, watching: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if c.prompt && waits_on_page(method) {
         fail Error { message: "$method: a user prompt is open" }
@@ -199,17 +255,22 @@ pub fn Client.command(mut c: Client, method: str, params: str) -> str
             Error { message } => fail Error { message: "$method: $message" },
         }
         if done { return raw }
+        let left = watching && event_method(raw) == "browsingContext.navigationCommitted"
         let opened = absorb(mut c, move raw)?
         if opened && waits_on_page(method) {
             let _ = c.ignored.insert(id)
             fail Error { message: "$method: a user prompt opened" }
+        }
+        if left {
+            let _ = c.ignored.insert(id)
+            fail Error { message: "$method: the page navigated away" }
         }
     }
 }
 
 /// Send a command without waiting for its reply.
 pub fn Client.post(mut c: Client, method: str, params: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let id = transmit(mut c, method, params)?
     let _ = c.ignored.insert(id)
@@ -219,7 +280,7 @@ pub fn Client.post(mut c: Client, method: str, params: str)
 /// take_events() and routed requests are answered. Returns after `quiet_ms`
 /// without a message, or after `max` messages.
 pub fn Client.pump(mut c: Client, quiet_ms: u64 = 1, max: u64 = 2000) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let count: u64 = 0
     while count < max {
@@ -234,18 +295,18 @@ pub fn Client.pump(mut c: Client, quiet_ms: u64 = 1, max: u64 = 2000) -> u64
 
 /// Subscriptions are session-wide. Collect interleaved events with take_events().
 pub fn Client.subscribe(mut c: Client, names: Vec<str>) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let events = std.json.encode(names)
     let raw = c.command("session.subscribe", "{\"events\":$events}")?
     if !c.safari_session.is_empty() { return events }
     try { std.json.Cursor.new(raw).field("result")?.field("subscription")?.as_str()? } catch {
-        std.json.Bad { .. } => fail Error { message: "missing subscription ID" },
+        std.json.Bad { .. } => fail Error { message: NO_SUBSCRIPTION },
     }
 }
 
 pub fn Client.unsubscribe(mut c: Client, subscription: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     if !c.safari_session.is_empty() {
         let _ = c.command("session.unsubscribe", "{\"events\":$subscription}")?

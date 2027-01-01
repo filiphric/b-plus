@@ -37,7 +37,7 @@ priv fn ref_frame(text: str) -> Option<u64> {
 
 priv fn starts_locator(text: str) -> bool {
     for prefix in ["getByRole(", "getByText(", "getByLabel(", "getByPlaceholder(", "getByTestId(",
-        "getByAltText(", "getByTitle(", "locator("] {
+        "getByAltText(", "getByTitle(", "locator(", "frameLocator("] {
         if text.starts_with(prefix) { return true }
     }
     false
@@ -49,6 +49,7 @@ priv fn after(text: str, prefix: str) -> str {
 }
 
 pub fn parse_target(text: str) -> Target {
+    if text.starts_with("page.") && starts_locator(after(text, "page.")) { return parse_target(after(text, "page.")) }
     if ref_frame(text) is .Some(frame) {
         return Target { kind: .Ref, spec: text.clone(), frame }
     }
@@ -60,12 +61,27 @@ pub fn parse_target(text: str) -> Target {
     Target { kind: .Css, spec: text.clone(), frame: 0 }
 }
 
-/// Playwright-style locators over the shared role and name helpers.
+/// Playwright-style locators over the shared role and name helpers. A locator
+/// is a recipe, so one passed to `filter({ has })` starts at the element it
+/// filters. `entered` counts the frames the code already runs inside of.
 priv fn locator_library() -> str {
     r#"
+  const entered = 0;
+  // A misspelled option must not turn into a locator that matches too much.
+  const refuse = why => { throw Object.assign(new Error(why), {fatal: true}); };
+  const options = (name, o, known) => {
+    if (o === undefined) return {};
+    if (o === null || typeof o !== 'object') refuse(name + ': expected options such as { ' + known[0] + ': ... }');
+    for (const key of Object.keys(o)) {
+      if (!known.includes(key)) refuse(name + ': unknown option "' + key + '", use ' + known.join(', '));
+    }
+    return o;
+  };
+  const isText = v => typeof v === 'string' || typeof v === 'number' || v instanceof RegExp;
+  const wanted = (name, v) => isText(v) ? v : refuse(name + ': expected text or a regular expression');
   const matches = (value, expected, exact) => {
     value = norm(value ?? '');
-    if (expected instanceof RegExp) return expected.test(value);
+    if (expected instanceof RegExp) return value.search(expected) !== -1;
     const want = norm(String(expected));
     return exact ? value === want : value.toLowerCase().includes(want.toLowerCase());
   };
@@ -78,6 +94,7 @@ priv fn locator_library() -> str {
         walk(c);
       }
     };
+    if (scope.shadowRoot) walk(scope.shadowRoot);
     walk(scope);
     return out;
   };
@@ -91,6 +108,18 @@ priv fn locator_library() -> str {
     return out;
   };
   const textOf = e => e.tagName === 'INPUT' && ['button', 'submit'].includes(e.type) ? e.value : e.textContent;
+  // textContent stops at shadow roots. What is rendered inside them counts.
+  const deepText = e => {
+    let out = '';
+    const walk = n => {
+      if (n.nodeType === 3) { out += n.data; return; }
+      if (n.nodeType === 1 && ['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(n.tagName)) return;
+      if (n.shadowRoot) n.shadowRoot.childNodes.forEach(walk);
+      n.childNodes.forEach(walk);
+    };
+    walk(e);
+    return out;
+  };
   const textHit = (e, text, exact) => !['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'TITLE'].includes(e.tagName) &&
     matches(textOf(e), text, exact);
   const smallestByText = (pool, text, exact) => pool.filter(e => textHit(e, text, exact) &&
@@ -103,38 +132,139 @@ priv fn locator_library() -> str {
     if (o.expanded !== undefined && (e.getAttribute('aria-expanded') === 'true') !== o.expanded) return false;
     return o.level === undefined || levelOf(e) === o.level;
   };
+  const shown = e => {
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility === 'visible';
+  };
   const byAttribute = (pool, name, expected, exact) => pool.filter(e => e.hasAttribute(name) && matches(e.getAttribute(name), expected, exact));
+  const unique = list => [...new Set(list)];
+  // CSS looks into open shadow roots, each on its own. XPath does not.
+  const css = (scope, selector) => {
+    const out = [...scope.querySelectorAll(selector)];
+    const inside = host => {
+      out.push(...host.shadowRoot.querySelectorAll(selector));
+      below(host.shadowRoot);
+    };
+    const below = root => { for (const e of root.querySelectorAll('*')) if (e.shadowRoot) inside(e); };
+    if (scope.shadowRoot) inside(scope);
+    below(scope);
+    return out;
+  };
   const find = (scope, selector) => {
     if (selector.startsWith('xpath=') || selector.startsWith('//') || selector.startsWith('(//')) {
       const path = selector.replace(/^xpath=/, '');
       const r = document.evaluate(scope === document ? path : '.' + path, scope, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
       return Array.from({length: r.snapshotLength}, (_, i) => r.snapshotItem(i));
     }
-    return [...scope.querySelectorAll(selector.replace(/^css=/, ''))];
+    if (selector.startsWith('text=')) return smallestByText(all(scope), selector.slice(5), false);
+    return css(scope, selector.replace(/^css=/, ''));
   };
-  const locatorsIn = scopes => {
-    const pool = () => [...new Set(scopes.flatMap(all))];
+  const isLocator = v => typeof v?.run === 'function' && Array.isArray(v.frames);
+  const inner = (name, v, frames) => {
+    if (!isLocator(v)) refuse(name + ": expected a locator such as getByText('Save')");
+    if (v.frames.length !== frames) refuse(name + ': the locator must be in the same frame');
+    return v;
+  };
+  const narrowed = ['hasText', 'hasNotText', 'has', 'hasNot', 'visible'];
+  const narrow = (name, o) => {
+    options(name, o, narrowed);
+    if (o.hasText !== undefined) wanted(name + ' hasText', o.hasText);
+    if (o.hasNotText !== undefined) wanted(name + ' hasNotText', o.hasNotText);
+    if (o.has !== undefined) inner(name + ' has', o.has, 0);
+    if (o.hasNot !== undefined) inner(name + ' hasNot', o.hasNot, 0);
+    return e => (o.hasText === undefined || matches(deepText(e), o.hasText)) &&
+      (o.hasNotText === undefined || !matches(deepText(e), o.hasNotText)) &&
+      (o.has === undefined || o.has.run([e]).length > 0) &&
+      (o.hasNot === undefined || o.hasNot.run([e]).length === 0) &&
+      (o.visible === undefined || shown(e) === o.visible);
+  };
+  // `scopes` turns the starting points into the elements to search below.
+  const searches = (scopes, frames) => {
+    const pick = choose => make(from => choose(unique(scopes(from).flatMap(all))), frames);
+    const attribute = (name, key) => (text, o) => {
+      wanted(name, text);
+      const {exact} = options(name, o, ['exact']);
+      return pick(pool => byAttribute(pool, key, text, exact));
+    };
     return {
-      getByRole: (role, o = {}) => wrap(pool().filter(e => roleOf(e) === role && (o.includeHidden || !hiddenForAria(e)) &&
-        stateMatches(e, o) && (o.name === undefined || matches(nameOf(e), o.name, o.exact)))),
-      getByText: (text, o = {}) => wrap(smallestByText(pool(), text, o.exact)),
-      getByLabel: (text, o = {}) => wrap(pool().filter(e => labelTexts(e).some(t => matches(t, text, o.exact)))),
-      getByPlaceholder: (text, o = {}) => wrap(byAttribute(pool(), 'placeholder', text, o.exact)),
-      getByTestId: id => wrap(byAttribute(pool(), 'data-testid', id, true)),
-      getByAltText: (text, o = {}) => wrap(byAttribute(pool(), 'alt', text, o.exact)),
-      getByTitle: (text, o = {}) => wrap(byAttribute(pool(), 'title', text, o.exact)),
-      locator: selector => wrap([...new Set(scopes.flatMap(s => find(s, selector)))]),
+      getByRole: (role, o) => {
+        o = options('getByRole', o, ['name', 'exact', 'checked', 'disabled', 'selected', 'pressed', 'expanded', 'level', 'includeHidden']);
+        if (o.name !== undefined) wanted('getByRole name', o.name);
+        return pick(pool => pool.filter(e => roleOf(e) === role && (o.includeHidden || !hiddenForAria(e)) &&
+          stateMatches(e, o) && (o.name === undefined || matches(nameOf(e), o.name, o.exact))));
+      },
+      getByText: (text, o) => {
+        wanted('getByText', text);
+        const {exact} = options('getByText', o, ['exact']);
+        return pick(pool => smallestByText(pool, text, exact));
+      },
+      getByLabel: (text, o) => {
+        wanted('getByLabel', text);
+        const {exact} = options('getByLabel', o, ['exact']);
+        return pick(pool => pool.filter(e => labelTexts(e).some(t => matches(t, text, exact))));
+      },
+      getByPlaceholder: attribute('getByPlaceholder', 'placeholder'),
+      getByTestId: id => { wanted('getByTestId', id); return pick(pool => byAttribute(pool, 'data-testid', id, true)); },
+      getByAltText: attribute('getByAltText', 'alt'),
+      getByTitle: attribute('getByTitle', 'title'),
+      locator: (what, o) => {
+        if (typeof what !== 'string') inner('locator', what, 0);
+        const found = make(from => unique(typeof what === 'string' ? scopes(from).flatMap(s => find(s, what)) : what.run(scopes(from))), frames);
+        return o === undefined ? found : found.filter(options('locator', o, narrowed));
+      },
+      frameLocator: selector => searches(() => [document], [...frames, make(from => unique(scopes(from).flatMap(s => find(s, selector))), [])]),
     };
   };
-  const wrap = list => Object.assign(list, locatorsIn(list), {
-    first: () => wrap(list.slice(0, 1)),
-    last: () => wrap(list.slice(-1)),
-    nth: i => wrap(list.slice(i, i === -1 ? undefined : i + 1)),
-    filter: (arg = {}) => wrap(Array.prototype.filter.call(list, typeof arg === 'function' ? arg :
-      e => arg.hasText === undefined || matches(e.textContent, arg.hasText, false))),
+  const make = (run, frames) => ({
+    run, frames,
+    ...searches(run, frames),
+    first: () => make(from => run(from).slice(0, 1), frames),
+    last: () => make(from => run(from).slice(-1), frames),
+    nth: i => make(from => run(from).slice(i, i === -1 ? undefined : i + 1), frames),
+    filter: arg => {
+      const keep = typeof arg === 'function' ? arg : narrow('filter', arg ?? {});
+      return make(from => run(from).filter((e, i, list) => keep(e, i, list)), frames);
+    },
+    and: other => {
+      inner('and', other, frames.length);
+      return make(from => { const both = new Set(other.run(from)); return run(from).filter(e => both.has(e)); }, frames);
+    },
+    or: other => {
+      inner('or', other, frames.length);
+      return make(from => {
+        const either = new Set([...run(from), ...other.run(from)]);
+        return from.flatMap(all).filter(e => either.has(e));
+      }, frames);
+    },
+    contentFrame: () => searches(() => [document], [...frames, make(run, [])]),
   });
-  const {getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, locator} = locatorsIn([document]);
+  // The matches, or the frame to go into first, marked with how many are left.
+  const resolved = found => {
+    if (!isLocator(found)) refuse('expected a locator that ends in an element');
+    const left = found.frames.length - entered;
+    return left > 0 ? Object.assign(found.frames[entered].run([document]), {framesLeft: left}) : found.run([document]);
+  };
+  const {getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, locator, frameLocator} = searches(from => from, []);
+  // As Playwright's own code writes it.
+  const page = {getByRole, getByText, getByLabel, getByPlaceholder, getByTestId, getByAltText, getByTitle, locator, frameLocator};
 "#
+}
+
+/// A CSS lookup that goes through open shadow roots, without the rest of the
+/// locator library.
+priv fn deep_css() -> str {
+    """
+      const out = [...document.querySelectorAll(selector)];
+      const walk = root => {
+        for (const e of root.querySelectorAll('*')) {
+          if (!e.shadowRoot) continue;
+          out.push(...e.shadowRoot.querySelectorAll(selector));
+          walk(e.shadowRoot);
+        }
+      };
+      walk(document);
+      return out;
+    """
 }
 
 /// The JavaScript function that returns what `t` matches, for b-plus queries.
@@ -144,7 +274,10 @@ pub fn target_function(t: Target) -> str {
             let id = std.json.encode(t.spec)
             "() => { const e = globalThis.__bplusRefs?.get($id); return e?.isConnected ? [e] : []; }"
         },
-        .Css => Query.css(t.spec).function,
+        .Css => {
+            let selector = std.json.encode(t.spec)
+            "() => {\n  const selector = $selector;\n${deep_css()}\n}"
+        },
         .Xpath => {
             let path = std.json.encode(t.spec)
             "() => { const r = document.evaluate($path, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); return Array.from({length: r.snapshotLength}, (_, i) => r.snapshotItem(i)); }"
@@ -153,17 +286,19 @@ pub fn target_function(t: Target) -> str {
             let helpers = aria_helpers()
             let library = locator_library()
             let text = std.json.encode(t.spec)
-            "() => {\n$helpers\n$library\n  return getByText($text);\n}"
+            "() => {\n$helpers\n$library\n  return resolved(getByText($text));\n}"
         },
         .Locator => {
             let helpers = aria_helpers()
             let library = locator_library()
-            "() => {\n$helpers\n$library\n  return ${t.spec};\n}"
+            "() => {\n$helpers\n$library\n  return resolved(${t.spec});\n}"
         },
     }
 }
 
 /// A query for Playwright-style text: CSS, `text=`, XPath or `getByRole(...)`.
 pub fn Query.target(text: str) -> Query {
-    Query { function: target_function(parse_target(text)), label: text.clone() }
+    let t = parse_target(text)
+    let framed = t.kind is .Locator && (t.spec.contains("frameLocator(") || t.spec.contains("contentFrame("))
+    Query { function: target_function(t), label: text.clone(), framed }
 }

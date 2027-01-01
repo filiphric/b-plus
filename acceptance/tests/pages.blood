@@ -1,0 +1,90 @@
+namespace tests
+
+pub fn pages(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("follow a popup and come back") { page => try {
+        show(mut page, "<a href='/index.html' target='_blank'>Open</a>")?
+        page.wait_for_popup() { p => try p.click("a") }?
+        page.expect_title("Home")?
+        page.expect_text("h1", "Home")?
+        e2e.check(page.tab_count()? == 2, "there are two tabs")?
+        page.close_tab()?
+        page.expect_title("Shown")?
+        page.click("a")?
+    } }
+
+    t.test("window.open, and a popup that closes itself") { page => try {
+        page.route("**/child.html", "<title>Child</title><button onclick=\"opener.document.title = 'Told'; window.close()\">Bye</button>", 200, "text/html")?
+        show(mut page, "<button onclick=\"window.open('/child.html', '', 'width=400,height=300')\">Open</button>")?
+        page.wait_for_popup() { p => try p.click("button") }?
+        page.expect_title("Child")?
+        page.click("button")?
+        page.select_tab(0)?
+        page.expect_title("Told")?
+    } }
+
+    t.test("several tabs share cookies and storage") { page => try {
+        page.goto("/index.html")?
+        run(mut page, "localStorage.setItem('who', 'me'); document.cookie = 'seen=1'")?
+        page.new_tab("/index.html")?
+        page.expect_js("localStorage.getItem('who') + document.cookie", "meseen=1")?
+        run(mut page, "document.title = 'Second'")?
+        page.select_tab(0)?
+        page.expect_title("Home")?
+        page.select_tab(1)?
+        page.expect_title("Second")?
+        refused(try { page.select_tab(5)? }, "there are 2 tabs")?
+    } }
+
+    t.test("no popup is an error") { page => try {
+        show(mut page, "<button>Nothing</button>")?
+        page.set_action_timeout(300)
+        refused(try { page.wait_for_popup() { p => try p.click("button") }? }, "popup")?
+    } }
+
+    t.test("save a download") { page => try {
+        show(mut page, "<a href='/hello.txt' download='greeting.txt'>Get</a>")?
+        let file = page.wait_for_download() { p => try p.click("a") }?
+        e2e.equal(file.name, "greeting.txt")?
+        let text = std.sys.Fs.read_text(file.path) ?? ""
+        e2e.equal(text, "hello from the server\n")?
+    } }
+
+    t.test("cookies") { page => try {
+        page.goto("/index.html")?
+        page.set_cookie("theme", "dark")?
+        page.expect_js("document.cookie", "theme=dark")?
+        let all = page.cookies()?
+        e2e.check(all.len() == 1 && all[0].name == "theme" && all[0].domain == "127.0.0.1", "the cookie is listed")?
+        page.clear_cookies("theme")?
+        page.expect_js("document.cookie", "")?
+    } }
+
+    t.test("save and load the state") { page => try {
+        page.goto("/index.html")?
+        page.set_cookie("session", "abc")?
+        run(mut page, "localStorage.setItem('cart', '[1]')")?
+        page.save_state("test-results/state.json")?
+        page.clear_cookies()?
+        run(mut page, "localStorage.clear()")?
+        page.load_state("test-results/state.json")?
+        page.reload()?
+        page.expect_js("document.cookie + localStorage.getItem('cart')", "session=abc[1]")?
+        refused(try { page.load_state("test-results/none.json")? }, "cannot read")?
+    } }
+
+    t.test("each test starts clean") { page => try {
+        page.goto("/index.html")?
+        page.expect_js("document.cookie + localStorage.length", "0")?
+        e2e.check(page.tab_count()? == 1, "there is one tab")?
+    } }
+
+    t.test("pdf and element pictures") { page => try {
+        page.set_content("<h1 style='width:120px;height:50px;margin:10px'>Print me</h1>")?
+        page.pdf("test-results/page.pdf")?
+        page.screenshot_of("h1", "test-results/h1.png")?
+        let pdf = std.sys.Fs.read("test-results/page.pdf") ?? []
+        e2e.check(pdf.len() > 500, "the PDF has content")?
+        let png = std.sys.Fs.read("test-results/h1.png") ?? []
+        e2e.check(png.len() > 24, "the picture has content")?
+    } }
+}

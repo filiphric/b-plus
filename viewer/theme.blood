@@ -36,8 +36,11 @@ priv fn medium(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
 priv fn semibold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
 priv fn bold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_BOLD) }
 priv fn mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
-/// Digits of one width, for times that change or stand in a column.
-priv fn digits(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_TABULAR_MONO) }
+/// Digits of one width, for times that change or stand in a column. The face for
+/// them is a code font on Windows, so `window` adds one that matches the text.
+priv fn digits(pt: f32) -> ui.Font {
+    ui.Font.sized(pt, if std.os.target() is .Windows { ui.FACE_USER } else { ui.FACE_TABULAR_MONO })
+}
 
 /// Text in one color.
 priv fn ink(mut v: ui.View<Msg>, hex: u32, font: ui.Font) -> ui.StyleId {

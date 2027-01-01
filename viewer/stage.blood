@@ -10,8 +10,9 @@ priv fn stage(mut v: ui.View<Msg>, s: State, w: f32, h: f32) {
     let scene = s.scene()
     let room_w = w - 24.0
     let below = 14.0 + CAPTION_H + if s.lists { 18.0 + LISTS_H } else { 16.0 }
-    let page_w = if s.run.width > 0 { s.run.width.to_f32() } else { 1280.0 }
-    let page_h = if s.run.height > 0 { s.run.height.to_f32() } else { 800.0 }
+    let size = page_size(s, scene)
+    let page_w = if size.0 > 0 { size.0.to_f32() } else { 1280.0 }
+    let page_h = if size.1 > 0 { size.1.to_f32() } else { 800.0 }
     let scale = fit_scale(page_w, page_h, room_w, h - TOP - below)
     v.col("stage", ui.Box { w: fixed(w), h: .Fill, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         address(mut v, s, scene, room_w)
@@ -33,6 +34,12 @@ priv fn stage(mut v: ui.View<Msg>, s: State, w: f32, h: f32) {
     }
 }
 
+/// The size of the page in this picture. A test can change it on the way.
+priv fn page_size(s: State, scene: Option<Scene>) -> (u64, u64) {
+    if scene is .Some(x) { if x.shot.width > 0 && x.shot.height > 0 { return (x.shot.width, x.shot.height) } }
+    (s.run.width, s.run.height)
+}
+
 /// Whether the test the window shows got to its first step.
 priv fn stepped(s: State) -> bool { if s.case() is .Some(ix) { s.run.cases[ix].commands > 0 } else { false } }
 
@@ -42,7 +49,8 @@ pub fn fit_scale(w: f32, h: f32, room_w: f32, room_h: f32) -> f32 { (room_w / w)
 priv fn address(mut v: ui.View<Msg>, s: State, scene: Option<Scene>, w: f32) {
     let words = ink(mut v, SOFT, sans(12.0))
     let quiet = ink(mut v, QUIET, digits(12.0))
-    let size = "${s.run.width} × ${s.run.height}"
+    let (wide, high) = page_size(s, scene)
+    let size = "$wide × $high"
     v.row("address", ui.Box { h: fixed(TOP), justify: .Center }) { mut v =>
         let .Some(x) = scene else { return }
         let url = if x.shot.url.starts_with("data:") { s.run.short_url(x.shot.url) } else { x.shot.url.replace("http://", "").replace("https://", "") }

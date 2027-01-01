@@ -7,7 +7,7 @@ const TURN_MS: i64 = 800
 
 priv fn shell(s: State, mut sh: ui.app.Shell<u8, Msg>) {
     sh.window_with(WINDOW, title(s), ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(1100.0, 600.0)) },
+        kind: .Standard { initial_size: ui.Size.new(1440.0, 900.0), min: .Some(ui.Size.new(1100.0, 600.0)) },
     })
     sh.on_close(.Quit)
     // Ages like "5 minutes ago" move on without any input.
@@ -20,13 +20,23 @@ priv fn shell(s: State, mut sh: ui.app.Shell<u8, Msg>) {
     }
 }
 
-/// Run the window until the user closes it.
-priv fn window(mut state: State, o: Options)
+/// Run the window until the user closes it. False when it never opened.
+priv fn window(mut state: State, o: Options) -> bool
     needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let r = ui.app.Runner.open<u8, Msg>()
     defer r.close()
+    if std.os.target() is .Windows { r.font(ui.FACE_USER, "Segoe UI") }
     let desk = Desk { runner: o.runner.clone(), runs: o.runs.clone() }
+    let opened = true
     while r.next(mut state, { s, mut sh => shell(s, mut sh) }, { _, s, mut v => draw(mut v, s) },
-        { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) }) { desk.turn(mut r, mut state) }
+        { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) }) {
+        // Without a display or a graphics driver, every turn would try again.
+        if r.has_open_error(WINDOW) {
+            opened = false
+            break
+        }
+        desk.turn(mut r, mut state)
+    }
     desk.close(state.dir)
+    opened
 }

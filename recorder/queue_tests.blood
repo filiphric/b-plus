@@ -1,0 +1,25 @@
+namespace recorder
+
+test "a suite goes to the first worker that asks for it" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.new()?
+        defer place.close_quiet()
+        let dir = place.path().clone()
+        assert queue_progress(dir).claimed == 0
+        assert claim_suite(dir, 1)
+        assert !claim_suite(dir, 1)
+        assert claim_suite(dir, 12)
+        assert queue_progress(dir).claimed == 2
+        assert queue_progress(dir).ready.is_empty()
+        join_queue(dir)
+        assert queue_progress(dir).ready == [std.sys.Process.pid().to_u64()]
+        assert queue_progress(dir).claimed == 2
+    }
+}
+
+test "without its directory nobody gets a suite" {
+    provide { std.sys.MemFs } {
+        assert !claim_suite("/gone", 1)
+        assert queue_progress("/gone").claimed == 0
+    }
+}

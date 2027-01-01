@@ -4,7 +4,7 @@ namespace bplus
 // rejects all 1xx framing. On that specific failure, retry the loopback upgrade
 // and omit only this one empty length. Keep WsClient's normal handshake checks.
 priv fn firefox_socket(url: str) -> http.WsConn
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let (fd, peer) = dial(url)?
     upgrade_firefox(move fd, move peer)?
@@ -30,7 +30,7 @@ priv fn dial(url: str) -> (std.os.Fd, http.WsClient)
 }
 
 priv fn upgrade_firefox(move fd: std.os.Fd, move peer: http.WsClient) -> http.WsConn
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let sock = http.Socket.from_fd(move fd) ?? fail Error { message: "socket setup failed" }
     let deadline = std.sys.Clock.now() + 5_000_000_000
@@ -48,7 +48,7 @@ priv fn upgrade_firefox(move fd: std.os.Fd, move peer: http.WsClient) -> http.Ws
 // The event loop waits on the raw socket, so register it before the WebSocket
 // takes ownership. Closing a descriptor also removes its registration.
 priv fn polled_socket(url: str, mut poller: std.sys.Poller, token: u64) -> http.WsConn
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Error } {
     let (fd, peer) = dial(url)?
     let watched = watch_fd(mut poller, move fd, token)?
@@ -78,7 +78,7 @@ priv fn watch_fd(mut poller: std.sys.Poller, move fd: std.os.Fd, token: u64) -> 
 }
 
 priv fn firefox_upgrade(mut sock: http.Socket, mut peer: http.WsClient, deadline: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let size = peer.tx_view().len()
     sock.write_all(peer.tx_view(), deadline) ?? fail Error { message: "upgrade write failed" }
     peer.consume_tx(size)

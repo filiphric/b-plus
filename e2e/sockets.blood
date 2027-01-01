@@ -1,0 +1,370 @@
+namespace e2e
+
+// Mocking WebSockets. WebDriver BiDi has no commands for them, so a script in
+// the page stands in for the ones a test asks for. Others stay as they are.
+
+/// What `route_websocket_with` does with the sockets it takes.
+pub struct SocketMock {
+    /// Sent to the page as soon as a socket opens.
+    pub greeting: Vec<str> = [],
+    /// (message, answer): answers to what the page sends. "*" in the message
+    /// stands for any text. The first one that fits counts.
+    pub replies: Vec<(str, str)> = [],
+    /// Connect to the real server too. What `replies` does not answer goes
+    /// there, and the page gets what the server sends.
+    pub server: bool = false,
+    /// Fail to connect, as if the server was down.
+    pub refuse: bool = false,
+}
+
+/// A message on a mocked WebSocket: text, or bytes when it is binary.
+pub struct SocketMessage { pub text: str = "", pub bytes: Vec<u8> = [], pub binary: bool = false }
+
+priv struct Socket { id: str, context: str, url: str }
+
+priv struct Frame { url: str, from: str, message: SocketMessage, taken: bool = false }
+
+/// What the mocked sockets of a test have said so far.
+struct Sockets {
+    scripts: Vec<str> = [],
+    open: Vec<Socket> = [],
+    frames: Vec<Frame> = [],
+    /// How many of the client's kept events are in here.
+    read: u64 = 0,
+}
+
+/// What the page reports.
+@derive(std.Json)
+priv struct Told { id: str, kind: str, url: str = "", from: str = "", text: str = "", binary: bool = false }
+
+priv const SOCKETS: str = "b-plus-websocket"
+
+/// (report, route) => takes the sockets whose URL fits `route.urls`.
+priv fn socket_atom() -> str {
+    r#"(report, route) => {
+  if (!globalThis.__bplusSockets) {
+    const Native = globalThis.WebSocket, proto = Native.prototype;
+    const routes = [], live = new Map(), mocks = new WeakMap();
+    // In order, and not before the code that made the socket is done. The
+    // page's own timers may be standing still.
+    const queue = [], {port1, port2} = new MessageChannel();
+    port1.onmessage = () => queue.shift()();
+    const soon = fn => { queue.push(fn); port2.postMessage(0); };
+    const encode = buffer => {
+      let out = '';
+      for (const byte of new Uint8Array(buffer)) out += String.fromCharCode(byte);
+      return btoa(out);
+    };
+    const decode = text => Uint8Array.from(atob(text), c => c.charCodeAt(0)).buffer;
+    const fits = (wanted, text) =>
+      new RegExp('^' + wanted.split('*').map(t => t.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&')).join('[^]*') + '$').test(text);
+    const tell = (s, kind, more) => s.report(JSON.stringify({id: s.id, kind, url: s.url, ...more}));
+    const opened = (s, protocol) => soon(() => {
+      if (s.state !== 0) return;
+      s.state = 1;
+      s.protocol = protocol;
+      // The greeting goes before the answer to anything sent on opening.
+      for (const text of s.route.greeting) deliver(s, text, false);
+      s.ws.dispatchEvent(new Event('open'));
+    });
+    const deliver = (s, text, binary) => soon(() => {
+      if (s.state !== 1) return;
+      const buffer = binary && decode(text);
+      const data = !binary ? text : s.binaryType === 'blob' ? new Blob([buffer]) : buffer;
+      s.ws.dispatchEvent(new MessageEvent('message', {data, origin: new URL(s.url).origin}));
+    });
+    // 1006 is a connection that broke.
+    const ended = (s, code, reason, clean) => soon(() => {
+      if (s.state === 3) return;
+      s.state = 3;
+      live.delete(s.id);
+      tell(s, 'closed');
+      if (code === 1006) s.ws.dispatchEvent(new Event('error'));
+      s.ws.dispatchEvent(new CloseEvent('close', {code, reason, wasClean: clean}));
+    });
+    const connect = (s, protocols) => {
+      const server = s.server = protocols === undefined ? new Native(s.url) : new Native(s.url, protocols);
+      server.binaryType = 'arraybuffer';
+      server.addEventListener('open', () => opened(s, server.protocol));
+      server.addEventListener('message', ({data}) => {
+        const binary = typeof data !== 'string', text = binary ? encode(data) : data;
+        tell(s, 'message', {from: 'server', text, binary});
+        deliver(s, text, binary);
+      });
+      server.addEventListener('close', e => ended(s, e.code, e.reason, e.wasClean));
+    };
+    const sent = (s, data, raw) => {
+      const binary = typeof data !== 'string', text = binary ? encode(data) : data;
+      tell(s, 'message', {from: 'page', text, binary});
+      const answer = !binary && s.route.replies.find(([wanted]) => fits(wanted, text));
+      if (answer) deliver(s, answer[1], false); else if (s.server?.readyState === 1) s.server.send(raw);
+    };
+    const send = (s, data) => {
+      if (s.state === 0) throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
+      if (s.state !== 1) return;
+      const blob = data instanceof Blob;
+      if (data instanceof ArrayBuffer) data = data.slice(0);
+      else if (ArrayBuffer.isView(data)) data = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+      else if (!blob) data = String(data);
+      if (!blob && !s.reading) return sent(s, data, data);
+      // A blob takes time to read, and later messages wait for it.
+      s.reading++;
+      s.order = s.order.then(async () => {
+        const read = blob ? await data.arrayBuffer() : data;
+        s.reading--;
+        sent(s, read, read);
+      });
+    };
+    const close = (s, code, reason = '') => {
+      if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999))
+        throw new DOMException("Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. " + code + ' is neither.', 'InvalidAccessError');
+      if (s.state > 1) return;
+      const connecting = s.state === 0;
+      s.state = 2;
+      if (s.server) return code === undefined ? s.server.close() : s.server.close(code, reason);
+      if (connecting) ended(s, 1006, '', false); else ended(s, code ?? 1005, String(reason), true);
+    };
+    // Real sockets go on to what was there before.
+    const field = (name, get, set) => {
+      const was = Object.getOwnPropertyDescriptor(proto, name);
+      const now = {...was, get() { const s = mocks.get(this); return s ? get(s) : was.get.call(this); }};
+      if (set) now.set = function (value) { const s = mocks.get(this); if (s) set(s, value); else was.set.call(this, value); };
+      Object.defineProperty(proto, name, now);
+    };
+    field('url', s => s.url);
+    field('readyState', s => s.state);
+    field('protocol', s => s.protocol);
+    field('extensions', s => s.server?.extensions ?? '');
+    field('bufferedAmount', s => s.server?.bufferedAmount ?? 0);
+    field('binaryType', s => s.binaryType, (s, value) => { if (value === 'blob' || value === 'arraybuffer') s.binaryType = value; });
+    for (const type of ['open', 'message', 'error', 'close']) {
+      const call = function (e) { mocks.get(this).on[type].call(this, e); };
+      field('on' + type, s => s.on[type] ?? null, (s, fn) => {
+        const set = typeof fn === 'function';
+        if (set && !s.on[type]) s.ws.addEventListener(type, call);
+        if (!set) s.ws.removeEventListener(type, call);
+        s.on[type] = set ? fn : null;
+      });
+    }
+    for (const [name, fn] of [['send', send], ['close', close]]) {
+      const was = proto[name];
+      proto[name] = function (...args) { const s = mocks.get(this); return s ? fn(s, ...args) : was.apply(this, args); };
+    }
+    globalThis.WebSocket = proto.constructor = new Proxy(Native, {
+      construct(target, args, made) {
+        let url;
+        try { url = new URL(args[0], document.baseURI); } catch { return Reflect.construct(target, args, made); }
+        if (/^http/.test(url.protocol)) url.protocol = url.protocol.replace('http', 'ws');
+        const route = routes.find(r => r.urls.some(u => new RegExp(u).test(url.href)));
+        if (!route) return Reflect.construct(target, args, made);
+        const ws = Reflect.construct(EventTarget, [], made);
+        const s = {id: Math.random().toString(36).slice(2), ws, route, report: route.report, url: url.href, state: 0,
+          protocol: '', binaryType: 'blob', on: {}, reading: 0, order: Promise.resolve()};
+        mocks.set(ws, s);
+        live.set(s.id, s);
+        tell(s, 'opened');
+        if (route.refuse) ended(s, 1006, '', false);
+        else if (route.server) connect(s, args[1]);
+        else opened(s, [].concat(args[1] ?? [])[0] ?? '');
+        return ws;
+      },
+    });
+    const act = (id, kind, text, code) => {
+      const s = live.get(id);
+      if (!s) return 'gone';
+      if (kind !== 'close') { deliver(s, text, kind === 'binary'); return 'done'; }
+      s.server?.close();
+      ended(s, code, text, code !== 1006);
+      return 'done';
+    };
+    Object.defineProperty(globalThis, '__bplusSockets', {value: {routes, act}});
+  }
+  __bplusSockets.routes.unshift({...route, report});
+}"#
+}
+
+/// Stand in for the server of the WebSockets whose URL matches this glob, for
+/// example "**/chat". They open at once, and nothing reaches the network:
+///
+///     page.route_websocket("**/chat")?
+///     page.goto("/")?
+///     page.click("text=Send")?
+///     e2e.equal(page.websocket_message("**/chat")?.text, "hello")?
+///     page.send_websocket("**/chat", "welcome")?
+///
+/// This is for sockets that open later, so call it before `goto`. Sockets of
+/// web workers stay real.
+pub fn Page.route_websocket(mut p: Page, pattern: str) needs { Test } fails { bplus.Error } {
+    p.route_websocket_with(pattern, SocketMock {})?
+}
+
+/// `route_websocket` with standing answers, with the real server behind it, or
+/// with no server at all.
+pub fn Page.route_websocket_with(mut p: Page, pattern: str, mock: SocketMock) needs { Test } fails { bplus.Error } {
+    if p.sockets.scripts.is_empty() {
+        p.sockets.read = p.bidi.kept_count()
+        p.subscriptions.push(p.bidi.keep_events(["script.message"], p.user)?)
+    }
+    let replies: Vec<str> = []
+    for r in mock.replies { replies.push("[${std.json.encode(r.0)},${std.json.encode(r.1)}]") }
+    let route = "{\"urls\":${std.json.encode(bplus.glob_regexes(pattern))},\"greeting\":${std.json.encode(mock.greeting)},\"replies\":[${std.text.join(replies, ",")}],\"server\":${mock.server},\"refuse\":${mock.refuse}}"
+    let code = "report => (${socket_atom()})(report, $route)"
+    let channel = "[{\"type\":\"channel\",\"value\":{\"channel\":\"$SOCKETS\"}}]"
+    let raw = p.bidi.command("script.addPreloadScript",
+        "{\"functionDeclaration\":${std.json.encode(code)},\"arguments\":$channel,\"userContexts\":[${std.json.encode(p.user)}]}")?
+    p.sockets.scripts.push(result_field(raw, "script")?)
+    // The document that is open now can still make new ones.
+    let _ = p.bidi.call_function(code, channel, "")?
+}
+
+priv fn told(raw: str) -> Option<(str, Told)> {
+    try {
+        let root = std.json.Cursor.new(raw)
+        if root.field("method")?.as_str()? != "script.message" { return .None }
+        let params = root.field("params")?
+        if params.field("channel")?.as_str()? != SOCKETS { return .None }
+        let context = params.field("source")?.field("context")?.as_str()?
+        .Some((context, std.json.decode<Told>(params.field("data")?.field("value")?.as_str()?)?))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Take in what the page has reported.
+priv fn Page.read_sockets(mut p: Page) needs { Test } fails { bplus.Error } {
+    let _ = p.bidi.pump(1)?
+    for raw in p.bidi.kept_since(p.sockets.read) {
+        p.sockets.read += 1
+        let .Some((context, t)) = told(raw) else { continue }
+        match t.kind {
+            "opened" => p.sockets.open.push(Socket { id: t.id.clone(), context, url: t.url.clone() }),
+            "closed" => p.sockets.forget(t.id),
+            _ => {
+                let bytes = if t.binary { std.enc.base64_decode_vec(std.bytes.of_str(t.text), .Standard) ?? [] } else { [] }
+                p.sockets.frames.push(Frame {
+                    url: t.url.clone(), from: t.from.clone(),
+                    message: SocketMessage { text: if t.binary { "" } else { t.text.clone() }, bytes, binary: t.binary },
+                })
+            },
+        }
+    }
+}
+
+priv fn Sockets.forget(mut s: Sockets, id: str) {
+    s.open = [one.clone() for one in s.open if one.id != id]
+}
+
+priv fn Page.need_sockets(p: Page, name: str) fails { bplus.Error } {
+    if p.sockets.scripts.is_empty() { fail bplus.Error { message: "$name: call route_websocket before the page opens its WebSocket" } }
+}
+
+/// The next message the page sent on a matching WebSocket, oldest first. Waits
+/// for it. `from_server` is for what the real server sent, with
+/// `SocketMock { server: true }`.
+pub fn Page.websocket_message(mut p: Page, pattern: str, from_server: bool = false) -> SocketMessage
+    needs { Test } fails { bplus.Error } {
+    p.need_sockets("websocket_message")?
+    let wanted = if from_server { "server" } else { "page" }
+    let until = std.sys.Clock.now() + p.left()? * 1_000_000
+    loop {
+        p.read_sockets()?
+        for i in 0..p.sockets.frames.len() {
+            if p.sockets.frames[i].taken || p.sockets.frames[i].from != wanted || !bplus.glob_matches(pattern, p.sockets.frames[i].url) { continue }
+            p.sockets.frames[i].taken = true
+            return p.sockets.frames[i].message.clone()
+        }
+        if std.sys.Clock.now() >= until {
+            fail bplus.Error { message: "websocket_message: timeout: the $wanted sent nothing more on $pattern" }
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Wait until the page has sent this text on a matching WebSocket, among
+/// anything else. "*" stands for any text.
+pub fn Page.expect_websocket_sent(mut p: Page, pattern: str, text: str) needs { Test } fails { bplus.Error } {
+    p.need_sockets("expect_websocket_sent")?
+    let until = std.sys.Clock.now() + p.left()? * 1_000_000
+    loop {
+        p.read_sockets()?
+        let last = "nothing"
+        for f in p.sockets.frames {
+            if f.from != "page" || f.message.binary || !bplus.glob_matches(pattern, f.url) { continue }
+            if text_fits(text, f.message.text) { return }
+            last = f.message.text.clone()
+        }
+        if std.sys.Clock.now() >= until {
+            fail bplus.Error { message: "expect_websocket_sent $pattern: timeout: message expected '$text', got '$last'" }
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Whether `text` is `wanted`, where "*" stands for any text.
+fn text_fits(wanted: str, text: str) -> bool {
+    let parts = wanted.split("*")
+    if parts.len() == 1 { return wanted == text }
+    let last = parts.len() - 1
+    if !text.starts_with(parts[0]) || text.len() < parts[0].len() + parts[last].len() || !text.ends_with(parts[last]) { return false }
+    let at = parts[0].len()
+    let end = text.len() - parts[last].len()
+    for i in 1..last {
+        let found = try { text.find_from(parts[i], at)? } catch { std.NotFound {} => return false }
+        at = found + parts[i].len()
+        if at > end { return false }
+    }
+    true
+}
+
+/// Do something to every open WebSocket that matches. Waits for the first.
+priv fn Page.tell_sockets(mut p: Page, name: str, shown_as: str, pattern: str, kind: str, text: str, code: u64 = 0)
+    needs { Test } fails { bplus.Error } {
+    p.need_sockets(name)?
+    let until = std.sys.Clock.now() + p.left()? * 1_000_000
+    let arguments = "[{\"type\":\"string\",\"value\":\"$kind\"},{\"type\":\"string\",\"value\":${std.json.encode(text)}},{\"type\":\"number\",\"value\":$code}]"
+    loop {
+        p.read_sockets()?
+        let reached = false
+        let gone: Vec<str> = []
+        let open = p.sockets.open.clone()
+        for s in open {
+            if !bplus.glob_matches(pattern, s.url) { continue }
+            let answer = ""
+            p.act(step(name, "**${shown(pattern)}** ${shown(shown_as)}")) { mut c => try {
+                let page = c.context()?
+                c.select(s.context)
+                let outcome = try {
+                    bplus.string_value(c.call_function("(...args) => __bplusSockets.act(${std.json.encode(s.id)}, ...args)", arguments, "")?)?
+                }
+                c.select(page)
+                answer = match move outcome {
+                    .Ok(said) => said,
+                    .Err(failed) => {
+                        if failed.message.contains("prompt") { fail bplus.Error { message: failed.message.clone() } }
+                        // Its page or its frame is not there any more.
+                        "gone"
+                    },
+                }
+            } }?
+            if answer == "done" { reached = true } else { gone.push(s.id.clone()) }
+        }
+        for id in gone { p.sockets.forget(id) }
+        if reached { return }
+        if std.sys.Clock.now() >= until { fail bplus.Error { message: "$name: timeout: no open WebSocket matches $pattern" } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Send text to the page on its matching WebSockets, as their server.
+pub fn Page.send_websocket(mut p: Page, pattern: str, text: str) needs { Test } fails { bplus.Error } {
+    p.tell_sockets("send_websocket", text, pattern, "text", text)?
+}
+
+/// Send a binary message to the page on its matching WebSockets.
+pub fn Page.send_websocket_bytes(mut p: Page, pattern: str, bytes: Vec<u8>) needs { Test } fails { bplus.Error } {
+    p.tell_sockets("send_websocket_bytes", "${bytes.len()} bytes", pattern, "binary", std.enc.base64_str(bytes, .Standard))?
+}
+
+/// Close the page's matching WebSockets, as their server. Code 1006 breaks the
+/// connection instead, which the page also gets an error for.
+pub fn Page.close_websocket(mut p: Page, pattern: str, code: u64 = 1000, reason: str = "") needs { Test } fails { bplus.Error } {
+    p.tell_sockets("close_websocket", "$code", pattern, "close", reason, code)?
+}

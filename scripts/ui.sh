@@ -79,10 +79,19 @@ done
 # Never let the tests reset an unrelated local server.
 listens $port -a -p "$app_pid" && listens $((port + 1)) -a -p "$app_pid" || { echo 'The workshop app did not start' >&2; exit 1; }
 
-jq -n --arg browser "$browser" '{capabilities: {alwaysMatch: {browserName: "chrome", webSocketUrl: true, "goog:chromeOptions": {
+# What b-plus passes to Chrome on Linux: containers have a small /dev/shm, and its
+# sandbox refuses root.
+extra=()
+if [[ $(uname -s) == Linux ]]; then
+  extra+=(--disable-dev-shm-usage)
+  if [[ $(id -u) == 0 ]]; then extra+=(--no-sandbox); fi
+fi
+jq -n --arg browser "$browser" --arg extra "${extra[*]-}" '{capabilities: {alwaysMatch: {browserName: "chrome", webSocketUrl: true, "goog:chromeOptions": {
   binary: $browser,
   prefs: {credentials_enable_service: false, "profile.password_manager_enabled": false},
-  args: ["--headless", "--window-size=1280,900", "--force-device-scale-factor=2", "--disable-background-networking", "--no-first-run"]}}}}' >"$work/caps.json"
+  args: (["--headless", "--window-size=1280,900", "--force-device-scale-factor=2", "--disable-background-networking", "--no-first-run"] + ($extra | split(" ")))}}}}' >"$work/caps.json"
+# GNOME draws no title bar on a Wayland window, so there it opens through X11.
+case ${XDG_CURRENT_DESKTOP:-} in *GNOME*) if [[ -n ${DISPLAY:-} ]]; then unset WAYLAND_DISPLAY; fi ;; esac
 # In the background, so that a signal reaches this script right away.
 "$bin/b-plus-ui" --runs "$runs" "$@" -- "$bin/demo" --driver "$remote" --app "$base/" --caps "$work/caps.json" &
 ui_pid=$!

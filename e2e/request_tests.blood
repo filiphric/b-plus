@@ -1,0 +1,36 @@
+namespace e2e
+
+test "Set-Cookie becomes a cookie" {
+    let .Some((c, gone)) = read_set_cookie("sid=a=b; Path=/app; HttpOnly; Secure; SameSite=none", "shop.test") else { assert false; return }
+    assert c.name == "sid" && c.value == "a=b" && c.domain == "shop.test" && c.path == "/app"
+    assert c.http_only && c.secure && c.same_site == "None" && !gone
+    let .Some((wide, _)) = read_set_cookie("a=1; Domain=shop.test", "www.shop.test") else { assert false; return }
+    assert wide.domain == ".shop.test"
+    let .Some((_, deleted)) = read_set_cookie("a=; Max-Age=0", "shop.test") else { assert false; return }
+    assert deleted
+    assert read_set_cookie("nonsense", "shop.test") is .None
+}
+
+test "redirects resolve like links" {
+    assert follow("http://a.test/x/y?q=1", "/z") == "http://a.test/z"
+    assert follow("http://a.test/x/y?q=1", "z") == "http://a.test/x/z"
+    assert follow("http://a.test", "z") == "http://a.test/z"
+    assert follow("https://a.test/x", "//b.test/z") == "https://b.test/z"
+    assert follow("http://a.test/x", "https://b.test/") == "https://b.test/"
+}
+
+test "host and path of a URL" {
+    assert host_and_path("http://Shop.test:8080/a/b?c=/d") == ("shop.test", "/a/b")
+    assert host_and_path("http://shop.test") == ("shop.test", "/")
+}
+
+test "cookies go where they belong" {
+    let c = bplus.Cookie { name: "a", value: "1", domain: "shop.test", path: "/app" }
+    assert cookie_fits(c, "shop.test", "/app/cart", false)
+    assert !cookie_fits(c, "shop.test", "/apple", false)
+    assert !cookie_fits(c, "www.shop.test", "/app", false)
+    c.domain = ".shop.test"
+    assert cookie_fits(c, "www.shop.test", "/app", false)
+    c.secure = true
+    assert !cookie_fits(c, "shop.test", "/app", false) && cookie_fits(c, "shop.test", "/app", true)
+}

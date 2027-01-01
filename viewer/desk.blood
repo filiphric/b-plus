@@ -15,6 +15,8 @@ pub struct Desk {
     hovered: u64 = 0,
     /// A command was chosen last turn, and is laid out now.
     settle: bool = false,
+    /// The size the window was drawn for.
+    size: ui.Size = ui.Size { w: 0.0, h: 0.0 },
 }
 
 pub fn Desk.turn(mut d: Desk, mut r: ui.app.Runner<u8, Msg>, mut s: State)
@@ -30,6 +32,12 @@ pub fn Desk.turn(mut d: Desk, mut r: ui.app.Runner<u8, Msg>, mut s: State)
     if s.scene() is .Some(x) {
         let path = std.path.join(s.dir, x.shot.file)
         r.with_window(WINDOW) { mut w => if s.gallery.show(mut w, path) { dirty = true } }
+    }
+    // A new size only stretches what was drawn before, so draw again.
+    let size = window_size(mut r)
+    if size != d.size {
+        d.size = size
+        dirty = true
     }
     let settled = std.mem.replace(mut d.settle, std.mem.replace(mut s.reveal, false))
     if (settled || s.live is .Running) && keep_in_sight(mut r, s, settled) { dirty = true }
@@ -120,6 +128,15 @@ priv fn prune(runs: str) needs { std.sys.Fs } {
     }
     ours.sort_by { a, b => b.cmp(a) }
     for i in 0..ours.len() { if i + 1 >= KEEP { std.sys.Fs.remove_tree(std.path.join(runs, "${ours[i]}")) ?? {} } }
+}
+
+priv fn window_size(mut r: ui.app.Runner<u8, Msg>) -> ui.Size {
+    let none = ui.Size { w: 0.0, h: 0.0 }
+    let .Some(ix) = r.find_slot(WINDOW) else { return none }
+    let .Some(slot) = r.take_slot(ix) else { return none }
+    let size = slot.session.scene.vp()
+    r.restore_slot(ix, move slot)
+    size
 }
 
 /// Scroll the lists to what is running, or to what was chosen without pointing

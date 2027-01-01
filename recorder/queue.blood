@@ -1,0 +1,40 @@
+namespace recorder
+
+// How the workers of one `b-plus test` share its suites: a directory they all
+// write to. Making suite-N there claims suite N, and succeeds for one of them.
+
+priv const READY: str = "ready-"
+priv const CLAIMED: str = "suite-"
+
+/// What the workers have said so far.
+pub struct Progress {
+    /// Process IDs of the workers whose browser came up.
+    pub ready: Vec<u64> = [],
+    /// Suites that were started.
+    pub claimed: u64 = 0,
+}
+
+/// Say that this worker's browser is up.
+pub fn join_queue(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.create_dir_mode(std.path.join(dir, "$READY${std.sys.Process.pid()}"), 0o700) ?? ()
+}
+
+/// Whether the caller is the first to ask for this suite, and so runs it.
+pub fn claim_suite(dir: str, suite: u64) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.create_dir_mode(std.path.join(dir, "$CLAIMED$suite"), 0o700)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn queue_progress(dir: str) -> Progress needs { std.sys.Fs } {
+    let out = Progress {}
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if entry.name.starts_with(CLAIMED) { out.claimed += 1 }
+        if entry.name.starts_with(READY) {
+            let pid: str = entry.name[READY.len()..entry.name.len()]
+            out.ready.push(std.text.parse_u64(pid) ?? continue)
+        }
+    }
+    out
+}
