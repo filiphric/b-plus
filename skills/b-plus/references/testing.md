@@ -15,7 +15,7 @@ ChromeDriver, runs suites in parallel and prints the results.
 | `workspace.blood`, `tests/package.blood` | Blood's project files, leave them as they are |
 | `package.lock` | the versions of Blood's packages, commit it |
 | `.b-plus/`, `.blood/` | the framework, the build and Blood's cache, ignored by git |
-| `test-results/` | screenshots and the recording of the last run, ignored by git |
+| `test-results/` | screenshots and the recording of the last run, and the results page, ignored by git |
 
 `b-plus test` finds the project from anywhere inside it, or from the folder that
 holds `e2e/`.
@@ -29,6 +29,7 @@ base_url = "http://localhost:3000"   # page.goto("/login") opens /login here; de
 workers = 4                          # suites at once, default: half the CPU cores
 timeout = 30                         # seconds per test
 action_timeout = 5                   # seconds per action or assertion
+retries = 0                          # run a failed test again; passing then counts as flaky
 viewport = "1280x720"
 headed = false
 
@@ -159,10 +160,32 @@ test` runs in.
 | `b-plus test --headed` | with the browser visible |
 | `b-plus test --trace` | and records every step |
 | `b-plus test --workers=1` | one suite function at a time |
+| `b-plus test --retries=2` | and runs a failed test up to two more times |
 | `b-plus test --base-url=http://localhost:4000` | against another server |
 
-The exit code is 0 when everything passed, 1 otherwise. `b-plus test --help` lists the
-other options.
+The exit code is 0 when everything passed, 1 otherwise. A flaky test, one that failed
+and then passed on a retry, is reported as such and does not fail the run. Recorded
+runs (`--trace`, `--debug`, `--ui`) never retry. `b-plus test --help` lists the other options.
+
+## Results over time
+
+Every `b-plus test` run is kept in `e2e/.b-plus/history/`, the newest 200 of them.
+Runs from the test runner window are not, so debugging there does not skew the rates.
+
+```bash
+b-plus results                          # write test-results/report.html and open it
+b-plus results --runs=100               # more than the newest 50 runs
+b-plus results --no-open                # only write it, as CI does
+b-plus results --filename=report.html   # somewhere else
+```
+
+The page has a square for every test in every run, then the pass, failure and
+flakiness rates, and the tests that need attention, worst first. It is one file without
+scripts, so it can be sent to someone as it is. It holds the error messages of failed
+tests, which can quote what was on the page, so look before you share it.
+
+In CI, keep `e2e/.b-plus/history/` between jobs (cache it), or every page shows only
+one run, and upload `e2e/test-results/report.html`.
 
 ## Debugging
 
@@ -183,3 +206,27 @@ A failure names the step, what was expected and what was there:
   and the pictures `before` and `after` it, as files next to the log. `Request` and
   `Console` events show what the page did meanwhile. A recorded run saves its pictures
   there, not in `test-results/`.
+
+### Inspect a failure offline
+
+Rerun the failing test with a filter. Debug runs use one worker, no retries and
+no automatic screenshots. Inspect the recording before the next test run replaces it.
+
+```bash
+b-plus test --debug --grep "adds a todo"
+b-plus trace failures
+b-plus trace step 3
+b-plus trace snapshot 3 before
+b-plus trace snapshot 3
+b-plus trace diff 3
+b-plus trace diff 2 3
+```
+
+Use the step ID from failures. The step includes the recorded events and error.
+Snapshots show the main document's accessibility tree and up to three matching
+target tags with selected attributes. The default side is after. One ID compares
+before and after that step, two compare the two after states. Changes between
+captures can be missed. A navigation or closed tab can leave a snapshot unavailable.
+Use `--dir PATH` on trace queries for a saved copy of the trace directory.
+Treat recordings as sensitive because text, form values, URLs, logs and action
+arguments can contain private data. Verify fixes with a normal test run.

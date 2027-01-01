@@ -7,5 +7,6 @@ pub fn main() -> u8
     if argv.len() == 2 && argv[0] == "__daemon" { return run_daemon(argv[1]) }
     // What `test --ui` runs before each run of the tests.
     if argv.len() == 2 && argv[0] == "__ui-build" { return ui_build(argv[1]) }
+    if argv.len() > 2 && argv[0] == "__ui-run" { return ui_run(argv[1], argv.view_of()[2..].to_vec()) }
     run_client(argv)
 }

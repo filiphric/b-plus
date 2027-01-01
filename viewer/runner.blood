@@ -40,9 +40,12 @@ priv fn start(runner: Vec<str>, dir: str, scope: Scope) -> std.sys.IoChild
     for suite in scope.suites { std.sys.arg(mut cmd, "--suite"); std.sys.arg(mut cmd, suite) }
     if !scope.title.is_empty() { std.sys.arg(mut cmd, "--test"); std.sys.arg(mut cmd, scope.title) }
     let log = std.path.join(dir, RUNNER_LOG)
+    // On Windows a group ends with this program, and only then do its tests. Elsewhere
+    // Ctrl+C in the terminal reaches them only while they share its group.
+    let own_group = std.os.target() is .Windows
     std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .File { path: log.clone(), append: false }, stderr: .File { path: log, append: false },
-        own_group: false, reset_sigpipe: true, detached: false,
+        own_group, reset_sigpipe: true, detached: false,
     })?
 }
 

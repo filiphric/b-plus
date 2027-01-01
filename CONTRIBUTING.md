@@ -3,20 +3,20 @@
 | Directory | Holds |
 |---|---|
 | `bplus/` | the WebDriver BiDi client and locators |
-| `cli/` | the `b-plus` program: browser commands, test runner, installer |
+| `cli/` | the `b-plus` program: browser commands, test runner, results page, installer |
 | `e2e/` | the test API, `e2e.Suite` and `e2e.Page` |
 | `trace/`, `recorder/` | the recording format, and recording a run |
 | `viewer/` | the test runner window, `b-plus-ui` |
 | `skills/` | the agent skill, shipped with every install |
 | `demo/` | tests of a workshop app, for working on the window |
-| `scripts/`, `install.sh` | packaging and installation |
+| `scripts/`, `install.sh`, `install.ps1` | packaging and installation |
 
 `cli/skill_tests.blood` fails when a command or a `page` method is missing from the
 skill, or when the skill shows a command that does not parse.
 
 ```bash
-npm run build          # CLI and, on macOS, the runner window
-npm run build:ui       # just the macOS window
+npm run build          # CLI and the runner window
+npm run build:ui       # just the window
 npm test
 npm run lint
 npm run install:local  # install this checkout via install.sh
@@ -25,9 +25,18 @@ npm run package        # assemble dist/npm from the archives in dist/
 ```
 
 The root package is private. Build commands use $BLOOD or an installed
-compiler and fetch Blood 0.0.22 if missing. To test the distributable,
+compiler and fetch Blood 0.0.25 if missing. To test the distributable,
 run `npm pack ./dist/npm` after packaging and install the tarball in a
 separate project.
+
+On Linux, the window needs Clang 19 or newer, some headers and wgpu-native.
+`sh scripts/linux-ui.sh` says what is missing, and `sudo sh scripts/linux-ui.sh install`
+puts wgpu-native in `/usr/local`. A machine without a display can show it with `xvfb-run`.
+
+On Windows, run the same scripts from Git Bash, such as `sh scripts/dev.sh build`, with
+Blood 0.0.25, LLVM and the Visual Studio Build Tools installed. The
+[README](README.md#standalone-installation) has the commands. Blood does not fetch the
+release a workspace asks for there.
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the archives,
 makes a GitHub release and, when the repository has an `NPM_TOKEN` secret, publishes

@@ -5,9 +5,13 @@ namespace e2e
 pub struct Outcome {
     pub suite: str,
     pub title: str,
-    /// "passed", "failed" or "skipped".
+    /// "passed", "failed", "skipped", or "flaky": failed, then passed on a retry.
     pub status: str,
+    /// How long the last run of it took.
     pub ms: u64 = 0,
+    /// Times it was run again after failing.
+    pub retries: u64 = 0,
+    /// Why it failed. A flaky test keeps what failed before it passed.
     pub error: str = "",
     /// A picture taken when the test failed, or "".
     pub screenshot: str = "",
@@ -30,13 +34,19 @@ priv fn paint(text: str, code: str, color: bool) -> str {
 /// The lines a finished test prints.
 priv fn outcome_lines(o: Outcome, color: bool) -> str {
     let name = "${o.suite} › ${o.title}"
+    let time = duration(o.ms)
+    let how = if o.retries == 0 { time }
+        else if o.status == "flaky" { "$time, flaky: passed on retry ${o.retries}" }
+        else { "$time, failed ${o.retries + 1} times" }
     let out = match o.status {
-        "passed" => "  ${paint("✓", "32", color)}  $name ${paint("(${duration(o.ms)})", "2", color)}\n",
+        "passed" => "  ${paint("✓", "32", color)}  $name ${paint("($how)", "2", color)}\n",
+        "flaky" => "  ${paint("↻", "33", color)}  $name ${paint("($how)", "2", color)}\n",
         "skipped" => "  ${paint("-", "33", color)}  $name ${paint("(skipped)", "2", color)}\n",
-        _ => "  ${paint("✘", "31", color)}  $name ${paint("(${duration(o.ms)})", "2", color)}\n",
+        _ => "  ${paint("✘", "31", color)}  $name ${paint("($how)", "2", color)}\n",
     }
     if !o.error.is_empty() {
-        for line in o.error.lines() { out.push("     ${paint(line, "31", color)}\n") }
+        let tone = if o.status == "flaky" { "33" } else { "31" }
+        for line in o.error.lines() { out.push("     ${paint(line, tone, color)}\n") }
     }
     if !o.screenshot.is_empty() { out.push("     screenshot: ${o.screenshot}\n") }
     out

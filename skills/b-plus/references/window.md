@@ -1,6 +1,6 @@
 # The test runner window
 
-A native window (`b-plus-ui`, macOS only) that runs tests and goes back to any step of
+A native window (`b-plus-ui`) that runs tests and goes back to any step of
 a run. It opens on the person's screen, and the command returns only when the window is
 closed, so run it when they ask for it.
 
@@ -10,7 +10,9 @@ b-plus show-trace                     # the recording of the last `test --trace`
 b-plus show-trace path/to/trace       # any recording
 ```
 
-`b-plus doctor` shows whether the window is installed (`test UI`).
+`b-plus doctor` shows whether the window is installed (`test UI`). On Linux it needs a
+display and a Vulkan driver (Debian and Ubuntu: `apt-get install mesa-vulkan-drivers`).
+Without them, `b-plus test --trace` still records a run to read as files.
 
 ## What the person sees
 

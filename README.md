@@ -18,14 +18,15 @@ npx bp init
 npx bp test
 ```
 
-On Apple Silicon Macs, the same package includes the native test runner.
-Open it with **`npx bp test --ui`**. On Linux, use the terminal runner.
+The same package includes the native test runner window, for Apple silicon
+Macs and Linux. Open it with **`npx bp test --ui`**. For Windows, see
+[Standalone installation](#standalone-installation).
 
-The npm launcher installs Blood 0.0.22 if missing when you first run
+The npm launcher installs Blood 0.0.25 if missing when you first run
 `init` or `test`. The first test run downloads Chrome and ChromeDriver.
 You'll need git and clang. Run `npx bp doctor` to check your setup.
 
-### Try the demo on macOS
+### Try the demo on macOS or Linux
 
 ```bash
 npx bplus-cli demo
@@ -40,6 +41,23 @@ and installs its dependencies in your user cache. Subsequent runs reuse them.
 ```bash
 curl -fsSL https://raw.githubusercontent.com/filiphric/b-plus/main/install.sh | sh
 ```
+
+On Windows (x64, experimental), from PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/filiphric/b-plus/main/install.ps1 | iex
+```
+
+Tests on Windows need LLVM, git, and the MSVC tools and Windows SDK from the Visual
+Studio Build Tools (about 5 GB). The installer says what is missing. To add them:
+
+```powershell
+winget install LLVM.LLVM Git.Git
+winget install --exact --id Microsoft.VisualStudio.2022.BuildTools --source winget --override "--wait --passive --norestart --nocache --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.26100"
+```
+
+`test`, `test --ui` and `show-trace` work there. Browser sessions (`b-plus open` and the
+commands that act on its page) need macOS or Linux.
 
 <img src="assets/install.png" width="616" alt="B+ CLI installer showing the next commands to run">
 
@@ -108,6 +126,14 @@ pub fn todos(mut t: e2e.Suite) needs { e2e.Test } {
 
 [Writing and running tests →](skills/b-plus/references/testing.md)
 
+### Debug a test from the terminal
+
+Run `b-plus test --debug` to record text snapshots and events without automatic
+screenshots. Use `b-plus trace failures` to find a step ID, then inspect it with
+`b-plus trace step 3`, `b-plus trace snapshot 3` or `b-plus trace diff 3`.
+[See the debugging guide](skills/b-plus/references/testing.md#inspect-a-failure-offline)
+for capture limits and how to save a recording.
+
 ### See what happened
 
 ```bash
@@ -116,7 +142,8 @@ b-plus test --ui
 
 Run tests from a native window and go back to any step: the page before and after it,
 the element it used, network requests and console messages. After a failure, the
-window is already at the step that broke. macOS only.
+window is already at the step that broke. On Linux it needs a Vulkan driver, such as
+`mesa-vulkan-drivers`.
 
 ![A failed test: the step that broke is open and shows the expected and the actual text](assets/window-failure.png)
 
@@ -124,6 +151,19 @@ Recordings include everything your tests type, passwords too, so look before you
 one.
 
 [The test runner window →](skills/b-plus/references/window.md)
+
+### Follow your tests over time
+
+```bash
+b-plus test --retries=1   # a test that passes on the retry counts as flaky
+b-plus results
+```
+
+Every run is kept, and `results` opens them as one page: a square for each test in
+each run, then the pass, failure and flakiness rates and the tests that need attention.
+It works on macOS and Linux and is a single file, so CI can keep it as an artifact.
+
+[Results over time →](skills/b-plus/references/testing.md#results-over-time)
 
 ### B+ CLI
 
@@ -167,7 +207,7 @@ the code. b-plus was created in [T3 Code](https://t3.codes).
 ## License
 
 [MIT](LICENSE). The accessibility scripts in `bplus/aria.blood` and
-`cli/snapshot.blood` are partly adapted from
+`recorder/snapshot.blood` are partly adapted from
 [Playwright](https://github.com/microsoft/playwright), and those parts stay under
 [Apache 2.0](third_party/playwright/LICENSE) with its
 [notice](third_party/playwright/NOTICE).

@@ -17,6 +17,36 @@ priv fn first_line(program: str, args: Vec<str>) -> Result<str, str> needs { std
     }
 }
 
+/// The parts of the Visual Studio Build Tools that compile a test.
+priv const BUILD_TOOLS: str = "winget install --exact --id Microsoft.VisualStudio.2022.BuildTools --source winget --override \"--wait --passive --norestart --nocache --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.26100\""
+
+/// True when one of the versions in `dir` has all of these files.
+priv fn has_version(dir: str, files: Vec<str>) -> bool needs { std.sys.Fs } {
+    for version in std.sys.Fs.list(dir) ?? [] {
+        let missing = [f.clone() for f in files if !exists("$dir/${version.name}/$f")]
+        if missing.is_empty() { return true }
+    }
+    false
+}
+
+/// What clang lacks to link a program on Windows, looked up where Blood does.
+priv fn missing_libraries() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let programs = plain_path(env("ProgramFiles(x86)"))
+    let vswhere = "$programs/Microsoft Visual Studio/Installer/vswhere.exe"
+    let found = run_tool(vswhere, ["-all", "-prerelease", "-products", "*", "-property", "installationPath"]) ?? ""
+    let msvc = false
+    for dir in found.lines() {
+        if has_version("${plain_path(dir.trim())}/VC/Tools/MSVC", ["lib/x64/msvcrt.lib"]) { msvc = true }
+    }
+    let sdk = has_version("$programs/Windows Kits/10/Lib", ["um/x64/kernel32.lib", "ucrt/x64/ucrt.lib"])
+    match (msvc, sdk) {
+        (true, true) => "",
+        (true, false) => "the Windows SDK",
+        (false, true) => "the MSVC tools",
+        (false, false) => "the MSVC tools and the Windows SDK",
+    }
+}
+
 priv fn line_for(label: str, ok: bool, detail: str) needs { std.sys.Stdio } {
     let mark = if ok { "✓" } else { "✘" }
     say("  $mark  ${pad(label, 14)} $detail")
@@ -25,7 +55,7 @@ priv fn line_for(label: str, ok: bool, detail: str) needs { std.sys.Stdio } {
 pub fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
     let ok = true
     say("b-plus $VERSION\n")
-    line_for("b-plus", true, std.path.join(program_dir()?, "b-plus"))
+    line_for("b-plus", true, std.path.join(program_dir()?, program_file("b-plus")))
 
     let framework = try { framework_root()? }
     match move framework {
@@ -41,13 +71,25 @@ pub fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
         .Err(failed) => { ok = false; line_for("Blood", false, failed.message) },
     }
 
-    match first_line("clang", ["--version"]) {
-        .Ok(version) => line_for("C compiler", true, version),
+    // Blood also looks where the installer of LLVM puts it, which is not on the PATH.
+    let usual = plain_path("${env("ProgramFiles")}/LLVM/bin/clang.exe")
+    let clang = if on_windows() && which("clang").is_empty() && exists(usual) { usual } else { "clang" }
+    let lacks = if on_windows() { missing_libraries() } else { "" }
+    match first_line(clang, ["--version"]) {
+        .Ok(version) => if lacks.is_empty() { line_for("C compiler", true, version) },
         .Err(_) => {
             ok = false
-            let fix = if std.os.target() is .MacOs { "xcode-select --install" } else { "install clang 16 or newer" }
+            let fix = match std.os.target() {
+                .MacOs => "xcode-select --install",
+                .Windows => "winget install LLVM.LLVM",
+                _ => "install clang 16 or newer",
+            }
             line_for("C compiler", false, "Blood needs clang: $fix")
         },
+    }
+    if !lacks.is_empty() {
+        ok = false
+        line_for("C compiler", false, "clang needs $lacks: $BUILD_TOOLS")
     }
 
     match first_line("git", ["--version"]) {
@@ -67,7 +109,9 @@ pub fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
             .Ok(version) => line_for("ChromeDriver", true, version),
             .Err(why) => { ok = false; line_for("ChromeDriver", false, "$why${library_hint(why)}") },
         }
-        if !chrome.is_empty() {
+        // chrome.exe opens a window instead of printing its version.
+        if !chrome.is_empty() && on_windows() { line_for("Chrome", exists(chrome), chrome) }
+        else if !chrome.is_empty() {
             match first_line(chrome, ["--version"]) {
                 .Ok(version) => line_for("Chrome", true, "$version at $chrome"),
                 .Err(why) => { ok = false; line_for("Chrome", false, "$why${library_hint(why)}") },
@@ -75,7 +119,7 @@ pub fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
         }
     }
 
-    for tool in ["curl", "unzip"] {
+    for tool in ["curl", if on_windows() { windows_tar() } else { "unzip" }] {
         if which(tool).is_empty() {
             ok = false
             line_for(tool, false, "needed to download browsers")
@@ -84,10 +128,13 @@ pub fn doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
 
     let viewer = viewer_binary()?
     if viewer.is_empty() {
-        let why = if std.os.target() is .MacOs { "not installed (b-plus test --ui)" } else { "macOS only" }
-        say("  -  ${pad("test UI", 14)} $why")
+        say("  -  ${pad("test UI", 14)} not installed (b-plus test --ui)")
     } else {
-        line_for("test UI", true, viewer)
+        // On Linux it draws with libraries a fresh system may not have.
+        match first_line(viewer, ["--help"]) {
+            .Err(why) if why.contains("shared libraries") => { ok = false; line_for("test UI", false, why) },
+            _ => line_for("test UI", true, viewer),
+        }
     }
     if ok { 0 } else { 1 }
 }

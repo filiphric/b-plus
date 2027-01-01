@@ -5,7 +5,7 @@ namespace bpcli
 // package in tests/.
 
 /// The Blood release the framework is written for.
-pub const TOOLCHAIN: str = "0.0.22"
+pub const TOOLCHAIN: str = "0.0.25"
 
 pub const CONFIG: str = "b-plus.toml"
 
@@ -24,6 +24,8 @@ pub struct Settings {
     pub workers: u64 = 0,
     pub timeout_s: u64 = 30,
     pub action_timeout_s: u64 = 5,
+    /// Times a failed test is run again.
+    pub retries: u64 = 0,
     pub width: u64 = 1280,
     pub height: u64 = 720,
     pub headed: bool = false,
@@ -42,6 +44,17 @@ priv fn count_setting(value: toml.Value, key: str) -> u64 fails { Failure } {
     match value {
         .Int { v } => {
             if v < 1 { fail bad("$key must be at least 1") }
+            v.to_u64()
+        },
+        _ => fail bad("$key must be a whole number"),
+    }
+}
+
+/// A count that may be none.
+priv fn whole_setting(value: toml.Value, key: str) -> u64 fails { Failure } {
+    match value {
+        .Int { v } => {
+            if v < 0 { fail bad("$key cannot be negative") }
             v.to_u64()
         },
         _ => fail bad("$key must be a whole number"),
@@ -75,6 +88,7 @@ pub fn parse_settings(text: str) -> Settings fails { Failure } {
             "workers" => { out.workers = count_setting(entry.value, key)? },
             "timeout" => { out.timeout_s = count_setting(entry.value, key)? },
             "action_timeout" => { out.action_timeout_s = count_setting(entry.value, key)? },
+            "retries" => { out.retries = whole_setting(entry.value, key)? },
             "headed" => { out.headed = flag_setting(entry.value, key)? },
             "viewport" => {
                 let (width, height) = viewport(text_setting(entry.value, key)?)?
@@ -172,14 +186,14 @@ pub fn program_dir() -> str needs { std.sys.Fs, std.sys.Process } fails { Failur
     let program = try { std.sys.Process.self_path()? } catch {
         std.sys.IoError { kind, .. } => fail Failure { message: "cannot find the b-plus binary: ${io_reason(kind)}" },
     }
-    let real = std.sys.Fs.resolve(program) ?? program.clone()
+    let real = plain_path(std.sys.Fs.resolve(program) ?? program.clone())
     (std.path.parent(real) ?? ".").clone()
 }
 
 /// Where the framework's packages are: B_PLUS_LIB, lib/ beside an installed
 /// bin/, or the repository a `make` build sits in.
 pub fn framework_root() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
-    let custom = env("B_PLUS_LIB")
+    let custom = plain_path(env("B_PLUS_LIB"))
     if !custom.is_empty() {
         if is_framework(custom) { return custom }
         fail Failure { message: "B_PLUS_LIB=$custom does not hold the framework packages" }
@@ -214,6 +228,41 @@ pub fn sync_framework(framework: str, root: str) -> bool needs { std.sys.Fs } fa
         }
     }
     changed
+}
+
+/// Whether the Blood release `a` came before `b`. False when either is not a release.
+pub fn older_release(a: str, b: str) -> bool {
+    let (left, right) = (a.split("."), b.split("."))
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        let l = try { std.num.parse_u64(left[i])? } catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return false,
+        }
+        let r = try { std.num.parse_u64(right[i])? } catch {
+            std.Malformed { .. } => return false,
+            std.Overflow { .. } => return false,
+        }
+        if l != r { return l < r }
+    }
+    false
+}
+
+/// Point a project made by an older b-plus at the Blood release the framework
+/// needs. Returns the release it was on. A newer one is the user's choice.
+pub fn raise_toolchain(root: str) -> Option<str> needs { std.sys.Fs } fails { Failure } {
+    let path = std.path.join(root, "workspace.blood")
+    if !exists(path) { return .None }
+    let text = read_text(path)?
+    let key = "toolchain: \""
+    let parts = text.split(key)
+    if parts.len() != 2 { return .None }
+    let old = (parts[1].split("\"").get_cloned(0) ?? "").clone()
+    if !older_release(old, TOOLCHAIN) { return .None }
+    let _ = write_text(path, text.replace("$key$old\"", "$key$TOOLCHAIN\""))?
+    // It names packages of the old release. Without it they are locked again.
+    std.sys.Fs.remove(std.path.join(root, "package.lock")) ?? ()
+    .Some(old)
 }
 
 /// What a test project is called in the test runner window and in recordings: its

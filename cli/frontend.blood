@@ -363,6 +363,8 @@ priv fn delete_data(inv: Invocation, session: str) -> u8
     0
 }
 
+priv const NO_SESSIONS: str = "b-plus open and the commands that drive its browser do not work on Windows yet.\n`b-plus test`, `test --ui` and `show-trace` do."
+
 priv fn client_command(argv: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio }
     fails { Failure } {
@@ -377,7 +379,7 @@ priv fn client_command(argv: Vec<str>) -> u8
         return 0
     }
     validate(inv)?
-    inv.cwd = try { std.sys.Fs.resolve(".")? } catch {
+    inv.cwd = try { plain_path(std.sys.Fs.resolve(".")?) } catch {
         std.sys.IoError { kind, .. } => fail Failure { message: "cannot resolve the working directory: ${io_reason(kind)}" },
     }
     let session = if !inv.session.is_empty() { inv.session.clone() } else {
@@ -387,7 +389,8 @@ priv fn client_command(argv: Vec<str>) -> u8
     if !valid_session(session) { fail Failure { message: "session names use letters, digits, '-', '_' and '.', not \"$session\"" } }
     inv.session = session.clone()
     match inv.command {
-        "open" => open_session(inv, session)?,
+        // Sessions live in a process reached over a Unix socket.
+        "open" => if on_windows() { fail Failure { message: NO_SESSIONS } } else { open_session(inv, session)? },
         "close" => close_session(inv, session)?,
         "list" => list_sessions(inv)?,
         "close-all" => close_all(inv)?,
@@ -397,9 +400,11 @@ priv fn client_command(argv: Vec<str>) -> u8
         "install-browser" => install_browser()?,
         "init" => init_project(inv)?,
         "test" => run_tests(inv)?,
+        "trace" => inspect_trace(inv)?,
         "show-trace" => show_trace(inv)?,
+        "results" => show_results(inv)?,
         "doctor" => doctor()?,
-        _ => forward(inv, session)?,
+        _ => if on_windows() { fail Failure { message: NO_SESSIONS } } else { forward(inv, session)? },
     }
 }
 

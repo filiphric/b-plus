@@ -35,18 +35,15 @@ pub linear struct Browser {
 }
 
 fn which(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    for dir in env("PATH").split(":") {
-        if dir.is_empty() { continue }
-        let path = std.path.join(dir, name)
-        if exists(path) { return path }
-    }
-    ""
+    plain_path(std.sys.which(name, .BinaryOnly) ?? "")
 }
 
 /// Chrome for Testing's name for this platform.
 pub fn cft_platform() -> str {
     if std.os.target() is .MacOs {
         if std.os.host_arch_raw() is .Some(.X86_64) { "mac-x64" } else { "mac-arm64" }
+    } else if on_windows() {
+        "win64"
     } else {
         if std.os.host_arch_raw() is .Some(.Aarch64) { "linux-arm64" } else { "linux64" }
     }
@@ -57,13 +54,13 @@ pub fn chrome_binary(root: str) -> str {
     let app = if platform.starts_with("mac") {
         "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
     } else {
-        "chrome"
+        program_file("chrome")
     }
     std.path.join(std.path.join(root, "chrome-$platform"), app)
 }
 
 pub fn driver_binary(root: str) -> str {
-    std.path.join(std.path.join(root, "chromedriver-${cft_platform()}"), "chromedriver")
+    std.path.join(std.path.join(root, "chromedriver-${cft_platform()}"), program_file("chromedriver"))
 }
 
 priv fn version_number(part: str) -> u64 {
@@ -260,7 +257,7 @@ pub fn chrome_args(width: u64, height: u64, headed: bool) -> Vec<str> needs { st
         "--disable-renderer-backgrounding",
     ]
     if !headed { args.push("--headless") }
-    if !(std.os.target() is .MacOs) {
+    if !(std.os.target() is .MacOs | .Windows) {
         // Containers have a small /dev/shm.
         args.push("--disable-dev-shm-usage")
         if is_root() { args.push("--no-sandbox") }

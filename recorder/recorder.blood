@@ -15,6 +15,7 @@ pub struct Step {
 }
 
 pub struct Info {
+    pub debug: bool = false,
     pub name: str,
     pub browser: str = "",
     pub browser_version: str = "",
@@ -34,6 +35,7 @@ pub struct Recorder {
     priv base_url: str,
     priv start_ns: u64,
     priv started_ms: u64,
+    priv debug: bool = false,
     priv steps: u64 = 0,
     priv images: u64 = 0,
     priv last_data: str = "",
@@ -53,6 +55,7 @@ pub fn Recorder.open(mut page: bplus.Client, dir: str, move info: Info) -> Recor
         "browsingContext.historyUpdated", "browsingContext.fragmentNavigated",
     ])?
     let r = Recorder {
+        debug: info.debug,
         dir: dir.clone(),
         context: move context,
         base_url: info.base_url.clone(),
@@ -116,7 +119,7 @@ pub fn Recorder.step(mut r: Recorder, mut page: bplus.Client, s: Step, body: (mu
     })?
     let before: Option<trace.Snapshot> = .None
     let point: Option<trace.Point> = .None
-    if s.kind is .Action {
+    if r.debug { capture_state(r, mut page, s, "before")? } else if s.kind is .Action {
         // The command waits for its target too. Waiting here first puts the
         // target in the picture; the command still does its own checks.
         let view = observe(mut page, r.context, find(s), 1000, s.pointer)
@@ -127,8 +130,11 @@ pub fn Recorder.step(mut r: Recorder, mut page: bplus.Client, s: Step, body: (mu
     let error: Option<str> = if outcome is .Err(e) { .Some(e.message.clone()) } else { .None }
     // Input can take a moment to show, and hover styles change no DOM. Only an
     // assertion, which sends no input, can share the previous picture.
-    let view = observe(mut page, r.context, find(s), 0, false)
-    let after = snapshot(mut r, mut page, move view, s.kind is .Assert)?
+    let after: Option<trace.Snapshot> = .None
+    if r.debug { capture_state(r, mut page, s, "after")? } else {
+        let view = observe(mut page, r.context, find(s), 0, false)
+        after = snapshot(mut r, mut page, move view, s.kind is .Assert)?
+    }
     drain(mut r, mut page)?
     write(r, trace.Event.StepEnd { at: now(r), id, error, before, after, point })?
     outcome?
@@ -198,4 +204,36 @@ priv fn snapshot(mut r: Recorder, mut page: bplus.Client, move view: View, reuse
 
 priv fn picture(r: Recorder, move view: View) -> trace.Snapshot {
     trace.Snapshot { file: r.last_file.clone(), width: view.w, height: view.h, url: move view.url, boxes: move view.boxes }
+}
+
+/// Keep state separate from the event stream so a failed-step lookup stays small.
+priv fn capture_state(r: Recorder, mut page: bplus.Client, s: Step, side: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { bplus.Error } {
+    let tree = snapshot_function("")
+    let query = find(s)
+    let atom = """
+    () => {
+      const snapshot = ($tree);
+      const find = ($query);
+      let target = '';
+      try {
+        const nodes = typeof find === 'function' ? Array.from(find()) : find ? [...document.querySelectorAll(find)] : [];
+        if (find) target = 'matches: ' + nodes.length + '\\n' + nodes.slice(0, 3).map(e => {
+          const copy = e.cloneNode(false);
+          for (const a of [...copy.attributes]) {
+            if (!/^(id|class|name|type|role|disabled|checked|hidden|aria-.*|data-testid)$/.test(a.name)) copy.removeAttribute(a.name);
+          }
+          return copy.outerHTML.slice(0, 1024);
+        }).join('\\n') + '\\n';
+      } catch { target = 'target unavailable\\n'; }
+      const state = snapshot(globalThis.__debugNext || 0, '', false, 0, true);
+      globalThis.__debugNext = state[1];
+      return target + state[0];
+    }
+    """
+    let remote = page.call_function(atom, "[]", "b-plus-debug") ?? return
+    let state = bplus.string_value(remote) ?? return
+    let path = std.path.join(r.dir, "${r.steps}-$side.txt")
+    std.sys.Fs.write_atomic(path, state) ?? fail bplus.Error { message: "cannot write $path" }
 }

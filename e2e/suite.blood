@@ -76,6 +76,25 @@ priv fn Suite.declare(mut t: Suite, title: str, flag: Flag, body: (mut Page) -> 
 }
 
 priv fn Suite.execute(mut t: Suite, title: str, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    // A recording is one timeline of what happened, so it runs a test once.
+    let allowed = if t.options.command is .Trace { 0 } else { t.options.retries }
+    let outcome = t.attempt(title, body)
+    while outcome.status == "failed" && outcome.retries < allowed {
+        let next = t.attempt(title, body)
+        next.retries = outcome.retries + 1
+        if next.status == "passed" {
+            next.status = "flaky"
+            next.error = outcome.error.clone()
+            next.screenshot = outcome.screenshot.clone()
+        }
+        outcome = next
+    }
+    t.report(move outcome)
+}
+
+/// Run a test once, in a tab of its own.
+priv fn Suite.attempt(mut t: Suite, title: str, body: (mut Page) -> Result<(), bplus.Error>) -> Outcome
+    needs { Test } {
     let outcome = Outcome { suite: t.name.clone(), title: title.clone(), status: "passed" }
     let start = std.sys.Clock.now()
     match move t.client.take() {
@@ -92,7 +111,7 @@ priv fn Suite.execute(mut t: Suite, title: str, body: (mut Page) -> Result<(), b
         },
     }
     outcome.ms = (std.sys.Clock.now() - start) / 1_000_000
-    t.report(move outcome)
+    outcome
 }
 
 priv fn run_test(mut page: Page, o: Options, mut outcome: Outcome, body: (mut Page) -> Result<(), bplus.Error>)
@@ -244,6 +263,7 @@ priv fn prepare(mut client: bplus.Client, o: Options, session: recorder.Session,
     std.sys.Fs.write_atomic(std.path.join(o.dir, trace.SESSION), session.url) ?? fail bplus.Error { message: "cannot write to ${o.dir}" }
     .Some(recorder.Recorder.open(mut client, o.dir, recorder.Info {
         name: o.name.clone(),
+        debug: o.debug,
         browser: session.browser.clone(),
         browser_version: session.version.clone(),
         // The test UI cuts this off the addresses it shows, up to the last slash.

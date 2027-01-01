@@ -5,6 +5,7 @@ namespace e2e
 enum Command { List, Run, Trace, Quit }
 
 struct Options {
+    debug: bool = false,
     command: Command = .Run,
     /// WebDriver server on this machine that starts the browser.
     driver: str = "",
@@ -22,6 +23,8 @@ struct Options {
     output: str = "test-results",
     test_timeout_ms: u64 = 30_000,
     action_timeout_ms: u64 = 5000,
+    /// Times a failed test is run again. Recorded runs never retry.
+    retries: u64 = 0,
     width: u64 = 1280,
     height: u64 = 720,
     /// Run the suites whose number modulo `shards` is `shard`.
@@ -36,7 +39,7 @@ struct Options {
     grep: Vec<str> = [],
 }
 
-const USAGE: str = "usage: tests --driver URL --caps FILE [--app URL] (--run | --list | --trace DIR | --quit DIR)"
+const USAGE: str = "usage: tests --driver URL --caps FILE [--app URL] (--run | --list | --trace DIR | --debug DIR | --quit DIR)"
 
 priv fn number(text: str) -> Option<u64> {
     try { .Some(std.num.parse_u64(text)?) } catch {
@@ -67,6 +70,7 @@ fn parse(args: Vec<str>) -> Option<Options> {
         if i + 1 >= args.len() { return .None }
         let value = args[i + 1].clone()
         match name {
+            "--debug" => { o.command = .Trace; o.debug = true; o.dir = value },
             "--trace" => { o.command = .Trace; o.dir = value },
             "--quit" => { o.command = .Quit; o.dir = value },
             "--driver" => { o.driver = value },
@@ -82,6 +86,10 @@ fn parse(args: Vec<str>) -> Option<Options> {
             "--action-timeout" => {
                 let .Some(n) = number(value) else { return .None }
                 o.action_timeout_ms = n
+            },
+            "--retries" => {
+                let .Some(n) = number(value) else { return .None }
+                o.retries = n
             },
             "--viewport" => {
                 let .Some(size) = pair(value, "x") else { return .None }

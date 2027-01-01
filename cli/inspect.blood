@@ -1,0 +1,78 @@
+namespace bpcli
+
+priv fn step_id(word: str) -> u64 fails { Failure } {
+    let id = std.num.parse_u64(word) ?? 0
+    if id == 0 { fail Failure { message: "expected a positive step ID" } }
+    id
+}
+
+priv fn state_at(dir: str, id: u64, side: str) -> str needs { std.sys.Fs } fails { Failure } {
+    if side != "before" && side != "after" { fail Failure { message: "choose before or after" } }
+    let path = std.path.join(dir, "$id-$side.txt")
+    std.sys.Fs.read_text(path) ?? fail Failure { message: "no $side snapshot for step $id in $dir. Record with b-plus test --debug." }
+}
+
+priv fn events_for(log: str, wanted: u64) -> str fails { Failure } {
+    let out = ""
+    let test_name = ""
+    let active = false
+    let failed_step: u64 = 0
+    for line in log.lines() {
+        let .Some(event) = trace.decode_line(line) else { continue }
+        match event {
+            .TestStart { suite, title, .. } => { failed_step = 0; test_name = "$suite > $title" },
+            .StepStart { id, .. } => { active = id == wanted; if active { out.push("$test_name\n") } },
+            .StepEnd { id, error, .. } => {
+                if error is .Some(_) { failed_step = id }
+            },
+            .TestEnd { error, .. } => {
+                if wanted == 0 && error is .Some(reason) {
+                    let where = if failed_step > 0 { "step $failed_step: " } else { "" }
+                    out.push("$test_name — $where$reason\n")
+                }
+            },
+            _ => (),
+        }
+        if active { out.push("$line\n") }
+        if event is .StepEnd { .. } { active = false }
+    }
+    if out.is_empty() && wanted > 0 { fail Failure { message: "no step $wanted in recording" } }
+    if out.is_empty() { "No failures recorded." } else { out.trim() }
+}
+
+pub fn inspect_trace(inv: Invocation) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let dir = if inv.value("dir") is .Some(path) { resolve_path(inv.cwd, path) } else {
+        let project = find_project(inv.cwd, inv.value("config") ?? "")?
+        std.path.join(project.root, "test-results/trace")
+    }
+    let n = inv.args.len()
+    let op = inv.arg(0)
+    if (op == "failures" && n == 1) || (op == "step" && n == 2) {
+        let id = if n == 1 { 0 } else { step_id(inv.arg(1))? }
+        let log = std.sys.Fs.read_text(std.path.join(dir, trace.LOG)) ?? fail Failure { message: "cannot read trace in $dir" }
+        say(events_for(log, id)?)
+    } else if n >= 2 && (op == "snapshot" || op == "diff") {
+        let id = step_id(inv.arg(1))?
+        if op == "snapshot" { say(state_at(dir, id, inv.args.get_cloned(2) ?? "after")?) } else {
+            let first = state_at(dir, id, if n == 2 { "before" } else { "after" })?
+            let last = state_at(dir, if n == 2 { id } else { step_id(inv.arg(2))? }, "after")?
+            say(std.text.join(diff_snapshots(first, last), "\n"))
+        }
+    } else { fail Failure { message: "usage: b-plus trace failures | step ID | snapshot ID [before|after] | diff ID [ID]" } }
+    0
+}
+
+test "offline queries report the failing step once and isolate its events" {
+    let log = r#"{"type":"TestStart","at":1,"suite":"cart","title":"adds"}
+{"type":"StepStart","at":2,"id":3,"kind":"Action","name":"click"}
+{"type":"Console","at":3,"level":"error","text":"broken"}
+{"type":"StepEnd","at":4,"id":3,"error":"missing"}
+{"type":"TestEnd","at":5,"error":"click: missing"}
+{"type":"TestStart","at":6,"suite":"cart","title":"other"}
+{"type":"TestEnd","at":7,"error":"setup"}"#
+    assert events_for(log, 0)? == "cart > adds — step 3: click: missing\ncart > other — setup"
+    let step = events_for(log, 3)?
+    assert step.contains("broken")
+    assert !step.contains("other")
+    assert (events_for(log, 4) ?? "") == ""
+}

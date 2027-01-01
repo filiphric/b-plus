@@ -208,3 +208,10 @@ test "bare addresses get a scheme" {
     assert normalize_url("about:blank") == "about:blank"
     assert normalize_url("http://x") == "http://x"
 }
+
+test "results and retries take their options" {
+    let shown = parse(argv("results --runs 20 --no-open"))?
+    assert shown.value("runs") == .Some("20")
+    assert shown.flag("no-open")
+    assert parse(argv("test --retries=2 login"))?.value("retries") == .Some("2")
+}

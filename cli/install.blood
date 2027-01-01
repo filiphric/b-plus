@@ -61,12 +61,19 @@ priv fn parse_manifest(manifest: str, platform: str) -> Downloads fails { std.js
     }
 }
 
+/// The tar that comes with Windows, which reads zip files. One on PATH may be
+/// GNU tar, which does not.
+fn windows_tar() -> str needs { std.sys.Env } { "${plain_path(env("SystemRoot"))}/System32/tar.exe" }
+
 priv fn unpack(url: str, dir: str, name: str)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
     let archive = std.path.join(dir, "download.zip")
     download("Downloading $name", url, archive)?
     show_line("Unpacking $name")
-    let unzipped = try { run_tool("unzip", ["-q", "-o", archive.clone(), "-d", dir.clone()])? }
+    let unzipped = try {
+        if on_windows() { run_tool(windows_tar(), ["-xf", archive.clone(), "-C", dir.clone()])? }
+        else { run_tool("unzip", ["-q", "-o", archive.clone(), "-d", dir.clone()])? }
+    }
     show_line("")
     if unzipped is .Err(failed) { fail failed.clone() }
     std.sys.Fs.remove(archive) ?? ()

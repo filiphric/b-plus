@@ -96,7 +96,8 @@ pub fn stamp() -> str needs { std.sys.Clock } {
 }
 
 pub fn resolve_path(cwd: str, path: str) -> str {
-    if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }
+    let plain = plain_path(path)
+    if std.path.is_abs_in(std.path.host_flavor(), plain) { plain } else { std.path.join(cwd, plain) }
 }
 
 /// A path as the user would type it from `cwd`.
@@ -226,7 +227,7 @@ priv fn capture(mut page: bplus.Client, mut s: Session, context: str, root: str,
     page.select(context)
     let next = s.next_ref
     let arguments = "[{\"type\":\"number\",\"value\":$next},{\"type\":\"string\",\"value\":\"$prefix\"},{\"type\":\"boolean\",\"value\":$boxes},{\"type\":\"number\",\"value\":$limit}]"
-    let remote = page.call_function(snapshot_function(root), arguments)?
+    let remote = page.call_function(recorder.snapshot_function(root), arguments)?
     let found = try { parse_capture(remote)? } catch {
         std.json.Bad { .. } => fail Failure { message: "unexpected snapshot reply" },
     }

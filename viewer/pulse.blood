@@ -254,7 +254,7 @@ priv fn line_of_steps(mut v: ui.View<Msg>, s: State, w: f32) {
         }
         if ghost is .Some(ix) && p.x_of(ix, 1.0) is .Some(x) { block(mut v, x.round() - 0.5, 16.0, 1.0, GROUND - 14.0, rgb(QUIET)) }
         if head is .Some((ix, part)) && p.x_of(ix, part) is .Some(x) {
-            let at = (v.spring("head", x, ui.motion.SNAP) * 2.0).round() / 2.0
+            let at = (v.spring("head", x, motion.SNAP) * 2.0).round() / 2.0
             block(mut v, at - 0.75, 12.0, 1.5, GROUND - 6.0, rgb(RED_TEXT))
             plus(mut v, at, 12.0, 5.5, 2.4, rgb(RED_TEXT))
         }

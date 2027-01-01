@@ -14,6 +14,9 @@ priv const CONFIG_TEMPLATE: str = r#"# Settings for `b-plus test`. Everything he
 # timeout = 30
 # action_timeout = 5
 
+# Run a failed test again. One that then passes is reported as flaky.
+# retries = 1
+
 # viewport = "1280x720"
 # headed = false
 
@@ -28,7 +31,7 @@ priv const CONFIG_TEMPLATE: str = r#"# Settings for `b-plus test`. Everything he
 
 priv const WORKSPACE_TEMPLATE: str = r#"Workspace {
     members: ["tests", ".b-plus/lib/*", ".b-plus/runner"]
-    toolchain: "0.0.22"
+    toolchain: "0.0.25"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
@@ -139,6 +142,7 @@ pub fn init_project(inv: Invocation) -> u8
     say("\nNext:")
     say("  b-plus test                run the tests")
     if !viewer_binary()?.is_empty() { say("  b-plus test --ui           watch them step by step") }
+    say("  b-plus results             see how they went over time")
     say("  b-plus install --skills    teach your coding agent b-plus")
     0
 }

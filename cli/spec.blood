@@ -36,12 +36,24 @@ A filter chooses the tests whose file path or "suite › title" contains it.
   -g, --grep=TEXT           only tests whose "suite › title" contains TEXT
   --list                    list the tests without running them
   --headed                  show the browser
-  --ui                      open the test runner window (macOS)
+  --ui                      open the test runner window
+  --debug                   record agent-readable snapshots and events without pictures
   --trace                   record every step into test-results/trace
   --workers=N               suites run at once (default: half the CPU cores)
+  --retries=N               run a failed test again, up to N times (default 0)
   --timeout=SECONDS         per test (default 30)
   --action-timeout=SECONDS  per action or assertion (default 5)
   --base-url=URL            where page.goto("/path") points
+  --config=FILE             use this b-plus.toml
+"#
+
+priv const RESULTS_DETAILS: str = r#"
+`b-plus test` keeps the results of each run. This writes them as one page,
+test-results/report.html, and opens it.
+
+  --runs=N                  newest runs to show (default 50, of 200 kept)
+  --filename=FILE           write the page here
+  --no-open                 only write the page (the default when CI is set)
   --config=FILE             use this b-plus.toml
 "#
 
@@ -50,7 +62,10 @@ pub fn commands() -> Vec<Command> {
     [
         cmd("init", "Tests", "[dir]", "set up end-to-end tests, in e2e/ by default", 0, 1),
         cmd("test", "Tests", "[filter...]", "run the tests", 0, many,
-            "headed ui trace list", "grep workers timeout action-timeout base-url config", TEST_DETAILS),
+            "headed ui trace debug list", "grep workers retries timeout action-timeout base-url config", TEST_DETAILS),
+        cmd("results", "Tests", "", "see how the tests went over past runs", 0, 0,
+            "no-open", "runs filename config", RESULTS_DETAILS),
+        cmd("trace", "Tests", "failures | step ID | snapshot ID [before|after] | diff ID [ID]", "inspect a debug recording offline", 1, 3, "", "config dir"),
         cmd("show-trace", "Tests", "[dir]", "open a recording made with test --trace", 0, 1, "", "config"),
         cmd("doctor", "Tests", "", "check the installation"),
         cmd("open", "Core", "[url]", "open the browser", 0, 1,

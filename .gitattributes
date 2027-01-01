@@ -1,0 +1,4 @@
+# Git for Windows would check these out with CRLF, which sh does not run.
+* text=auto eol=lf
+# Licenses stay as they came.
+third_party/** -text

@@ -5,6 +5,8 @@ test "b-plus.toml fills in what it leaves out" {
     assert empty.timeout_s == 30
     assert empty.action_timeout_s == 5
     assert empty.workers == 0
+    assert empty.retries == 0
+    assert parse_settings("retries = 2")?.retries == 2
     assert empty.width == 1280
     assert empty.server_command.is_empty()
 
@@ -29,6 +31,7 @@ test "b-plus.toml mistakes are reported, not skipped" {
     assert refused("timout = 3") == "b-plus.toml: unknown setting timout"
     assert refused("workers = \"four\"") == "b-plus.toml: workers must be a whole number"
     assert refused("workers = 0") == "b-plus.toml: workers must be at least 1"
+    assert refused("retries = -1") == "b-plus.toml: retries cannot be negative"
     assert refused("[web_server]\ncommand = \"x\"") == "b-plus.toml: web_server needs both command and url"
     assert refused("base_url = ").starts_with("b-plus.toml:1: ")
 }
@@ -92,6 +95,37 @@ test "the framework is copied without its tests, and stale files go" {
         assert !std.sys.Fs.exists("/app/.b-plus/lib/bplus/gone.blood")?
         // Nothing changed, so nothing needs to be locked or built again.
         assert !sync_framework("/fw", "/app")?
+    }
+}
+
+test "releases are compared as numbers" {
+    assert older_release("0.0.22", "0.0.25")
+    assert older_release("0.0.9", "0.0.25")
+    assert !older_release("0.0.25", "0.0.25")
+    assert !older_release("0.1.0", "0.0.25")
+    assert !older_release("nightly", "0.0.25")
+}
+
+test "an older project moves to the Blood release of the framework" {
+    provide { std.sys.MemFs } {
+        let before = "Workspace {\n    members: [\"tests\"]\n    toolchain: \"0.0.22\"\n}\n"
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.Fs.write("/app/workspace.blood", std.bytes.of_str(before))?
+        std.sys.Fs.write("/app/package.lock", std.bytes.of_str("old"))?
+        assert raise_toolchain("/app")? == .Some("0.0.22")
+        assert std.sys.Fs.read_text("/app/workspace.blood")? == before.replace("0.0.22", TOOLCHAIN)
+        assert !std.sys.Fs.exists("/app/package.lock")?
+        assert raise_toolchain("/app")? == .None
+    }
+}
+
+test "a newer Blood release in a project stays" {
+    provide { std.sys.MemFs } {
+        let text = "Workspace {\n    toolchain: \"9.0.0\"\n}\n"
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.Fs.write("/app/workspace.blood", std.bytes.of_str(text))?
+        assert raise_toolchain("/app")? == .None
+        assert std.sys.Fs.read_text("/app/workspace.blood")? == text
     }
 }
 

@@ -1,0 +1,82 @@
+namespace bpcli
+
+// What `b-plus test` remembers of each run, for `b-plus results`: one JSON file
+// per run in .b-plus/history/ of the project.
+
+/// Runs kept. Older ones are removed.
+pub const HISTORY_KEPT: u64 = 200
+
+/// One test of a run, as the workers report it.
+@derive(std.Json)
+pub struct PastResult {
+    pub suite: str,
+    pub title: str,
+    /// "passed", "flaky", "failed" or "skipped".
+    pub status: str,
+    pub ms: u64 = 0,
+    /// Times it was run again after failing.
+    pub retries: u64 = 0,
+    /// Why it failed, also when a retry passed.
+    pub error: str = "",
+}
+
+@derive(std.Json)
+pub struct PastRun {
+    /// Unix time in milliseconds.
+    pub started_ms: u64,
+    pub ms: u64 = 0,
+    /// Retries the run allowed. Without any, no test can be found flaky.
+    pub retries: u64 = 0,
+    /// Tests chosen. More than `results` when the run did not finish.
+    pub planned: u64 = 0,
+    pub results: Vec<PastResult> = [],
+}
+
+priv const ERROR_LIMIT: u64 = 2000
+
+priv fn history_dir(root: str) -> str { std.path.join(root, ".b-plus/history") }
+
+priv fn run_file(root: str, started_ms: u64) -> str { std.path.join(history_dir(root), "$started_ms.json") }
+
+/// The start times of the saved runs, oldest first.
+priv fn saved_runs(root: str) -> Vec<u64> needs { std.sys.Fs } {
+    let found: Vec<u64> = []
+    for entry in std.sys.Fs.list(history_dir(root)) ?? [] {
+        if !entry.name.ends_with(".json") { continue }
+        let stem: str = entry.name[0..entry.name.len() - 5]
+        found.push(std.text.parse_u64(stem) ?? continue)
+    }
+    std.slice.sort(mut found)
+    found
+}
+
+/// Keep a run, and only the newest `HISTORY_KEPT`.
+pub fn record_run(root: str, run: PastRun) needs { std.sys.Fs } fails { Failure } {
+    let short = PastRun {
+        started_ms: run.started_ms, ms: run.ms, retries: run.retries, planned: run.planned,
+        results: [shortened(r) for r in run.results],
+    }
+    let _ = write_text(run_file(root, run.started_ms), std.json.encode(short))?
+    let saved = saved_runs(root)
+    if saved.len() <= HISTORY_KEPT { return }
+    for i in 0..saved.len() - HISTORY_KEPT { std.sys.Fs.remove(run_file(root, saved[i])) ?? () }
+}
+
+/// A result without the far end of a very long error.
+priv fn shortened(r: PastResult) -> PastResult {
+    let end = std.text.floor_char_boundary(r.error, ERROR_LIMIT)
+    let error: str = r.error[0..end]
+    PastResult { suite: r.suite.clone(), title: r.title.clone(), status: r.status.clone(), ms: r.ms, retries: r.retries, error: error.clone() }
+}
+
+/// The newest `last` runs, oldest first. A file that cannot be read is left out.
+pub fn load_runs(root: str, last: u64) -> Vec<PastRun> needs { std.sys.Fs } {
+    let saved = saved_runs(root)
+    let from = if saved.len() > last { saved.len() - last } else { 0 }
+    let runs: Vec<PastRun> = []
+    for i in from..saved.len() {
+        let text = std.sys.Fs.read_text(run_file(root, saved[i])) ?? continue
+        runs.push(try { std.json.decode<PastRun>(text)? } catch { std.json.Bad { .. } => continue })
+    }
+    runs
+}

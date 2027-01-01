@@ -12,6 +12,7 @@ One program, `b-plus`, for three jobs:
 |---|---|---|
 | Look at or drive a page from the shell | `b-plus open`, `snapshot`, `click`, ... | [references/cli.md](references/cli.md) |
 | Write and run end-to-end tests | `b-plus init`, `b-plus test` | [references/testing.md](references/testing.md) |
+| See how tests went over past runs: pass, failure and flakiness rates | `b-plus results` | [references/testing.md](references/testing.md#results-over-time) |
 | Let a person watch tests and step through them | `b-plus test --ui`, `b-plus show-trace` | [references/window.md](references/window.md) |
 
 ## Install
@@ -25,14 +26,21 @@ npm install -g bplus-cli                                                        
 ./install.sh                                                                         # in a checkout of b-plus
 ```
 
+On Windows, from PowerShell:
+`irm https://raw.githubusercontent.com/filiphric/b-plus/main/install.ps1 | iex`
+
 b-plus needs:
 
-- macOS on Apple silicon, or Linux (x86-64 or arm64). No Windows, no Intel Macs.
+- macOS on Apple silicon, Linux (x86-64 or arm64) or Windows (x64, experimental). No
+  Intel Macs. On Windows, tests and the window work, but `open` and the commands that
+  act on its page do not.
 - git and clang, because tests are compiled on this machine. macOS:
   `xcode-select --install`. Debian and Ubuntu: `apt-get install clang git curl unzip`.
-- Blood 0.0.22, the language tests are written in. Both install scripts add it. After
+  Windows: `winget install LLVM.LLVM Git.Git`, and the MSVC tools and Windows SDK from
+  the Visual Studio Build Tools. `b-plus doctor` prints the command for those.
+- Blood 0.0.25, the language tests are written in. Both install scripts add it. After
   `npm install`, add it with
-  `curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=0.0.22 sh`.
+  `curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION=0.0.25 sh`.
 
 Chrome for Testing is downloaded on the first `open` or `test`, or ahead of time with
 `b-plus install-browser`. `b-plus doctor` lists what is installed and says how to
@@ -98,7 +106,11 @@ A working loop:
 
 ## Showing the person
 
-`b-plus test --ui` and `b-plus show-trace` open a window on their screen (macOS
-only) and return when it is closed. Use them when the person asks to watch tests or
+`b-plus test --ui` and `b-plus show-trace` open a window on their screen and return
+when it is closed. Use them when the person asks to watch tests or
 step through a run. To debug on your own, use the screenshot and the recording
 files.
+
+`b-plus results` opens a page in their browser that shows how every test went over
+the past runs. Use it when they ask how the tests are doing or which ones are flaky,
+and `b-plus results --no-open` to only write the page.
