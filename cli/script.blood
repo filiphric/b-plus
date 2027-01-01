@@ -1,0 +1,187 @@
+namespace bpcli
+
+// The test that `b-plus codegen` writes, one action at a time.
+
+/// What the page reports.
+@derive(std.Json)
+pub struct Act { kind: str, target: str = "", text: str = "", modifiers: Vec<str> = [] }
+
+/// Code that can still change: a second click makes the first a double click,
+/// and a tab that opens belongs to the click before it.
+priv struct Step {
+    at: u64,
+    act: str = "",
+    target: str = "",
+    /// The call on its own, such as `click("#save")`.
+    call: str,
+    /// What goes around the call, such as `wait_for_popup`.
+    around: str = "",
+}
+
+/// How long a step waits for what may belong to it.
+priv const WAIT_MS: u64 = 600
+/// A page that loads this long after an action was opened by it.
+priv const LED_MS: u64 = 2500
+
+/// A test as it grows. Times are in milliseconds.
+pub struct Script {
+    /// Cut off the addresses, as `base_url` in b-plus.toml adds it.
+    base_url: str = "",
+    priv steps: Vec<Step> = [],
+    /// The open tabs, oldest first, and the one the test acts on.
+    priv tabs: Vec<str> = [],
+    priv current: u64 = 0,
+    priv acted: u64 = 0,
+    priv url: str = "",
+}
+
+pub fn Script.start(mut s: Script, tab: str) { s.tabs = [tab.clone()] }
+
+pub fn Script.over(s: Script) -> bool { s.tabs.is_empty() }
+
+priv fn Script.push(mut s: Script, now: u64, call: str, act: str = "", target: str = "") {
+    s.steps.push(Step { at: now, call: call.clone(), act: act.clone(), target: target.clone() })
+    s.acted = now
+}
+
+/// The call for an action.
+fn call_for(a: Act) -> str {
+    let target = quoted(a.target)
+    match a.kind {
+        "click" if !a.modifiers.is_empty() => {
+            let held = std.text.join([quoted(m) for m in a.modifiers], ", ")
+            "click_with($target, e2e.Click { modifiers: [$held] })"
+        },
+        "press" => "press(${quoted(a.text)})",
+        "expect_checked" => if a.text == "true" { "expect_checked($target)" } else { "expect_checked($target, false)" },
+        "fill" | "select_option" | "upload" | "expect_text" | "expect_value" => "${a.kind}($target, ${quoted(a.text)})",
+        _ => "${a.kind}($target)",
+    }
+}
+
+/// Act on this tab from here on.
+priv fn Script.go_to(mut s: Script, now: u64, tab: str) {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i] != tab || i == s.current { continue }
+        s.current = i
+        s.push(now, "select_tab($i)")
+    }
+}
+
+/// The person did something in `tab`. `frames` goes before the target.
+pub fn Script.act(mut s: Script, now: u64, tab: str, a: Act, frames: str = "") {
+    s.go_to(now, tab)
+    let wanted = a.target.clone()
+    if !frames.is_empty() && !wanted.is_empty() {
+        let inner = if bplus.parse_target(wanted).kind is .Locator { wanted.clone() } else { "locator(${js_quoted(wanted)})" }
+        wanted = "$frames$inner"
+    }
+    let act = Act { kind: a.kind.clone(), target: wanted.clone(), text: a.text.clone(), modifiers: a.modifiers.clone() }
+    if act.kind == "dblclick" && !s.steps.is_empty() {
+        let last = s.steps.len() - 1
+        if s.steps[last].act == "click" && s.steps[last].target == wanted {
+            s.steps[last].act = "dblclick"
+            s.steps[last].call = call_for(act)
+            return
+        }
+    }
+    s.push(now, call_for(act), act.kind, wanted)
+}
+
+fn js_quoted(text: str) -> str { "'${text.replace("\\", "\\\\").replace("'", "\\'")}'" }
+
+/// Put `around` around the action that just happened. False when there is none.
+priv fn Script.wrap(mut s: Script, around: str) -> bool {
+    if s.steps.is_empty() { return false }
+    let last = s.steps.len() - 1
+    if s.steps[last].act.is_empty() || !s.steps[last].around.is_empty() { return false }
+    s.steps[last].around = around.clone()
+    true
+}
+
+/// A tab opened, by a page or by the person.
+pub fn Script.opened(mut s: Script, now: u64, tab: str, by_page: bool) {
+    if s.tabs.contains(tab.clone()) { return }
+    s.tabs.push(tab.clone())
+    if by_page && s.wrap("wait_for_popup") {
+        s.current = s.tabs.len() - 1
+    } else if !by_page {
+        s.current = s.tabs.len() - 1
+        s.push(now, "new_tab()")
+    }
+    s.url = ""
+}
+
+pub fn Script.closed(mut s: Script, now: u64, tab: str) {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i] != tab { continue }
+        // The whole browser may be closing, and then this is not for the test.
+        s.go_to(now, tab)
+        s.push(now, "close_tab()", "close")
+        let _ = s.tabs.remove(i) ?? return
+        s.current = if i > 0 { i - 1 } else { 0 }
+        return
+    }
+}
+
+/// A page starts to load. Without an action before it the person typed the
+/// address or pressed reload.
+pub fn Script.loading(mut s: Script, now: u64, tab: str, url: str) {
+    if !url.starts_with("http") && !url.starts_with("file:") { return }
+    if !s.tabs.contains(tab.clone()) { return }
+    let led = s.acted > 0 && now < s.acted + LED_MS
+    let same = url == s.url
+    s.url = url.clone()
+    if led { return }
+    s.go_to(now, tab)
+    let shown = if !s.base_url.is_empty() && url.starts_with("${s.base_url}/") { after_prefix(url, s.base_url) } else { url.clone() }
+    s.push(now, if same { "reload()" } else { "goto(${quoted(shown)})" })
+}
+
+priv fn after_prefix(text: str, prefix: str) -> str {
+    let rest: str = text[prefix.len()..text.len()]
+    rest.clone()
+}
+
+pub fn Script.answered(mut s: Script, now: u64, accepted: bool, text: str) {
+    let call = if !accepted { "dismiss_dialog()" } else if text.is_empty() { "accept_dialog()" } else { "accept_dialog(${quoted(text)})" }
+    s.push(now, call)
+}
+
+pub fn Script.downloading(mut s: Script) { let _ = s.wrap("wait_for_download") }
+
+priv fn line_of(step: Step) -> str {
+    match step.around {
+        "" => "page.${step.call}?",
+        "wait_for_download" => "let _ = page.wait_for_download { p => try p.${step.call} }?",
+        _ => "page.${step.around} { p => try p.${step.call} }?",
+    }
+}
+
+/// The lines that will not change any more.
+pub fn Script.ready(mut s: Script, now: u64) -> Vec<str> {
+    let done: u64 = 0
+    while done < s.steps.len() && now >= s.steps[done].at + WAIT_MS { done += 1 }
+    let out = [line_of(step) for step in s.steps[0..done]]
+    s.steps = [step.clone() for step in s.steps[done..s.steps.len()]]
+    out
+}
+
+/// The rest, when the browser is closed. Tabs that went with it stay out.
+pub fn Script.end(mut s: Script) -> Vec<str> {
+    let out: Vec<str> = []
+    for step in std.mem.take(mut s.steps) { if step.act != "close" { out.push(line_of(step)) } }
+    out
+}
+
+/// A function name from a file name: "tests/check-out.blood" is check_out.
+fn suite_name(path: str) -> str {
+    if path.is_empty() { return "recorded" }
+    let out: str = ""
+    for cp in std.text.ascii_lower_str((std.path.file_name(path) ?? "").replace(".blood", "")).chars() {
+        let fits = (cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9' && !out.is_empty())
+        if fits { out.push(std.text.from_scalar(cp)) } else if !out.is_empty() && !out.ends_with("_") { out.push("_") }
+    }
+    if out.ends_with("_") { out = std.text.replace("$out\n", "_\n", "") }
+    if out.is_empty() { "recorded" } else { out }
+}

@@ -15,6 +15,10 @@ pub struct Outcome {
     pub error: str = "",
     /// A picture taken when the test failed, or "".
     pub screenshot: str = "",
+    /// Directory with a recording of the test, or "".
+    pub trace: str = "",
+    /// A video of it, or "".
+    pub video: str = "",
 }
 
 /// What a runner writes for `b-plus test` to sum up.
@@ -32,8 +36,9 @@ priv fn paint(text: str, code: str, color: bool) -> str {
 }
 
 /// The lines a finished test prints.
-priv fn outcome_lines(o: Outcome, color: bool) -> str {
-    let name = "${o.suite} › ${o.title}"
+priv fn outcome_lines(o: Outcome, color: bool, label: str) -> str {
+    let place = if label.is_empty() { "" } else { "[$label] " }
+    let name = "$place${o.suite} › ${o.title}"
     let time = duration(o.ms)
     let how = if o.retries == 0 { time }
         else if o.status == "flaky" { "$time, flaky: passed on retry ${o.retries}" }
@@ -49,12 +54,14 @@ priv fn outcome_lines(o: Outcome, color: bool) -> str {
         for line in o.error.lines() { out.push("     ${paint(line, tone, color)}\n") }
     }
     if !o.screenshot.is_empty() { out.push("     screenshot: ${o.screenshot}\n") }
+    if !o.video.is_empty() { out.push("     video: ${o.video}\n") }
+    if !o.trace.is_empty() { out.push("     recording: b-plus show-trace ${o.trace}\n") }
     out
 }
 
-fn print_outcome(o: Outcome) needs { std.sys.Env, std.sys.Stdio } {
+fn print_outcome(o: Outcome, label: str) needs { std.sys.Env, std.sys.Stdio } {
     let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
-    std.sys.Stdio.write_out(outcome_lines(o, color)) ?? ()
+    std.sys.Stdio.write_out(outcome_lines(o, color, label)) ?? ()
 }
 
 fn write_report(path: str, results: Vec<Outcome>) needs { std.sys.Fs, std.sys.Stdio } {

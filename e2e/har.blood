@@ -1,0 +1,127 @@
+namespace e2e
+
+// HTTP Archive files: what the server answered once, kept to answer with it
+// again. Browsers' developer tools and Playwright write and read them too.
+
+/// Headers about how an answer was sent, which no longer hold for its text.
+priv fn about_sending(name: str) -> bool {
+    name == "content-encoding" || name == "content-length" || name == "transfer-encoding" || name == "connection"
+}
+
+priv fn time_of(ms: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: (ms * 1_000_000).to_i64() }) }
+
+priv fn har_headers(headers: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for h in headers { out.push("{\"name\":${std.json.encode(h.0)},\"value\":${std.json.encode(h.1)}}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// One finished request as HAR has it.
+priv fn har_entry(s: Seen, sent_at: u64, sent: str, body: bplus.Body) -> str {
+    let of = bplus.Answer { headers: s.headers.clone() }
+    let kind = of.header("content-type")
+    let post = if sent.is_empty() { "" } else {
+        "\"postData\":{\"mimeType\":${std.json.encode(s.request.header("content-type"))},\"text\":${std.json.encode(sent)}},"
+    }
+    let encoding = if body.base64 { ",\"encoding\":\"base64\"" } else { "" }
+    let took = if s.at > sent_at { s.at - sent_at } else { 0 }
+    let request = "{\"method\":${std.json.encode(s.request.method)},\"url\":${std.json.encode(s.request.url)},\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":${har_headers(s.request.headers)},\"queryString\":[],${post}\"headersSize\":-1,\"bodySize\":${sent.len()}}"
+    let content = "{\"size\":${body.text.len()},\"mimeType\":${std.json.encode(kind)},\"text\":${std.json.encode(body.text)}$encoding}"
+    let response = "{\"status\":${s.status},\"statusText\":\"\",\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"headers\":${har_headers(s.headers)},\"content\":$content,\"redirectURL\":${std.json.encode(of.header("location"))},\"headersSize\":-1,\"bodySize\":-1}"
+    "{\"startedDateTime\":\"${time_of(sent_at)}\",\"time\":$took,\"request\":$request,\"response\":$response,\"cache\":{},\"timings\":{\"send\":0,\"wait\":$took,\"receive\":0}}"
+}
+
+/// Write the matching requests since `track_requests`, with what the server
+/// answered, to a HAR file. It holds cookies, tokens and everything else that
+/// was sent, so look before you commit it.
+pub fn Page.save_har(mut p: Page, path: str, pattern: str = "**") needs { Test } fails { bplus.Error } {
+    if !p.watches_requests { fail bplus.Error { message: "save_har: call track_requests() before the page sends any" } }
+    let _ = p.bidi.pump(1)?
+    let began: Map<str, u64> = []
+    let entries: Vec<str> = []
+    for raw in p.bidi.kept_since(0) {
+        let .Some(s) = seen(raw) else { continue }
+        if !bplus.glob_matches(pattern, s.request.url) { continue }
+        if s.event == "network.beforeRequestSent" {
+            let _ = began.insert(s.id.clone(), s.at)
+            continue
+        }
+        if s.event != "network.responseCompleted" { continue }
+        let sent = p.with_body(s).body
+        // A redirect has no body of its own, only the page it leads to.
+        let body = if s.status >= 300 && s.status < 400 { bplus.Body {} } else { p.bidi.body_data(s.id, "response") ?? bplus.Body {} }
+        entries.push(har_entry(s, began.get_cloned(s.id) ?? s.at, sent, body))
+    }
+    if entries.is_empty() { fail bplus.Error { message: "save_har: no request matched $pattern" } }
+    let all = std.text.join(entries, ",\n")
+    let text = "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"b-plus\",\"version\":\"1\"},\"entries\":[\n$all\n]}}\n"
+    save_bytes("save_har", path, std.bytes.of_str(text))?
+}
+
+/// A recorded answer, and the request it was for.
+struct Recorded { method: str, url: str, answer: bplus.Answer, file: str = "" }
+
+fn parse_har(text: str) -> Vec<Recorded> fails { std.json.Bad } {
+    let out: Vec<Recorded> = []
+    let entries = std.json.Cursor.new(text).field("log")?.field("entries")?
+    while entries.next_elem()? is .Some(entry) {
+        let request = entry.field("request")?
+        let response = entry.field("response")?
+        // Requests that failed are kept with a status of 0 or -1.
+        let status = response.field("status")?.as_i64()?
+        if status < 100 { continue }
+        let headers: Vec<(str, str)> = []
+        let list = response.field("headers")?
+        while list.next_elem()? is .Some(h) {
+            let name = h.field("name")?.as_str()?
+            // ":status" and the like are not headers.
+            if name.starts_with(":") || about_sending(std.text.ascii_lower_str(name)) { continue }
+            headers.push((name, h.field("value")?.as_str()?))
+        }
+        let content = response.field("content")?
+        out.push(Recorded {
+            method: request.field("method")?.as_str()?,
+            url: request.field("url")?.as_str()?,
+            answer: bplus.Answer {
+                status: status.to_u64(),
+                body: content.str_or("text", "")?,
+                base64: content.str_or("encoding", "")? == "base64",
+                content_type: content.str_or("mimeType", "text/plain")?,
+                headers,
+            },
+            file: content.str_or("_file", "")?,
+        })
+    }
+    out
+}
+
+/// Answer requests from a HAR file in place of the server. A request with the
+/// same method and URL gets its recorded answers in order, and the last one
+/// from then on. Others that match the pattern fail, or reach the server with
+/// `or_server`.
+pub fn Page.route_from_har(mut p: Page, path: str, pattern: str = "**", or_server: bool = false)
+    needs { Test } fails { bplus.Error } {
+    let text = std.sys.Fs.read_text(path) ?? fail bplus.Error { message: "route_from_har: cannot read $path" }
+    let recorded = try { parse_har(text)? } catch {
+        std.json.Bad { .. } => fail bplus.Error { message: "route_from_har: $path is not a HAR file" },
+    }
+    if !or_server { p.abort_requests(pattern)? }
+    // The latest route for a request goes first, so the last answers go in first.
+    let known: Set<str> = []
+    for k in 0..recorded.len() {
+        let r = recorded[recorded.len() - 1 - k]
+        if !bplus.glob_matches(pattern, r.url) { continue }
+        let answer = r.answer.clone()
+        if !r.file.is_empty() {
+            let file = std.path.join(std.path.parent(path) ?? "", r.file)
+            let bytes = std.sys.Fs.read(file) ?? fail bplus.Error { message: "route_from_har: cannot read $file" }
+            answer.body = std.enc.base64_str(bytes, .Standard)
+            answer.base64 = true
+        }
+        p.bidi.route(bplus.Route {
+            pattern: r.url.clone(), exact: true, method: r.method.clone(), fulfill: true, status: answer.status,
+            body: answer.body, base64: answer.base64, content_type: answer.content_type, headers: answer.headers, remove_headers: [],
+            times: if known.insert("${r.method} ${r.url}") { 0 } else { 1 },
+        })?
+    }
+}

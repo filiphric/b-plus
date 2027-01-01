@@ -1,0 +1,175 @@
+namespace tests
+
+priv const CART: str = r#"
+<button id="load">Load</button><button id="save">Save</button><p id="state">idle</p><pre id="out"></pre>
+<script>
+  const ask = async (method, url, body) => {
+    state.textContent = 'loading';
+    try {
+      const r = await fetch(url, {method, body, headers: body ? {'content-type': 'application/json', 'x-from': 'page'} : {}});
+      out.textContent = r.status + ' ' + await r.text();
+    } catch (e) { out.textContent = 'failed'; }
+    state.textContent = 'done';
+  };
+  load.onclick = () => ask('GET', '/cart.json');
+  save.onclick = () => ask('POST', '/cart.json', JSON.stringify({add: 'eggs'}));
+</script>"#
+
+pub fn network(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("answer in place of the server") { page => try {
+        show(mut page, CART)?
+        page.route("**/cart.json", "{\"items\":[]}")?
+        page.click("#load")?
+        page.expect_text("#out", "200 {\"items\":[]}")?
+        page.unroute("**/cart.json")?
+        page.click("#load")?
+        page.expect_contains("#out", "milk")?
+    } }
+
+    t.test("by method, slowly and only once") { page => try {
+        show(mut page, CART)?
+        page.route_with("**/cart.json", e2e.Mock { method: "POST", status: 201, body: "saved", delay_ms: 300 })?
+        page.click("#save")?
+        page.expect_text("#state", "loading")?
+        page.expect_text("#out", "201 saved")?
+        page.click("#load")?
+        page.expect_contains("#out", "200 {\"items\":[\"milk\"")?
+        page.route_with("**/cart.json", e2e.Mock { status: 503, body: "down", times: 1 })?
+        page.click("#load")?
+        page.expect_text("#out", "503 down")?
+        page.click("#load")?
+        page.expect_contains("#out", "milk")?
+    } }
+
+    t.test("hold a request, look at it and reply") { page => try {
+        show(mut page, CART)?
+        page.hold_requests("**/cart.json")?
+        page.click("#save")?
+        page.expect_text("#state", "loading")?
+        let save = page.held_request("**/cart.json")?
+        e2e.equal(save.request.method, "POST")?
+        e2e.equal(save.request.body, "{\"add\":\"eggs\"}")?
+        page.reply(save, .Fulfill(bplus.Answer { status: 418, body: "teapot", content_type: "text/plain" }))?
+        page.expect_text("#out", "418 teapot")?
+        page.click("#load")?
+        page.reply(page.held_request("**/cart.json")?, .Abort)?
+        page.expect_text("#out", "failed")?
+    } }
+
+    t.test("change what the server answers") { page => try {
+        show(mut page, CART)?
+        page.hold_requests("**/cart.json")?
+        page.click("#load")?
+        let held = page.held_request("**/cart.json")?
+        let answer = page.ask_server(held)?
+        e2e.check(answer.body.contains("bread"), "the server answers with the cart")?
+        answer.body = answer.body.replace("bread", "cake")
+        page.reply(held, .Fulfill(answer))?
+        page.expect_contains("#out", "cake")?
+    } }
+
+    t.test("change a request on its way") { page => try {
+        show(mut page, CART)?
+        page.change_requests("**/cart.json", bplus.Change { method: "GET" })?
+        page.click("#save")?
+        page.expect_contains("#out", "200 {\"items\":[\"milk\"")?
+        page.unroute()?
+        page.hold_requests("**/cart.json")?
+        page.click("#load")?
+        let held = page.held_request("**/cart.json")?
+        held.request.url = "${page.origin()?}/hello.txt"
+        page.reply(held, .Fulfill(page.ask_server(held)?))?
+        page.expect_text("#out", "200 hello from the server")?
+    } }
+
+    t.test("send a request to another URL") { page => try {
+        show(mut page, CART)?
+        let change = bplus.Change { url: "${page.origin()?}/hello.txt" }
+        if page.browser() == "firefox" {
+            refused(try { page.change_requests("**/cart.json", change)? }, "Firefox cannot")?
+            return .Ok(())
+        }
+        page.change_requests("**/cart.json", change)?
+        page.click("#load")?
+        page.expect_text("#out", "200 hello from the server")?
+    } }
+
+    t.test("fail requests") { page => try {
+        show(mut page, CART)?
+        page.abort_requests("**/cart.json")?
+        page.click("#load")?
+        page.expect_text("#out", "failed")?
+    } }
+
+    t.test("wait for a response and read it") { page => try {
+        show(mut page, CART)?
+        let got = page.wait_for_response("**/cart.json") { p => try p.click("#load") }?
+        e2e.check(got.status == 200, "the status is 200, not ${got.status}")?
+        e2e.check(got.body.contains("milk"), "the body '${got.body}' has milk")?
+        e2e.equal(got.header("Content-Type"), "application/json")?
+        page.route_with("**/cart.json", e2e.Mock { method: "POST", status: 201, body: "{}" })?
+        let sent = page.wait_for_request("**/cart.json") { p => try p.click("#save") }?
+        e2e.equal(sent.method, "POST")?
+        e2e.equal(sent.body, "{\"add\":\"eggs\"}")?
+        page.set_action_timeout(300)
+        refused(try { let _ = page.wait_for_response("**/other") { p => try p.click("#load") }? }, "GET http")?
+    } }
+
+    t.test("count requests") { page => try {
+        show(mut page, CART)?
+        page.track_requests()?
+        page.click("#load")?
+        page.expect_requests("**/cart.json", 1)?
+        page.click("#load")?
+        page.expect_requests("**/cart.json", 2)?
+        page.expect_requests("**/other", 0)?
+        e2e.check(page.requests("**/cart.json")?.len() == 2, "both requests are listed")?
+        refused(try { page.expect_requests("**/cart.json", 1)? }, "expected '1', got '2'")?
+    } }
+
+    t.test("save a HAR file and play it back") { page => try {
+        let html = "$CART<button onclick=\"const i = new Image(); i.onload = () => document.title = i.width + 'x' + i.height; i.src = '/dot.png'\">Picture</button>"
+        show(mut page, html)?
+        page.track_requests()?
+        page.route_with("**/cart.json", e2e.Mock { body: "second" })?
+        page.route_with("**/cart.json", e2e.Mock { body: "first", status: 203, times: 1, headers: [("x-part", "1")] })?
+        for text in ["203 first", "200 second"] {
+            page.click("#load")?
+            page.expect_text("#out", text)?
+        }
+        page.click("text=Picture")?
+        page.expect_title("7x5")?
+        page.save_har("test-results/cart.har", "**/{cart.json,dot.png}")?
+
+        page.unroute()?
+        show(mut page, html)?
+        page.route_from_har("test-results/cart.har", "**/{cart.json,hello.txt,dot.png}")?
+        for text in ["203 first", "200 second", "200 second"] {
+            page.click("#load")?
+            page.expect_text("#out", text)?
+        }
+        page.click("text=Picture")?
+        page.expect_title("7x5")?
+        // Nothing was recorded for these.
+        page.click("#save")?
+        page.expect_text("#out", "failed")?
+        page.expect_js("fetch('/hello.txt').then(() => 'answered', () => 'failed')", "failed")?
+        page.unroute()?
+        page.route_from_har("test-results/cart.har", "**", true)?
+        page.expect_js("fetch('/hello.txt').then(r => r.status)", "200")?
+        refused(try { page.route_from_har("site/hello.txt")? }, "not a HAR file")?
+    } }
+
+    t.test("what the page logs") { page => try {
+        show(mut page, "<button onclick=\"console.warn('careful', 1); setTimeout(() => { setTimeout(() => { document.title = 'thrown' }); throw Error('boom') })\">Go</button>")?
+        page.expect_no_errors()?
+        page.click("button")?
+        page.expect_js("document.title", "thrown")?
+        let entries = page.console()?
+        e2e.check(entries.len() == 2, "two things are logged, not ${entries.len()}")?
+        e2e.equal(entries[0].level, "warn")?
+        e2e.check(entries[0].text.contains("careful"), "the warning has its text")?
+        e2e.check(entries[1].uncaught, "the error is not caught")?
+        refused(try { page.expect_no_errors()? }, "boom")?
+    } }
+}

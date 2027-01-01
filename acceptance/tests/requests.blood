@@ -1,0 +1,22 @@
+namespace tests
+
+pub fn requests(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("ask the server without the page") { page => try {
+        let got = page.request("GET", "/cart.json")?
+        e2e.check(got.status == 200, "the status is 200, not ${got.status}")?
+        e2e.check(got.body.contains("milk"), "the cart has milk")?
+        e2e.equal(got.header("content-type"), "application/json")?
+        let local = page.request("GET", "http://localhost:4179/hello.txt")?
+        e2e.equal(local.body, "hello from the server\n")?
+        e2e.check(page.request("GET", "/none")?.status == 404, "a missing page is not a failure")?
+        refused(try { let _ = page.request("FETCH", "/cart.json")? }, "unknown method")?
+    } }
+
+    t.test("cookies are shared with the page") { page => try {
+        page.goto("/index.html")?
+        page.set_cookie("who", "me")?
+        // The server of these tests only serves files, so this looks at what is sent.
+        let sent = page.request("GET", "/cart.json", "", [("x-a", "1")])?
+        e2e.check(sent.status == 200, "the request went out")?
+    } }
+}

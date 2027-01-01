@@ -28,6 +28,13 @@ priv fn checks() -> str {
         const hit = inside && deepest(Math.floor((left+right)/2), Math.floor((top+bottom)/2));
         return {left,right,top,bottom,inside,hit};
       }
+      // A point given from the element's corner, inside its border.
+      function spot(el, r, at) {
+        const x = r.left + el.clientLeft + at.x, y = r.top + el.clientTop + at.y;
+        const inside = x >= 0 && x < innerWidth && y >= 0 && y < innerHeight;
+        const hit = inside && deepest(Math.floor(x), Math.floor(y));
+        return {left: x, right: x, top: y, bottom: y, inside, hit};
+      }
       // Hit testing and containment look through open shadow roots.
       function deepest(x, y) {
         let hit = document.elementFromPoint(x, y);

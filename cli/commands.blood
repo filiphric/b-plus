@@ -227,7 +227,7 @@ priv fn capture(mut page: bplus.Client, mut s: Session, context: str, root: str,
     page.select(context)
     let next = s.next_ref
     let arguments = "[{\"type\":\"number\",\"value\":$next},{\"type\":\"string\",\"value\":\"$prefix\"},{\"type\":\"boolean\",\"value\":$boxes},{\"type\":\"number\",\"value\":$limit}]"
-    let remote = page.call_function(recorder.snapshot_function(root), arguments)?
+    let remote = page.call_function(bplus.snapshot_function(root), arguments)?
     let found = try { parse_capture(remote)? } catch {
         std.json.Bad { .. } => fail Failure { message: "unexpected snapshot reply" },
     }
@@ -432,7 +432,14 @@ priv fn missing_ref(text: str) -> str {
     "Ref $text not found in the current page snapshot. Try capturing new snapshot."
 }
 
-/// Find the element a target names. The page is left selected on its context.
+priv fn describe(mut page: bplus.Client, query: bplus.Query) -> str needs { Driving } fails { Failure } {
+    try { eval_text(mut page, describe_atom(query.function))? } catch {
+        bplus.Error { message } => fail Failure { message: "invalid target ${query.label}: $message" },
+    }
+}
+
+/// Find the element a target names. The page is left selected on its context,
+/// which is a frame's for a ref or a frameLocator into one.
 pub fn resolve(mut page: bplus.Client, mut s: Session, text: str) -> Resolved needs { Driving } fails { bplus.Error, Failure } {
     let t = bplus.parse_target(text)
     use_tab(mut page, mut s)?
@@ -442,9 +449,12 @@ pub fn resolve(mut page: bplus.Client, mut s: Session, text: str) -> Resolved ne
         s.current.clone()
     }
     page.select(context)
-    let function = bplus.target_function(t)
-    let described = try { eval_text(mut page, describe_atom(function))? } catch {
-        bplus.Error { message } => fail Failure { message: "invalid target $text: $message" },
+    let query = bplus.Query { function: bplus.target_function(t), label: text.clone(), framed: false }
+    let described = describe(mut page, query)?
+    if described == "frame" {
+        query = page.enter(query)?
+        context = page.context()?
+        described = describe(mut page, query)?
     }
     let parts = std.text.splitn(described, "\n", 2)
     let count = parts[0].clone()
@@ -453,7 +463,7 @@ pub fn resolve(mut page: bplus.Client, mut s: Session, text: str) -> Resolved ne
     if count != "0" && count != "1" {
         fail Failure { message: "strict mode violation: \"$text\" matches $count elements. Use a ref from the snapshot, or a locator with .first() or .nth()." }
     }
-    Resolved { query: bplus.Query { function, label: text.clone() }, context, selector }
+    Resolved { query, context, selector }
 }
 
 /// The target in the printed code: what was typed. A test cannot use a ref, so
@@ -524,7 +534,7 @@ priv fn click(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: Re
     after_action(mut page, mut s, inv, mut r, mark, tabs)?
 }
 
-priv fn normalize_url(url: str) -> str {
+fn normalize_url(url: str) -> str {
     if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") || url.starts_with("file:") { return url.clone() }
     if url.starts_with("localhost") || url.starts_with("127.") || url.starts_with("[::1]") { return "http://$url" }
     "https://$url"
@@ -791,7 +801,7 @@ priv fn dialog(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r: R
     let tabs = s.tabs.len()
     page.handle_prompt(accept, text, open.context)?
     s.dialog = .None
-    // The click that raised the dialog left its event guard installed.
+    // A dialog that opened before the click was over left the click's guard.
     page.select(open.context)
     try { let _ = page.call_function("() => globalThis.__bplusFinish?.()")? } catch { bplus.Error { .. } => drain(mut page, mut s) }
     page.select(s.current)
@@ -873,7 +883,7 @@ priv fn snapshot(mut page: bplus.Client, mut s: Session, inv: Invocation, mut r:
     } else {
         let res = resolve(mut page, mut s, target)?
         let t = bplus.parse_target(target)
-        let prefix = if t.frame > 0 { "f${t.frame}" } else { "" }
+        let prefix = if t.frame > 0 { "f${t.frame}" } else if res.context != s.current { frame_prefix(mut s, res.context) } else { "" }
         yaml = capture(mut page, mut s, res.context, res.query.function, prefix, boxes, limit)?
         report_page(mut page, mut s, mut r)?
         s.last_yaml = ""

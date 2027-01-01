@@ -89,7 +89,7 @@ priv struct Planned { suite: str, title: str }
 
 /// Which tests the arguments choose, as the runner's options. A filter also
 /// chooses the suites of the test files whose path contains it.
-priv fn selection(inv: Invocation, root: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+priv fn selection(inv: Invocation, s: Settings, root: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
     let out: Vec<str> = []
     let suites = if inv.args.is_empty() { Vec<SuiteFn>.new() } else { discover(root)? }
     for text in inv.args {
@@ -104,9 +104,11 @@ priv fn selection(inv: Invocation, root: str) -> Vec<str> needs { std.sys.Fs } f
             }
         }
     }
-    for text in inv.all("grep") {
-        out.push("--grep")
-        out.push(text.clone())
+    for list in [("--grep", inv.all("grep")), ("--grep", s.grep.clone()), ("--grep-invert", inv.all("grep-invert")), ("--grep-invert", s.grep_invert.clone())] {
+        for text in list.1 {
+            out.push(list.0.clone())
+            out.push(text.clone())
+        }
     }
     out
 }
@@ -150,13 +152,18 @@ priv fn apply_options(mut s: Settings, inv: Invocation) needs { std.sys.Env } fa
     if inv.value("action-timeout") is .Some(n) { s.action_timeout_s = std.num.max(1, count_number(n)?) }
     if inv.flag("headed") { s.headed = true }
     if inv.value("retries") is .Some(n) { s.retries = count_number(n)? }
+    if inv.value("browser") is .Some(name) { use_browser(mut s, name)? }
+    if inv.value("device") is .Some(name) { use_device(mut s, name)? }
+    if inv.value("video") is .Some(mode) { s.video = recording_mode("--video", mode, video_modes())? }
+    if inv.value("trace") is .Some(mode) { s.trace = if mode == "run" { "" } else { recording_mode("--trace", mode, trace_modes())? } }
+    if !s.video.is_empty() && s.browser != "firefox" { fail Failure { message: "only Firefox can film tests: WebDriver BiDi in Chrome has no screencast. Use --trace for a recording of every step" } }
     let from_env = env("B_PLUS_BASE_URL")
     if inv.value("base-url") is .Some(url) { s.base_url = url.clone() } else if !from_env.is_empty() { s.base_url = from_env }
     if s.base_url.is_empty() { s.base_url = s.server_url.clone() }
 }
 
 /// ChromeDriver and the Chrome it starts, downloading them the first time.
-priv fn ensure_browser() -> (str, str)
+fn ensure_browser() -> (str, str)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
     let (driver, chrome) = browser_binaries()?
     if !driver.is_empty() { return (driver, chrome) }
@@ -172,7 +179,7 @@ priv fn capabilities(chrome: str, s: Settings) -> str needs { std.sys.Fs } {
     "{\"capabilities\":{\"alwaysMatch\":{\"browserName\":\"chrome\",\"webSocketUrl\":true,\"unhandledPromptBehavior\":\"ignore\",\"goog:chromeOptions\":$options}}}"
 }
 
-priv fn interrupted(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+fn interrupted(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
     try { std.sys.Signals.try_recv(watcher)? is .Some(_) } catch { std.sys.IoError { .. } => false }
 }
 
@@ -239,16 +246,30 @@ priv struct Plan {
     output: str,
     /// .b-plus/ of the project, for logs and reports.
     work: str,
+    /// Tells the files of this project's workers from those of others.
+    tag: str = "",
     chosen: Vec<str>,
     total: u64,
     suites: u64,
+    /// The part of the suites to run, and how many parts there are.
+    shard: u64 = 0,
+    shards: u64 = 1,
+    root: str,
+    /// Firefox, when the tests run in it.
+    firefox: str = "",
+    update_snapshots: bool = false,
 }
 
+priv fn Plan.report_file(p: Plan, worker: u64) -> str { std.path.join(p.work, "report-${p.tag}$worker.json") }
+
+/// Where the Firefox of a worker keeps its data while it runs.
+priv fn Plan.profile(p: Plan, worker: u64) -> str { std.path.join(p.work, "firefox-${p.tag}$worker") }
+
 /// The options every run of the compiled tests gets.
-priv fn session_args(plan: Plan, s: Settings, driver: str) -> Vec<str> {
+priv fn session_args(plan: Plan, s: Settings, driver: str, worker: u64 = 0) -> Vec<str> {
     let out: Vec<str> = [
         "--driver", driver.clone(),
-        "--caps", std.path.join(plan.work, "caps.json"),
+        "--caps", std.path.join(plan.work, "caps-${plan.tag}.json"),
         "--name", plan.name.clone(),
         "--output", plan.output.clone(),
         "--timeout", "${s.timeout_s * 1000}",
@@ -262,6 +283,12 @@ priv fn session_args(plan: Plan, s: Settings, driver: str) -> Vec<str> {
     if s.retries > 0 {
         out.push("--retries")
         out.push("${s.retries}")
+    }
+    for a in look_args(s, plan.root) { out.push(a.clone()) }
+    for a in ["--snapshots", std.path.join(plan.root, "snapshots")] { out.push(a.clone()) }
+    if plan.update_snapshots { out.push("--update-snapshots") }
+    if !plan.firefox.is_empty() {
+        for a in ["--firefox", plan.firefox.clone(), "--profile", plan.profile(worker)] { out.push(a.clone()) }
     }
     out
 }
@@ -311,16 +338,17 @@ priv fn run_workers(plan: Plan, s: Settings, driver: str, workers: u64, trace_di
     let running: Vec<std.sys.IoChild> = []
     let problem = ""
     for i in 0..workers {
-        let args = session_args(plan, s, driver)
+        let args = session_args(plan, s, driver, i)
         if trace_dir.is_empty() { args.push("--run") } else {
             args.push(if debug { "--debug" } else { "--trace" })
             args.push(trace_dir.clone())
         }
         args.push("--report")
-        args.push(std.path.join(plan.work, "report-$i.json"))
-        if workers > 1 {
+        args.push(plan.report_file(i))
+        if workers > 1 || plan.shards > 1 {
+            // Every shards-th suite is ours, and every workers-th of those is its.
             args.push("--shard")
-            args.push("$i/$workers")
+            args.push("${i * plan.shards + plan.shard}/${workers * plan.shards}")
         }
         for a in plan.chosen { args.push(a.clone()) }
         match move try { spawn_worker(plan, args)? } {
@@ -351,25 +379,29 @@ priv fn run_workers(plan: Plan, s: Settings, driver: str, workers: u64, trace_di
 }
 
 @derive(std.Json)
-priv struct WorkerReport { results: Vec<PastResult> = [] }
+priv struct WorkerReport { results: Vec<WorkerResult> = [] }
 
 priv fn seconds(ms: u64) -> str {
     if ms < 1000 { "${ms}ms" } else { "${ms / 1000}.${ms % 1000 / 100}s" }
 }
 
 /// What the workers reported.
-priv fn worker_results(plan: Plan, workers: u64) -> Vec<PastResult> needs { std.sys.Fs } {
-    let results: Vec<PastResult> = []
+priv fn worker_results(plan: Plan, s: Settings, workers: u64) -> Vec<WorkerResult> needs { std.sys.Fs } {
+    let out: Vec<WorkerResult> = []
     for i in 0..workers {
-        let text = std.sys.Fs.read_text(std.path.join(plan.work, "report-$i.json")) ?? ""
+        let text = std.sys.Fs.read_text(plan.report_file(i)) ?? ""
         let report = try { std.json.decode<WorkerReport>(text)? } catch { std.json.Bad { .. } => continue }
-        results.append_cloned(report.results)
+        for r in report.results {
+            let result = r.clone()
+            result.project = s.name.clone()
+            out.push(result)
+        }
     }
-    results
+    out
 }
 
 /// Add up the results. Returns whether every test passed or was skipped.
-priv fn summarize(plan: Plan, results: Vec<PastResult>, ms: u64, cut_short: bool) -> bool
+priv fn summarize(total: u64, results: Vec<WorkerResult>, ms: u64, cut_short: bool) -> bool
     needs { std.sys.Env, std.sys.Stdio } {
     let color = std.sys.Stdio.is_tty(1) && env("NO_COLOR").is_empty()
     let failed: Vec<str> = []
@@ -380,11 +412,11 @@ priv fn summarize(plan: Plan, results: Vec<PastResult>, ms: u64, cut_short: bool
         match r.status {
             "passed" => passed += 1,
             "skipped" => skipped += 1,
-            "flaky" => flaky.push("${r.suite} › ${r.title}"),
-            _ => failed.push("${r.suite} › ${r.title}"),
+            "flaky" => flaky.push(r.full_name()),
+            _ => failed.push(r.full_name()),
         }
     }
-    let missing = plan.total - std.num.min(plan.total, passed + skipped + flaky.len() + failed.len())
+    let missing = total - std.num.min(total, passed + skipped + flaky.len() + failed.len())
     let out = "\n"
     if !failed.is_empty() {
         out.push("  ${paint("${failed.len()} failed", "31", color)}\n")
@@ -402,12 +434,19 @@ priv fn summarize(plan: Plan, results: Vec<PastResult>, ms: u64, cut_short: bool
     failed.is_empty() && missing == 0
 }
 
+/// A result as the history keeps it. The [[project]] goes with the suite, so
+/// each project's run of a test has a history of its own.
+priv fn past_result(r: WorkerResult) -> PastResult {
+    let suite = if r.project.is_empty() { r.suite.clone() } else { "[${r.project}] ${r.suite}" }
+    PastResult { suite, title: r.title.clone(), status: r.status.clone(), ms: r.ms, retries: r.retries, error: r.error.clone() }
+}
+
 /// Add a run to the history. A run that ends before its first result says
 /// nothing about the tests.
-priv fn remember(root: str, plan: Plan, retries: u64, started_ms: u64, ms: u64, move results: Vec<PastResult>)
+priv fn remember(root: str, planned: u64, retries: u64, started_ms: u64, ms: u64, results: Vec<WorkerResult>)
     needs { std.sys.Fs, std.sys.Stdio } {
     if results.is_empty() { return }
-    let run = PastRun { started_ms, ms, retries, planned: plan.total, results }
+    let run = PastRun { started_ms, ms, retries, planned, results: [past_result(r) for r in results] }
     try { record_run(root, run)? } catch {
         Failure { message } => std.sys.Stdio.eprintln("b-plus: the results were not kept: $message"),
     }
@@ -480,51 +519,121 @@ priv fn run_ui(plan: Plan, s: Settings, driver: str, root: str, watcher: std.sys
     }
 }
 
-/// Remove the screenshots and recording of the previous run.
+/// Remove the screenshots, videos and recordings of the previous run.
 priv fn clear_results(dir: str) needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
     for entry in entries {
-        if entry.name.ends_with(".png") { std.sys.Fs.remove(std.path.join(dir, entry.name)) ?? () }
+        if entry.name.ends_with(".png") || entry.name.ends_with(".webm") { std.sys.Fs.remove(std.path.join(dir, entry.name)) ?? () }
     }
-    std.sys.Fs.remove_tree(std.path.join(dir, "trace")) ?? ()
+    for name in ["trace", "traces", "downloads"] { std.sys.Fs.remove_tree(std.path.join(dir, name)) ?? () }
 }
 
-/// Run the tests with a browser and web server around them.
-priv fn run_in_browser(plan: Plan, s: Settings, root: str, inv: Invocation, watcher: std.sys.SignalWatcher) -> u8
+/// End the Firefox of workers that did not get to do it themselves.
+priv fn reap_firefox(plan: Plan, workers: u64) needs { std.sys.Fs, std.sys.Process } {
+    if plan.firefox.is_empty() { return }
+    for i in 0..workers {
+        let profile = plan.profile(i)
+        if !exists(profile) { continue }
+        let _ = run_tool(plan.runner, ["--quit", profile.clone()]) ?? ""
+        std.sys.Fs.remove_tree(profile) ?? ()
+    }
+}
+
+/// Start ChromeDriver, unless there is none because every project uses Firefox.
+priv fn maybe_driver(driver: str, log: str) -> (Option<std.sys.IoChild>, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { Failure } {
+    if driver.is_empty() { return (.None, "") }
+    let (process, url) = start_chromedriver(driver, log)?
+    (.Some(move process), url)
+}
+
+/// A plan and the settings it is for.
+priv struct Part { plan: Plan, settings: Settings }
+
+priv fn workers_for(part: Part, inv: Invocation) -> u64 needs { std.sys.Env, std.sys.Process } {
+    // A recording of the run is one timeline, so it runs one test at a time.
+    if inv.flag("debug") || inv.value("trace") == .Some("run") { return 1 }
+    let wanted = if part.settings.workers > 0 { part.settings.workers } else { std.num.max(1, cores() / 2) }
+    std.num.max(1, std.num.min(wanted, part.plan.suites))
+}
+
+/// Run the tests with a browser and web server around them, one project after
+/// the other.
+priv fn run_in_browser(parts: Vec<Part>, root: str, inv: Invocation, watcher: std.sys.SignalWatcher) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
     fails { Failure } {
-    let (driver, chrome) = ensure_browser()?
-    let results = std.path.join(root, "test-results")
-    make_dirs(results)?
-    clear_results(results)
-    let _ = write_text(std.path.join(plan.work, "caps.json"), capabilities(chrome, s))?
+    let chrome_wanted = parts.any({ part => part.settings.browser == "chrome" })
+    let (driver, chrome) = if chrome_wanted { ensure_browser()? } else { ("", "") }
+    let results_dir = std.path.join(root, "test-results")
+    make_dirs(results_dir)?
+    clear_results(results_dir)
+    for part in parts {
+        let s = part.settings.clone()
+        if !s.name.is_empty() { clear_results(std.path.join(results_dir, s.name)) }
+        make_dirs(resolve_path(inv.cwd, part.plan.output))?
+        if s.browser == "chrome" {
+            let _ = write_text(std.path.join(part.plan.work, "caps-${part.plan.tag}.json"), capabilities(chrome, s))?
+        }
+    }
 
-    let server = start_server(s, root, std.path.join(results, "web-server.log"), watcher)?
+    let server = start_server(parts[0].settings, root, std.path.join(results_dir, "web-server.log"), watcher)?
     defer stop(move server)
-    let (driver_process, url) = start_chromedriver(driver, std.path.join(plan.work, "chromedriver.log"))?
-    defer driver_process.abort()
+    let (driver_process, url) = maybe_driver(driver, std.path.join(parts[0].plan.work, "chromedriver.log"))?
+    defer stop(move driver_process)
 
-    if inv.flag("ui") { return run_ui(plan, s, url, root, watcher)? }
+    if inv.flag("ui") {
+        if parts.len() > 1 { say("The window runs one project, here ${parts[0].settings.name}. Choose another with --project.") }
+        return run_ui(parts[0].plan, parts[0].settings, url, root, watcher)?
+    }
 
-    let tracing = inv.flag("trace") || inv.flag("debug")
-    let wanted = if s.workers > 0 { s.workers } else { std.num.max(1, cores() / 2) }
-    // A recording is one timeline, so it runs one test at a time.
-    let workers = if tracing { 1 } else { std.num.max(1, std.num.min(wanted, plan.suites)) }
-    for i in 0..workers { std.sys.Fs.remove(std.path.join(plan.work, "report-$i.json")) ?? () }
-    say("Running ${plural(plan.total, "test")} using ${plural(workers, "worker")}\n")
-    if tracing && s.retries > 0 { say("A recording runs each test once, without retries.\n") }
+    // --debug records the run as one timeline too, as text an agent reads.
+    let debug = inv.flag("debug")
+    let tracing = debug || inv.value("trace") == .Some("run")
+    let total: u64 = 0
+    for part in parts { total += part.plan.total }
+    let most: u64 = 0
+    for part in parts { most = std.num.max(most, workers_for(part, inv)) }
+    let across = if parts.len() > 1 { " for ${parts.len()} projects" } else { "" }
+    say("Running ${plural(total, "test")}$across using ${plural(most, "worker")}\n")
+    if tracing && parts.any({ part => part.settings.retries > 0 }) { say("A recording runs each test once, without retries.\n") }
+
     let started_ms = (std.time.wall_ns() / 1_000_000).to_u64()
     let began = std.sys.Clock.now()
-    let trace_dir = if tracing { std.path.join(plan.output, "trace") } else { "" }
-    let ending = run_workers(plan, s, url, workers, trace_dir, inv.flag("debug"), watcher)?
+    let results: Vec<WorkerResult> = []
+    let recordings: Vec<str> = []
+    let worst = Ending.Finished
+    for part in parts {
+        if part.plan.total == 0 { continue }
+        let workers = workers_for(part, inv)
+        for i in 0..workers { std.sys.Fs.remove(part.plan.report_file(i)) ?? () }
+        let trace_dir = if tracing { std.path.join(part.plan.output, "trace") } else { "" }
+        if tracing { recordings.push(trace_dir.clone()) }
+        let ending = try { run_workers(part.plan, part.settings, url, workers, trace_dir, debug, watcher)? }
+        reap_firefox(part.plan, workers)
+        for r in worker_results(part.plan, part.settings, workers) { results.push(r.clone()) }
+        match ending? {
+            .Interrupted => {
+                worst = Ending.Interrupted
+                break
+            },
+            .Crashed => { worst = Ending.Crashed },
+            .Finished => {},
+        }
+    }
     let ms = (std.sys.Clock.now() - began) / 1_000_000
-    let results = worker_results(plan, workers)
-    let passed = summarize(plan, results, ms, ending is .Interrupted)
-    let troubled = results.any({ r => r.status == "failed" || r.status == "flaky" })
-    remember(root, plan, if tracing { 0 } else { s.retries }, started_ms, ms, move results)
-    if inv.flag("debug") { say("\n  Recording: b-plus trace failures --dir $trace_dir") } else if tracing { say("\n  Recording: b-plus show-trace $trace_dir") }
-    if troubled { say("\n  Over past runs: b-plus results") }
-    match ending {
+    let passed = summarize(total, results, ms, worst is .Interrupted)
+    let retries: u64 = 0
+    if !tracing { for part in parts { retries = std.num.max(retries, part.settings.retries) } }
+    remember(root, total, retries, started_ms, ms, results)
+    for dir in recordings {
+        if debug { say("\n  Recording: b-plus trace failures --dir $dir") } else { say("\n  Recording: b-plus show-trace $dir") }
+    }
+    if results.any({ r => r.status == "failed" || r.status == "flaky" }) { say("\n  Over past runs: b-plus results") }
+    let junit = if inv.value("junit") is .Some(path) { resolve_path(inv.cwd, path) }
+        else if parts[0].settings.junit.is_empty() { "" }
+        else { resolve_path(root, parts[0].settings.junit) }
+    if !junit.is_empty() { let _ = write_text(junit, junit_xml(results))? }
+    match worst {
         .Interrupted => 130,
         .Finished => if passed { 0 } else { 1 },
         .Crashed => 1,
@@ -534,37 +643,75 @@ priv fn run_in_browser(plan: Plan, s: Settings, root: str, inv: Invocation, watc
 pub fn run_tests(inv: Invocation) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
     fails { Failure } {
-    if inv.flag("debug") && (inv.flag("ui") || inv.flag("trace") || inv.flag("list")) {
+    if inv.flag("debug") && (inv.flag("ui") || inv.value("trace") is .Some(_) || inv.flag("list")) {
         fail Failure { message: "--debug cannot be combined with --ui, --trace or --list" }
     }
     if inv.flag("ui") { let _ = require_viewer()? }
     let project = find_project(inv.cwd, inv.value("config") ?? "")?
-    let settings = project.settings.clone()
-    apply_options(mut settings, inv)?
     let root = project.root.clone()
+    let (shard, shards) = shard_option(inv)?
+    let chosen = chosen_settings(project, inv)?
+    for i in 0..chosen.len() { apply_options(mut chosen[i], inv)? }
+    let firefox = ""
+    if chosen.any({ s => s.browser == "firefox" }) {
+        firefox = firefox_binary("")
+        if firefox.is_empty() { fail Failure { message: "Firefox not found. Install it, or set BPLUS_FIREFOX to its binary." } }
+    }
     let runner = build_tests(root)?
-    let chosen = selection(inv, root)?
-    let listing = list_tests(runner, chosen)?
-    let total = listing.tests.len()
+    let parts: Vec<Part> = []
+    let total: u64 = 0
+    for i in 0..chosen.len() {
+        let s = chosen[i].clone()
+        let options = selection(inv, s, root)?
+        let listed = options.clone()
+        if shards > 1 {
+            listed.push("--shard")
+            listed.push("$shard/$shards")
+        }
+        let listing = list_tests(runner, listed)?
+        if inv.flag("list") {
+            let prefix = if s.name.is_empty() { "" } else { "[${s.name}] " }
+            for t in listing.tests { say("  $prefix${t.suite} › ${t.title}") }
+        }
+        total += listing.tests.len()
+        let output = std.path.join(root, "test-results")
+        parts.push(Part {
+            settings: s.clone(),
+            plan: Plan {
+                runner: runner.clone(),
+                name: project_name(root),
+                output: shown_path(inv.cwd, if s.name.is_empty() { output } else { std.path.join(output, s.name) }),
+                work: std.path.join(root, ".b-plus"),
+                tag: if chosen.len() == 1 { "" } else { "$i-" },
+                chosen: options,
+                total: listing.tests.len(),
+                suites: suite_count(listing.tests),
+                shard, shards,
+                root: root.clone(),
+                firefox: if s.browser == "firefox" { firefox.clone() } else { "" },
+                update_snapshots: inv.flag("update-snapshots"),
+            },
+        })
+    }
     if inv.flag("list") {
-        for t in listing.tests { say("  ${t.suite} › ${t.title}") }
-        say("Total: ${plural(total, "test")} in ${plural(suite_count(listing.tests), "suite")}")
+        let suites: u64 = 0
+        for part in parts { suites = std.num.max(suites, part.plan.suites) }
+        let across = if parts.len() > 1 { " for ${parts.len()} projects" } else { "" }
+        say("Total: ${plural(total, "test")} in ${plural(suites, "suite")}$across")
         return if total == 0 { 1 } else { 0 }
     }
-    if total == 0 && !inv.flag("ui") { fail Failure { message: "no tests match" } }
-    let plan = Plan {
-        runner,
-        name: project_name(root),
-        output: shown_path(inv.cwd, std.path.join(root, "test-results")),
-        work: std.path.join(root, ".b-plus"),
-        chosen: move chosen,
-        total,
-        suites: suite_count(listing.tests),
+    if total == 0 && !inv.flag("ui") {
+        // More machines than suites leave some without work.
+        if shards > 1 {
+            say("No tests for part ${shard + 1} of $shards")
+            return 0
+        }
+        fail Failure { message: "no tests match" }
     }
     let watcher = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch {
         std.sys.IoError { kind, .. } => fail Failure { message: "cannot watch for signals: ${io_reason(kind)}" },
     }
-    let outcome: Result<u8, Failure> = try { run_in_browser(plan, settings, root, inv, watcher)? }
+    let outcome: Result<u8, Failure> = try { run_in_browser(parts, root, inv, watcher)? }
     std.sys.Signals.close(move watcher) ?? ()
     match move outcome {
         .Ok(code) => code,

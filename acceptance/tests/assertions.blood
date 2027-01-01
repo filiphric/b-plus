@@ -1,0 +1,90 @@
+namespace tests
+
+priv const FORM: str = r#"
+<style>.hot { color: rgb(255, 0, 0) }</style>
+<h1 class="big hot" data-kind="title">Hello <b>there</b></h1>
+<input id="name" value="Ann"><input id="empty"><input id="locked" readonly value="x">
+<button id="save" disabled aria-label="Save the form">S</button>
+<label><input type="checkbox" id="ok"> Agree</label>
+<ul><li>one</li><li>two</li></ul>
+<nav aria-label="Main"><a href="/a">A</a><a href="/b">B</a></nav>
+<p id="late" hidden></p>
+<script>setTimeout(() => { late.hidden = false; late.textContent = 'Ready 42'; save.disabled = false; ok.checked = true; name.focus(); }, 250)</script>"#
+
+pub fn assertions(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("texts") { page => try {
+        page.set_content(FORM)?
+        page.expect_text("h1", "Hello there")?
+        page.expect_not_text("h1", "Hello")?
+        page.expect_contains("h1", "there")?
+        page.expect_not_contains("h1", "bye")?
+        page.expect_matches("#late", "Ready \\d+")?
+        page.expect_matches("h1", "/^hello/i")?
+        page.expect_texts("li", ["one", "two"])?
+        refused(try { page.set_action_timeout(200)
+            page.expect_texts("li", ["two", "one"])? }, "expected '[\"two\",\"one\"]', got '[\"one\",\"two\"]'")?
+    } }
+
+    t.test("states") { page => try {
+        page.set_content(FORM)?
+        page.expect_visible("#late")?
+        page.expect_enabled("#save")?
+        page.expect_checked("#ok")?
+        page.expect_editable("#name")?
+        page.expect_editable("#locked", false)?
+        page.expect_empty("#empty")?
+        page.expect_empty("#name", false)?
+        page.expect_attached("#empty")?
+        page.expect_attached("#none", false)?
+        page.expect_hidden("#none")?
+        page.click("#name")?
+        page.expect_focused("#name")?
+        page.expect_focused("#empty", false)?
+    } }
+
+    t.test("attributes, classes, styles and values") { page => try {
+        page.set_content(FORM)?
+        page.expect_attribute("h1", "data-kind", "title")?
+        page.expect_not_attribute("h1", "data-kind", "other")?
+        page.expect_no_attribute("h1", "hidden")?
+        page.expect_class("h1", "hot")?
+        page.expect_not_class("h1", "cold")?
+        page.expect_css("h1", "color", "rgb(255, 0, 0)")?
+        page.expect_value("#name", "Ann")?
+        page.expect_not_value("#name", "Bob")?
+        page.expect_js("document.querySelectorAll('li').length", "2")?
+    } }
+
+    t.test("roles, names and snapshots") { page => try {
+        page.set_content(FORM)?
+        page.expect_role("nav", "navigation")?
+        page.expect_accessible_name("#save", "Save the form")?
+        page.expect_snapshot("body", """
+            - heading "Hello there" [level=1]
+            - list:
+              - listitem: one
+            - navigation "Main":
+              - link "B"
+        """)?
+        page.set_action_timeout(200)
+        refused(try { page.expect_snapshot("ul", "- listitem: three")? }, "listitem: two")?
+        refused(try { page.expect_snapshot("ul", "listitem")? }, "cannot read this snapshot line")?
+    } }
+
+    t.test("the page's address and title") { page => try {
+        page.goto("/index.html?a=1")?
+        page.expect_title("Home")?
+        page.expect_url("/index.html?a=1")?
+        page.expect_url("**/index.html*")?
+        page.expect_not_url("**/other*")?
+        page.set_action_timeout(200)
+        refused(try { page.expect_url("/other")? }, "index.html")?
+    } }
+
+    t.test("check and equal") { page => try {
+        page.set_content(FORM)?
+        e2e.equal(page.text("h1")?, "Hello there")?
+        refused(try { e2e.equal("a", "b")? }, "expected 'b', got 'a'")?
+        refused(try { e2e.check("a" == "b", "a is b")? }, "a is b")?
+    } }
+}

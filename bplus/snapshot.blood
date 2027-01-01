@@ -1,4 +1,4 @@
-namespace recorder
+namespace bplus
 
 // The accessibility snapshot runs in the page, in the same BiDi sandbox as the
 // b-plus actionability atoms, so refs resolve to live elements. Its rules follow
@@ -279,9 +279,148 @@ priv fn snapshot_body() -> str {
 }
 
 /// The snapshot function, rooted at what `root` (a query function, or "") finds.
+/// With `redact` true it shows password fields as [redacted].
 pub fn snapshot_function(root: str) -> str {
-    let helpers = bplus.aria_helpers()
+    let helpers = aria_helpers()
     let body = snapshot_body()
     let start = if root.is_empty() { "document.body || document.documentElement" } else { "($root)()[0]" }
     "(next, prefix, boxes, maxDepth, redact = false) => {\n$helpers\n  const root = $start;\n$body\n}"
+}
+
+/// Compares a snapshot with an expected one: `outline.of(yaml)` reads either,
+/// `outline.has(tree, wanted)` tells whether the wanted lines occur in it, in
+/// this order, with other lines allowed between them, and `outline.text(tree)`
+/// writes the lines back without refs and unnamed containers.
+pub fn outline_library() -> str {
+    r#"
+  const outline = (() => {
+    const pattern = text => {
+      const m = /^\/(.+)\/([a-z]*)$/s.exec(text);
+      if (!m) return null;
+      try { return new RegExp(m[1], m[2]); } catch { return null; }
+    };
+    const plain = text => {
+      text = text.trim();
+      if (text.length > 1 && text[0] === '"' && text.endsWith('"')) {
+        return text.slice(1, -1).replace(/\\(x[0-9a-f]{2}|.)/gi, (_, c) =>
+          c.length > 1 ? String.fromCharCode(parseInt(c.slice(1), 16)) : ({n: '\n', t: '\t', r: '\r', b: '\b', f: '\f'})[c] ?? c);
+      }
+      if (text.length > 1 && text[0] === "'" && text.endsWith("'")) return text.slice(1, -1).replace(/''/g, "'");
+      return text;
+    };
+    const squash = text => text.replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim();
+    // role "name" [state]: text
+    const entry = (line, wrong) => {
+      const node = {role: '', name: undefined, states: {}, props: {}, children: []};
+      let value;
+      if (line[0] === "'") {
+        const m = /^'((?:[^']|'')*)'\s*(?::(.*))?$/s.exec(line) ?? wrong();
+        line = m[1].replace(/''/g, "'");
+        value = m[2];
+      }
+      const role = /^[\w\/-]+/.exec(line) ?? wrong();
+      node.role = role[0];
+      let rest = line.slice(role[0].length).trimStart();
+      while (rest) {
+        let m;
+        if ((m = /^"((?:[^"\\]|\\.)*)"\s*/.exec(rest))) node.name = JSON.parse('"' + m[1] + '"');
+        else if (value === undefined && (m = /^:(.*)$/s.exec(rest))) value = m[1];
+        else if ((m = /^\/((?:[^\/\\]|\\.)+)\/([a-z]*)\s*/.exec(rest))) node.name = pattern(m[0].trim()) ?? wrong();
+        else if ((m = /^\[([\w-]+)(?:=([^\]]*))?\]\s*/.exec(rest))) node.states[m[1]] = m[2] ?? 'true';
+        else wrong();
+        rest = rest.slice(m[0].length);
+      }
+      value = value === undefined ? '' : value.trim();
+      return {node, value};
+    };
+    const of = yaml => {
+      const root = {role: 'fragment', states: {}, props: {}, children: []};
+      const open = [{indent: -1, node: root}];
+      for (const line of yaml.split('\n')) {
+        if (!line.trim() || line.trim().startsWith('#')) continue;
+        const wrong = () => { throw Object.assign(new Error('cannot read this snapshot line: ' + line.trim()), {fatal: true}); };
+        const m = /^(\s*)- (.*)$/s.exec(line) ?? wrong();
+        while (open[open.length - 1].indent >= m[1].length) open.pop();
+        const parent = open[open.length - 1].node;
+        const {node, value} = entry(m[2].trim(), wrong);
+        if (node.role[0] === '/') { parent.props[node.role.slice(1)] = plain(value); continue; }
+        if (node.role === 'text') { parent.children.push(plain(value)); continue; }
+        if (value) node.children.push(plain(value));
+        parent.children.push(node);
+        open.push({indent: m[1].length, node});
+      }
+      return tidy(root);
+    };
+    // A container without a role or name says nothing about the page.
+    const tidy = node => {
+      const out = [];
+      const add = child => {
+        if (typeof child !== 'string') { out.push(child); return; }
+        const text = pattern(child) ? child : squash(child);
+        if (!text) return;
+        const last = out[out.length - 1];
+        if (typeof last === 'string' && !pattern(last) && !pattern(text)) out[out.length - 1] = last + ' ' + text;
+        else out.push(text);
+      };
+      for (const child of node.children) {
+        if (typeof child === 'string') { add(child); continue; }
+        tidy(child);
+        if (child.role === 'generic' && !child.name) child.children.forEach(add);
+        else add(child);
+      }
+      node.children = out;
+      return node;
+    };
+    const same = (got, want) => {
+      if (want === undefined || want === '') return true;
+      if (want instanceof RegExp) return String(got ?? '').search(want) !== -1;
+      return got !== undefined && squash(String(got)) === squash(String(want));
+    };
+    const textual = (got, want) => same(got, pattern(want) ?? want);
+    const meets = (got, want) => {
+      if (typeof want === 'string') return typeof got === 'string' && textual(got, want);
+      if (typeof got === 'string' || got.role !== want.role || !same(got.name ?? '', want.name)) return false;
+      for (const [key, value] of Object.entries(want.states)) {
+        if (!['ref', 'cursor', 'active', 'box'].includes(key) && (got.states[key] ?? 'false') !== value) return false;
+      }
+      for (const [key, value] of Object.entries(want.props)) {
+        if (key !== 'children' && !textual(got.props[key], value)) return false;
+      }
+      return within(got.children, want);
+    };
+    const within = (children, want) => {
+      if (want.props.children === 'equal') {
+        return children.length === want.children.length && children.every((c, i) => meets(c, want.children[i]));
+      }
+      let at = 0;
+      for (const child of children) if (at < want.children.length && meets(child, want.children[at])) at++;
+      return at === want.children.length;
+    };
+    const has = (tree, want) => within(tree.children, want) || tree.children.some(c => typeof c !== 'string' && has(c, want));
+    const quoted = s => /^[\s\-&*?|>@"'#%!,\[\]{}\/]|[:\n]\s|:$|\s#|^$|\s$/.test(s) ? JSON.stringify(s) : s;
+    const text = tree => {
+      const lines = [];
+      const write = (node, depth) => {
+        const pad = '  '.repeat(depth);
+        if (typeof node === 'string') { lines.push(pad + '- text: ' + quoted(node)); return; }
+        let head = node.role + (node.name ? ' ' + JSON.stringify(node.name) : '');
+        for (const [key, value] of Object.entries(node.states)) {
+          if (!['ref', 'cursor', 'active', 'box'].includes(key)) head += ' [' + key + (value === 'true' ? '' : '=' + value) + ']';
+        }
+        if (/:\s|:$|\s#/.test(head)) head = "'" + head.replace(/'/g, "''") + "'";
+        const props = Object.entries(node.props);
+        if (!props.length && node.children.length === 1 && typeof node.children[0] === 'string') {
+          lines.push(pad + '- ' + head + ': ' + quoted(node.children[0]));
+          return;
+        }
+        lines.push(pad + '- ' + head + (props.length || node.children.length ? ':' : ''));
+        for (const [key, value] of props) lines.push(pad + '  - /' + key + ': ' + quoted(value));
+        for (const child of node.children) write(child, depth + 1);
+      };
+      for (const child of tree.children) write(child, 0);
+      return lines.join('\n');
+    };
+    return {of, has, text};
+  })();
+"#
 }

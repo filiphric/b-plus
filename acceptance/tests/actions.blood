@@ -1,0 +1,99 @@
+namespace tests
+
+priv const PAD: str = r#"
+<style>body { margin: 0 } #pad { position: absolute; left: 40px; top: 60px; width: 200px; height: 100px; background: #ddd }</style>
+<div id="pad"></div><pre id="log"></pre>
+<script>
+  const say = text => log.textContent += text + '\n';
+  for (const type of ['click', 'dblclick', 'contextmenu', 'auxclick'])
+    pad.addEventListener(type, e => {
+      const keys = ['shiftKey', 'altKey', 'ctrlKey', 'metaKey'].filter(k => e[k]).join(',');
+      say(`${type} ${Math.round(e.offsetX)},${Math.round(e.offsetY)} b${e.button} ${keys}`.trim());
+      e.preventDefault();
+    });
+  let down = 0;
+  pad.addEventListener('pointerdown', e => { down = performance.now(); say('down ' + e.pointerType); });
+  pad.addEventListener('pointerup', () => { if (performance.now() - down >= 900) say('held'); });
+</script>"#
+
+pub fn actions(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("click at a position") { page => try {
+        page.set_content(PAD)?
+        page.click_with("#pad", e2e.Click { at: .Some((10, 5)) })?
+        page.expect_contains("#log", "click 10,5 b0")?
+        page.click("#pad")?
+        page.expect_contains("#log", "click 100,50 b0")?
+    } }
+
+    t.test("click with keys held") { page => try {
+        page.set_content(PAD)?
+        page.click_with("#pad", e2e.Click { modifiers: ["Shift", "Alt"] })?
+        page.expect_contains("#log", "click 100,50 b0 shiftKey,altKey")?
+        page.click("#pad")?
+        page.expect_matches("#log", "/click 100,50 b0$/")?
+    } }
+
+    t.test("other buttons, two clicks and a long press") { page => try {
+        page.set_content(PAD)?
+        page.click_with("#pad", e2e.Click { button: "middle" })?
+        page.expect_contains("#log", "auxclick 100,50 b1")?
+        page.click_with("#pad", e2e.Click { button: "right", at: .Some((1, 2)) })?
+        page.expect_contains("#log", "contextmenu 1,2 b2")?
+        page.click_with("#pad", e2e.Click { count: 2 })?
+        page.expect_contains("#log", "dblclick")?
+        // A busy computer can take long over any click, so forget those.
+        let _ = page.eval("document.querySelector('#log').textContent = ''")?
+        page.click_with("#pad", e2e.Click { hold_ms: 1000 })?
+        page.expect_contains("#log", "held")?
+    } }
+
+    t.test("a position outside the element is an error") { page => try {
+        page.set_content(PAD)?
+        page.set_action_timeout(400)
+        refused(try { page.click_with("#pad", e2e.Click { at: .Some((500, 5)) })? }, "outside")?
+        refused(try { page.click_with("#pad", e2e.Click { button: "thumb" })? }, "unknown button")?
+    } }
+
+    t.test("tap") { page => try {
+        page.set_content(PAD)?
+        page.tap("#pad")?
+        page.expect_contains("#log", "down touch")?
+        page.expect_contains("#log", "click 100,50")?
+    } }
+
+    t.test("actions wait for the page that is on its way") { page => try {
+        page.route_with("**/next.html*", e2e.Mock { body: "<input id='name'><button id='go' onclick=\"this.textContent = name.value\">Go</button>", content_type: "text/html", delay_ms: 300 })?
+        for _ in 0..2 {
+            show(mut page, "<form action='/next.html'><input id='q'></form>")?
+            page.fill("#q", "x")?
+            page.press("Enter")?
+            page.click("#go")?
+            page.expect_text("#go", "")?
+            page.reload()?
+            let _ = page.eval("setTimeout(() => location.reload(), 50)")?
+            page.fill("#name", "Ann")?
+        }
+    } }
+
+    t.test("a click that opens a dialog does not get in the way later") { page => try {
+        show(mut page, "<form action='/hello.txt'><input id='q'><button type='button' id='ask' onclick=\"document.title = confirm('Sure?')\">Ask</button><button>Send</button></form>")?
+        page.click("#ask")?
+        page.accept_dialog()?
+        page.expect_title("true")?
+        page.fill("#q", "x")?
+        page.press("Enter")?
+        page.expect_url("**/hello.txt*")?
+    } }
+
+    t.test("scroll_to, eval_on and reading values") { page => try {
+        page.set_content("<div style='height:3000px'></div><p class='a b' data-n='7'>One <b>two</b></p><p>Three</p>")?
+        page.expect_in_viewport("locator('p').first()", false)?
+        page.scroll_to("p.a")?
+        page.expect_in_viewport("p.a")?
+        e2e.equal(page.eval_on("p.a", "el => el.dataset.n")?, "7")?
+        e2e.equal(page.eval_on("p.a", "el => ({tag: el.tagName})")?, "{\"tag\":\"P\"}")?
+        e2e.equal(page.attribute("p.a", "class")?, "a b")?
+        e2e.check(page.count("p")? == 2, "there are 2 paragraphs")?
+        e2e.check(page.texts("p")? == ["One two", "Three"], "the paragraphs are read in order")?
+    } }
+}

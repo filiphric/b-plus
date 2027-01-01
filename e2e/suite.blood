@@ -12,8 +12,15 @@ enum Flag { Normal, Only, Skip }
 
 struct Entry { suite: str, title: str, flag: Flag, group: u64 }
 
+/// What a pass over the declarations does. A suite with hooks takes one pass
+/// for each thing that happens to a test, because a closure only lives while
+/// the suite function runs.
 @derive(Copy)
-priv enum Mode { Collect, Run }
+priv enum Mode { Collect, Run, BeforeAll, BeforeEach, Test, AfterEach, AfterAll }
+
+/// Which hooks a group declares.
+@derive(Copy)
+priv struct Hooks { before_all: bool = false, each: bool = false, after_all: bool = false }
 
 /// Declares tests. Each one runs in a new tab with its own cookies and storage.
 pub struct Suite {
@@ -25,16 +32,95 @@ pub struct Suite {
     /// Position of the next declaration.
     priv next: u64 = 0,
     priv entries: Vec<Entry> = [],
+    /// Per group: the position of its first declaration, and its hooks.
+    priv starts: Vec<u64> = [],
+    priv hooks: Vec<Hooks> = [],
+    /// The group a pass is for, or 0 for all.
+    priv only_group: u64 = 0,
+    /// The test a pass is for, its page, and what went wrong so far.
+    priv at: u64 = 0,
+    priv page: Option<Page> = .None,
+    priv trouble: str = "",
     priv chosen: Set<u64>,
     priv client: Option<bplus.Client> = .None,
     priv recorder: Option<recorder.Recorder> = .None,
     priv results: Vec<Outcome> = [],
 }
 
-/// Start a group. The generated runner calls this with each suite's name.
-pub fn Suite.suite(mut t: Suite, name: str) {
+/// Start a group. The generated runner calls this with each suite's name, and
+/// the suite function when this pass is for it.
+pub fn Suite.suite(mut t: Suite, name: str) -> bool {
     t.name = name.clone()
     t.group += 1
+    if t.mode is .Collect {
+        t.starts.push(t.next)
+        t.hooks.push(Hooks {})
+        return true
+    }
+    t.next = t.starts[t.group - 1]
+    t.only_group == 0 || t.only_group == t.group
+}
+
+/// The browser of this run, "chrome" or "firefox", to skip or adapt tests.
+pub fn Suite.browser(t: Suite) -> str { t.options.browser.clone() }
+
+/// Runs before each test of the suite function, with the test's page. When it
+/// fails, so does the test.
+pub fn Suite.before_each(mut t: Suite, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    match t.mode {
+        .Collect => t.declare_hook(Hooks { each: true }),
+        .BeforeEach => if t.trouble.is_empty() { t.on_page("before_each: ", body) },
+        _ => {},
+    }
+}
+
+/// Runs after each test, also after a failed one.
+pub fn Suite.after_each(mut t: Suite, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    match t.mode {
+        .Collect => t.declare_hook(Hooks { each: true }),
+        .AfterEach => t.on_page("after_each: ", body),
+        _ => {},
+    }
+}
+
+/// Runs once before the first test of the suite function, with a page of its
+/// own that closes afterwards. Save what the tests need from it, for example
+/// with `save_state`. When it fails, all tests of the suite do.
+pub fn Suite.before_all(mut t: Suite, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    match t.mode {
+        .Collect => t.declare_hook(Hooks { before_all: true }),
+        .BeforeAll => if t.trouble.is_empty() { t.on_page("before_all: ", body) },
+        _ => {},
+    }
+}
+
+/// Runs once after the last test, with a page of its own.
+pub fn Suite.after_all(mut t: Suite, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    match t.mode {
+        .Collect => t.declare_hook(Hooks { after_all: true }),
+        .AfterAll => t.on_page("after_all: ", body),
+        _ => {},
+    }
+}
+
+priv fn Suite.declare_hook(mut t: Suite, h: Hooks) {
+    // A suite function called without a runner has no group.
+    if t.hooks.is_empty() { return }
+    let at = t.hooks.len() - 1
+    let known = t.hooks[at]
+    t.hooks[at] = Hooks { before_all: known.before_all || h.before_all, each: known.each || h.each, after_all: known.after_all || h.after_all }
+}
+
+/// Run a closure on the page of this pass and keep the first thing that fails.
+priv fn Suite.on_page(mut t: Suite, prefix: str, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
+    match move t.page.take() {
+        .Some(page) => {
+            let failed = if body(mut page) is .Err(e) { "$prefix${e.message}" } else { "" }
+            if t.trouble.is_empty() { t.trouble = failed }
+            t.hold_page(move page)
+        },
+        .None => {},
+    }
 }
 
 /// A test. `page` waits for elements on its own; a failed command or assertion
@@ -72,73 +158,236 @@ priv fn Suite.declare(mut t: Suite, title: str, flag: Flag, body: (mut Page) -> 
             }
             t.execute(title, body)
         },
+        .Test => if position == t.at { t.on_page("", body) },
+        _ => {},
     }
 }
 
 priv fn Suite.execute(mut t: Suite, title: str, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } {
     // A recording is one timeline of what happened, so it runs a test once.
     let allowed = if t.options.command is .Trace { 0 } else { t.options.retries }
-    let outcome = t.attempt(title, body)
+    let outcome = t.attempt(title, 0, body)
     while outcome.status == "failed" && outcome.retries < allowed {
-        let next = t.attempt(title, body)
-        next.retries = outcome.retries + 1
-        if next.status == "passed" {
-            next.status = "flaky"
-            next.error = outcome.error.clone()
-            next.screenshot = outcome.screenshot.clone()
-        }
-        outcome = next
+        let next = t.attempt(title, outcome.retries + 1, body)
+        outcome = after_retry(outcome, move next)
     }
     t.report(move outcome)
 }
 
+/// The outcome of a test that ran again after `before`.
+priv fn after_retry(before: Outcome, move next: Outcome) -> Outcome {
+    next.retries = before.retries + 1
+    if next.trace.is_empty() { next.trace = before.trace.clone() }
+    if next.video.is_empty() { next.video = before.video.clone() }
+    if next.status == "passed" {
+        next.status = "flaky"
+        next.error = before.error.clone()
+        next.screenshot = before.screenshot.clone()
+    }
+    next
+}
+
 /// Run a test once, in a tab of its own.
-priv fn Suite.attempt(mut t: Suite, title: str, body: (mut Page) -> Result<(), bplus.Error>) -> Outcome
+priv fn Suite.attempt(mut t: Suite, title: str, retry: u64, body: (mut Page) -> Result<(), bplus.Error>) -> Outcome
     needs { Test } {
     let outcome = Outcome { suite: t.name.clone(), title: title.clone(), status: "passed" }
     let start = std.sys.Clock.now()
-    match move t.client.take() {
-        .None => {
-            outcome.status = "failed"
-            outcome.error = "the connection to the browser was lost"
-        },
-        .Some(client) => {
-            let page = Page.new(move client, t.options, start, t.recorder.take())
-            run_test(mut page, t.options, mut outcome, body)
-            let (bidi, recorder) = page.release()
-            t.hold(move bidi)
-            t.recorder = move recorder
-        },
+    if t.take_page(title, start) {
+        match move t.page.take() {
+            .Some(page) => {
+                let trouble = page.begin(retry)
+                if trouble.is_empty() && body(mut page) is .Err(failed) { trouble = failed.message.clone() }
+                page.finish(mut outcome, trouble, retry)
+                t.hold_page(move page)
+            },
+            .None => {},
+        }
+        t.return_page()
+    } else {
+        outcome.status = "failed"
+        outcome.error = "the connection to the browser was lost"
     }
     outcome.ms = (std.sys.Clock.now() - start) / 1_000_000
     outcome
 }
 
-priv fn run_test(mut page: Page, o: Options, mut outcome: Outcome, body: (mut Page) -> Result<(), bplus.Error>)
-    needs { Test } {
-    let user_context = try { page.open_tab(o.width, o.height)? } catch {
-        bplus.Error { message } => {
-            outcome.status = "failed"
-            outcome.error = "cannot open a tab: $message"
-            return
+/// Make a page out of the browser connection. False when that is gone.
+priv fn Suite.take_page(mut t: Suite, title: str, start: u64) -> bool needs { Test } {
+    match move t.client.take() {
+        .None => false,
+        .Some(client) => {
+            t.hold_page(Page.new(move client, t.options, start, t.recorder.take(), t.name, title))
+            true
         },
     }
-    let error = page.start_recording(outcome.suite, outcome.title)
-    if error is .None {
-        if body(mut page) is .Err(failed) { error = .Some(failed.message.clone()) }
+}
+
+priv fn Suite.return_page(mut t: Suite) needs { Test } {
+    match move t.page.take() {
+        .Some(page) => {
+            let (bidi, recorder) = page.release()
+            t.hold(move bidi)
+            t.recorder = move recorder
+        },
+        .None => {},
     }
-    if error is .Some(message) {
+}
+
+/// Open the test's tab and start what records it. Returns why it could not.
+priv fn Page.begin(mut p: Page, retry: u64) -> str needs { Test } {
+    let opened = try { p.open_tab()? }
+    if opened is .Err(failed) { return "cannot open a tab: ${failed.message}" }
+    let started = try { p.start_own_recording(retry)? }
+    if started is .Err(failed) { return failed.message.clone() }
+    let suite = p.suite.clone()
+    let title = p.title.clone()
+    p.start_recording(suite, title) ?? ""
+}
+
+/// Say how the test went, keep its recordings and close its tabs.
+priv fn Page.finish(mut p: Page, mut outcome: Outcome, trouble: str, retry: u64) needs { Test } {
+    let problems = std.mem.take(mut p.problems)
+    if !trouble.is_empty() { problems.push(trouble.clone()) }
+    let error: Option<str> = .None
+    if !problems.is_empty() {
+        let message = std.text.join(problems, "\n")
         outcome.status = "failed"
         outcome.error = message.clone()
-        if o.command is .Run { outcome.screenshot = page.failure_picture(o.output, outcome.suite, outcome.title) }
+        error = .Some(message)
+        if p.options.command is .Run {
+            let dir = p.options.output.clone()
+            outcome.screenshot = p.failure_picture(dir, outcome.suite, outcome.title)
+        }
     }
-    page.stop_recording(move error)
-    page.close_tab(user_context)
+    p.stop_recording(move error)
+    p.stop_own_recording(mut outcome, retry)
+    p.close_tabs()
+}
+
+/// A pass over the declarations.
+priv fn Suite.pass(mut t: Suite, mode: Mode, body: (mut Suite) -> ()) {
+    t.mode = mode
+    t.group = 0
+    t.next = 0
+    body(mut t)
+}
+
+/// Run a hook pass on a page of its own. Returns what went wrong.
+priv fn Suite.hook_page(mut t: Suite, mode: Mode, name: str, body: (mut Suite) -> ()) -> str needs { Test } {
+    t.trouble = ""
+    if !t.take_page(name, std.sys.Clock.now()) { return "the connection to the browser was lost" }
+    let outcome = Outcome { suite: t.name.clone(), title: name.clone(), status: "passed" }
+    match move t.page.take() {
+        .Some(page) => {
+            t.trouble = page.begin(0)
+            t.hold_page(move page)
+        },
+        .None => {},
+    }
+    if t.trouble.is_empty() { t.pass(mode, body) }
+    match move t.page.take() {
+        .Some(page) => {
+            page.finish(mut outcome, t.trouble, 0)
+            t.hold_page(move page)
+        },
+        .None => {},
+    }
+    t.return_page()
+    outcome.error.clone()
+}
+
+/// The tests of a group with hooks, each in several passes.
+priv fn Suite.run_hooked(mut t: Suite, group: u64, body: (mut Suite) -> ()) needs { Test } {
+    let hooks = t.hooks[group - 1]
+    let positions: Vec<u64> = []
+    for i in 0..t.entries.len() { if t.entries[i].group == group && t.chosen.contains(i) { positions.push(i) } }
+    t.name = t.entries[positions[0]].suite.clone()
+    let broken = if hooks.before_all { t.hook_page(.BeforeAll, "before_all", body) } else { "" }
+    let again = if t.options.command is .Trace { 0 } else { t.options.retries }
+    while !broken.is_empty() && again > 0 {
+        again -= 1
+        broken = t.hook_page(.BeforeAll, "before_all", body)
+    }
+    for i in positions {
+        let suite = t.entries[i].suite.clone()
+        let title = t.entries[i].title.clone()
+        if t.entries[i].flag is .Skip {
+            t.report(Outcome { suite, title, status: "skipped" })
+            continue
+        }
+        if !broken.is_empty() {
+            t.report(Outcome { suite, title, status: "failed", error: broken.clone() })
+            continue
+        }
+        let allowed = if t.options.command is .Trace { 0 } else { t.options.retries }
+        let outcome = t.attempt_hooked(i, 0, body)
+        while outcome.status == "failed" && outcome.retries < allowed {
+            let next = t.attempt_hooked(i, outcome.retries + 1, body)
+            outcome = after_retry(outcome, move next)
+        }
+        t.report(move outcome)
+    }
+    if !hooks.after_all { return }
+    let failed = t.hook_page(.AfterAll, "after_all", body)
+    if !failed.is_empty() {
+        t.report(Outcome { suite: t.entries[positions[0]].suite.clone(), title: "after_all", status: "failed", error: failed })
+    }
+}
+
+priv fn Suite.attempt_hooked(mut t: Suite, position: u64, retry: u64, body: (mut Suite) -> ()) -> Outcome needs { Test } {
+    let outcome = Outcome {
+        suite: t.entries[position].suite.clone(), title: t.entries[position].title.clone(), status: "passed",
+    }
+    let start = std.sys.Clock.now()
+    t.name = outcome.suite.clone()
+    t.trouble = ""
+    t.at = position
+    if !t.take_page(outcome.title, start) {
+        outcome.status = "failed"
+        outcome.error = "the connection to the browser was lost"
+        return outcome
+    }
+    match move t.page.take() {
+        .Some(page) => {
+            t.trouble = page.begin(retry)
+            t.hold_page(move page)
+        },
+        .None => {},
+    }
+    if t.trouble.is_empty() {
+        t.pass(.BeforeEach, body)
+        if t.trouble.is_empty() { t.pass(.Test, body) }
+        t.pass(.AfterEach, body)
+    }
+    match move t.page.take() {
+        .Some(page) => {
+            page.finish(mut outcome, t.trouble, retry)
+            t.hold_page(move page)
+        },
+        .None => {},
+    }
+    t.return_page()
+    outcome.ms = (std.sys.Clock.now() - start) / 1_000_000
+    outcome
+}
+
+/// Run the chosen tests, suite by suite.
+priv fn Suite.run_chosen(mut t: Suite, body: (mut Suite) -> ()) needs { Test } {
+    let groups: Vec<u64> = []
+    for i in 0..t.entries.len() {
+        let group = t.entries[i].group
+        if t.chosen.contains(i) && !groups.contains(group) { groups.push(group) }
+    }
+    for group in groups {
+        t.only_group = group
+        let hooks = t.hooks[group - 1]
+        if hooks.before_all || hooks.each || hooks.after_all { t.run_hooked(group, body) } else { t.pass(.Run, body) }
+    }
 }
 
 /// Print a result and add it to the report file.
 priv fn Suite.report(mut t: Suite, move outcome: Outcome) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    print_outcome(outcome)
+    print_outcome(outcome, t.options.label)
     t.results.push(move outcome)
     if t.options.report.is_empty() { return }
     write_report(t.options.report, t.results)
@@ -155,7 +404,8 @@ fn select(entries: Vec<Entry>, o: Options) -> Vec<u64> {
         if only && !(entries[i].flag is .Only) { continue }
         if !o.suites.is_empty() && !o.suites.contains(entries[i].suite) { continue }
         if !o.titles.is_empty() && !o.titles.contains(entries[i].title) { continue }
-        if !matches("${entries[i].suite} > ${entries[i].title}", o.filters, o.grep) { continue }
+        let name = "${entries[i].suite} > ${entries[i].title}"
+        if !matches(name, o.filters, o.grep) || refused(name, o.grep_invert) { continue }
         if !groups.contains(entries[i].group) { groups.push(entries[i].group) }
         if (groups.len() - 1) % o.shards != o.shard { continue }
         out.push(i)
@@ -177,6 +427,13 @@ fn matches(name: str, filters: Vec<str>, grep: Vec<str>) -> bool {
     filters.is_empty()
 }
 
+/// Whether the name has one of the texts --grep-invert leaves out.
+priv fn refused(name: str, unwanted: Vec<str>) -> bool {
+    let lower = folded(name)
+    for text in unwanted { if lower.contains(folded(text)) { return true } }
+    false
+}
+
 @derive(std.Json)
 priv struct Listing { name: str, tests: Vec<trace.Planned> }
 
@@ -188,11 +445,25 @@ priv fn Suite.hold(mut t: Suite, move client: bplus.Client) needs { Test } {
     }
 }
 
+/// Keep the page of the running test for its next pass.
+priv fn Suite.hold_page(mut t: Suite, move page: Page) needs { Test } {
+    match move std.mem.replace(mut t.page, .Some(move page)) {
+        // There never is one: whoever took the page puts it back.
+        .Some(old) => old.discard(),
+        .None => {},
+    }
+}
+
 /// The browser connection is linear: it must be closed before the suite goes.
 priv fn Suite.dispose(move t: Suite) needs { Test } {
     let Suite {
-        mode: _, options: _, name: _, group: _, next: _, entries: _, chosen: _, client, recorder: _, results: _,
+        mode: _, options: _, name: _, group: _, next: _, entries: _, starts: _, hooks: _, only_group: _, at: _, page,
+        trouble: _, chosen: _, client, recorder: _, results: _,
     } = move t
+    match move page {
+        .Some(last) => last.discard(),
+        .None => {},
+    }
     match move client {
         .Some(last) => bplus.Client.close(move last),
         .None => {},
@@ -200,13 +471,13 @@ priv fn Suite.dispose(move t: Suite) needs { Test } {
 }
 
 /// The entry point of the generated runner. `body` declares the tests; it runs
-/// twice, first to list them and then to run the chosen ones.
+/// once to list them, then again to run the chosen ones.
 pub fn run(body: (mut Suite) -> ()) -> u8 needs { Test } {
     let .Some(o) = parse(std.os.args()) else {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    if o.command is .Quit { return if recorder.quit(o.dir) { 0 } else { 1 } }
+    if o.command is .Quit { return if quit_firefox(o.dir) || recorder.quit(o.dir) { 0 } else { 1 } }
     let t = Suite { mode: .Collect, options: o.clone(), chosen: [] }
     body(mut t)
     let status = list_or_run(mut t, o, body)
@@ -242,9 +513,13 @@ priv fn list_or_run(mut t: Suite, o: Options, body: (mut Suite) -> ()) -> u8 nee
 priv fn record_or_run(mut t: Suite, o: Options, move planned: Vec<trace.Planned>, body: (mut Suite) -> ())
     needs { Test }
     fails { bplus.Error } {
+    if o.browser == "firefox" { return run_in_firefox(mut t, o, move planned, body)? }
     let caps = std.sys.Fs.read_text(o.caps) ?? fail bplus.Error { message: "cannot read the capabilities in ${o.caps}" }
     let session = recorder.start_session(o.driver, caps)?
-    let outcome = try { drive(mut t, o, session, move planned, body)? }
+    let outcome = try {
+        let client = bplus.Client.attach(session.ws)?
+        drive(mut t, o, session, move client, move planned, body)?
+    }
     let _ = recorder.end_session(session.url)
     if !o.dir.is_empty() { std.sys.Fs.remove(std.path.join(o.dir, trace.SESSION)) ?? () }
     outcome?
@@ -255,7 +530,13 @@ priv fn prepare(mut client: bplus.Client, o: Options, session: recorder.Session,
     -> Option<recorder.Recorder> needs { Test } fails { bplus.Error } {
     client.command_timeout_ms = std.num.max(15_000, o.action_timeout_ms + 5000)
     client.select_first()?
+    // Waiting for a response keeps events that only the recorder reads later.
+    client.event_limit = 100_000
     let _ = client.subscribe(["browsingContext.userPromptOpened", "browsingContext.userPromptClosed"])?
+    // Scripts that wait in a page need this to notice that it is gone. Chrome tells them.
+    if session.browser == "firefox" {
+        let _ = client.subscribe(["browsingContext.navigationCommitted"])?
+    }
     if !(o.command is .Trace) { return .None }
     // The recording opens on this tab, so size it like the tests' tabs.
     client.set_viewport(o.width, o.height)?
@@ -269,22 +550,21 @@ priv fn prepare(mut client: bplus.Client, o: Options, session: recorder.Session,
         // The test UI cuts this off the addresses it shows, up to the last slash.
         base_url: if o.app.is_empty() || o.app.ends_with("/") { o.app.clone() } else { "${o.app}/" },
         tests: move planned,
+        width: o.width,
+        height: o.height,
     })?)
 }
 
-priv fn drive(mut t: Suite, o: Options, session: recorder.Session, move planned: Vec<trace.Planned>,
+fn drive(mut t: Suite, o: Options, session: recorder.Session, move client: bplus.Client, move planned: Vec<trace.Planned>,
     body: (mut Suite) -> ()) needs { Test } fails { bplus.Error } {
-    let client = bplus.Client.attach(session.ws)?
     let ready = try { prepare(mut client, o, session, move planned)? }
     t.hold(move client)
     t.recorder = match move ready {
         .Ok(recorder) => move recorder,
         .Err(failed) => fail bplus.Error { message: failed.message.clone() },
     }
-    t.mode = .Run
-    t.next = 0
-    t.group = 0
-    body(mut t)
+    t.options.browser_version = session.version.clone()
+    t.run_chosen(body)
     match move t.recorder.take() {
         .Some(rec) => rec.finish()?,
         .None => {},

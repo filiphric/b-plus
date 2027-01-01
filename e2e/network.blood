@@ -1,0 +1,302 @@
+namespace e2e
+
+// Mocking, changing and watching what the page requests.
+
+/// Answer requests whose URL matches this glob, for example "**/api/todos".
+pub fn Page.route(mut p: Page, pattern: str, body: str, status: u64 = 200, content_type: str = "application/json")
+    needs { Test } fails { bplus.Error } {
+    p.bidi.route(bplus.Route {
+        pattern: pattern.clone(), status, body: body.clone(), content_type: content_type.clone(),
+        headers: [], remove_headers: [], fulfill: true,
+    })?
+}
+
+/// What `route_with` answers, and to which requests.
+pub struct Mock {
+    /// Only requests with this method, or any when it is empty.
+    pub method: str = "",
+    pub status: u64 = 200,
+    pub body: str = "",
+    pub content_type: str = "application/json",
+    pub headers: Vec<(str, str)> = [],
+    /// Hold the answer back, to see what the page does meanwhile.
+    pub delay_ms: u64 = 0,
+    /// Answer this many requests, then let the others through. 0 is all.
+    pub times: u64 = 0,
+}
+
+/// `route` with a method, headers, a delay or a limit.
+pub fn Page.route_with(mut p: Page, pattern: str, mock: Mock) needs { Test } fails { bplus.Error } {
+    p.bidi.route(bplus.Route {
+        pattern: pattern.clone(), method: mock.method.clone(), status: mock.status, body: mock.body.clone(),
+        content_type: mock.content_type.clone(), headers: mock.headers.clone(), remove_headers: [], fulfill: true,
+        delay_ms: mock.delay_ms, times: mock.times,
+    })?
+}
+
+/// Let requests whose URL matches this glob wait, until the test has looked at
+/// them and replied:
+///
+///     page.hold_requests("**/api/todos")?
+///     page.click("text=Save")?
+///     page.expect_visible(".spinner")?
+///     let save = page.held_request("**/api/todos")?
+///     page.reply(save, .Fulfill(bplus.Answer { status: 201, body: save.request.body.clone() }))?
+///
+/// A page that waits for such a request to load keeps `goto` waiting too.
+pub fn Page.hold_requests(mut p: Page, pattern: str) needs { Test } fails { bplus.Error } {
+    p.collect_bodies()?
+    p.bidi.route(bplus.Route { pattern: pattern.clone(), headers: [], remove_headers: [], hold: true })?
+}
+
+/// The next request that waits because of `hold_requests`.
+pub fn Page.held_request(mut p: Page, pattern: str) -> bplus.Held needs { Test } fails { bplus.Error } {
+    let until = std.sys.Clock.now() + p.left()? * 1_000_000
+    loop {
+        if p.bidi.take_held(pattern) is .Some(held) { return held }
+        if std.sys.Clock.now() >= until { fail bplus.Error { message: "held_request: timeout: no request matched $pattern" } }
+        let _ = p.bidi.pump(5)?
+    }
+}
+
+/// Say what becomes of a held request: `.Fulfill(answer)`, `.Continue(change)`
+/// or `.Abort`.
+pub fn Page.reply(mut p: Page, held: bplus.Held, reply: bplus.Reply) needs { Test } fails { bplus.Error } {
+    if reply is .Continue(change) { p.allow_change("reply", change)? }
+    p.bidi.reply(held, reply)?
+}
+
+/// Ask the server what it answers to a held request, to change that before the
+/// page sees it. Changes to `held.request` count too. For data the page
+/// fetches, not for the page itself.
+pub fn Page.ask_server(mut p: Page, held: bplus.Held) -> bplus.Answer needs { Test } fails { bplus.Error } {
+    p.bidi.fetch_held(held)?
+}
+
+/// Firefox fetches another URL but never gives the page the answer.
+priv fn Page.allow_change(p: Page, name: str, change: bplus.Change) fails { bplus.Error } {
+    if change.url.is_empty() || p.options.browser != "firefox" { return }
+    fail bplus.Error { message: "$name: Firefox cannot send a request to another URL. Hold it, set held.request.url and reply with what ask_server(held) returns" }
+}
+
+/// Send requests on with another URL, method, body or headers. Another URL
+/// works in Chrome only.
+pub fn Page.change_requests(mut p: Page, pattern: str, change: bplus.Change) needs { Test } fails { bplus.Error } {
+    p.allow_change("change_requests", change)?
+    p.bidi.route(bplus.Route { pattern: pattern.clone(), headers: [], remove_headers: [], change: .Some(change.clone()) })?
+}
+
+/// Drop the routes with this pattern, or all of them.
+pub fn Page.unroute(mut p: Page, pattern: str = "") needs { Test } fails { bplus.Error } {
+    let _ = p.bidi.unroute(pattern)?
+}
+
+/// Fail requests whose URL matches this glob.
+pub fn Page.abort_requests(mut p: Page, pattern: str) needs { Test } fails { bplus.Error } {
+    p.bidi.route(bplus.Route { pattern: pattern.clone(), headers: [], remove_headers: [], abort: true })?
+}
+
+
+/// A finished request.
+pub struct Response {
+    pub url: str,
+    pub method: str,
+    /// 0 when it failed.
+    pub status: u64,
+    pub headers: Vec<(str, str)>,
+    pub body: str = "",
+    /// What the request sent.
+    pub request_body: str = "",
+    /// Why it failed, or "".
+    pub error: str = "",
+}
+
+/// The value of a header, or "".
+pub fn Response.header(r: Response, name: str) -> str {
+    let wanted = std.text.ascii_lower_str(name)
+    for h in r.headers { if std.text.ascii_lower_str(h.0) == wanted { return h.1.clone() } }
+    ""
+}
+
+priv fn Page.collect_bodies(mut p: Page) needs { Test } fails { bplus.Error } {
+    if !p.collector.is_empty() { return }
+    p.collector = p.bidi.collect_bodies(["request", "response"], p.user)?
+}
+
+/// Keep requests from here on, for `requests` and `expect_requests`.
+pub fn Page.track_requests(mut p: Page) needs { Test } fails { bplus.Error } {
+    if p.watches_requests { return }
+    p.collect_bodies()?
+    p.subscriptions.push(p.bidi.keep_events(
+        ["network.beforeRequestSent", "network.responseCompleted", "network.fetchError"], p.user)?)
+    p.watches_requests = true
+}
+
+struct Seen { id: str, event: str, request: bplus.Request, status: u64, headers: Vec<(str, str)>, error: str, at: u64 }
+
+priv fn pairs(list: std.json.Cursor) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let items = list
+    while items.next_elem()? is .Some(h) { out.push((h.field("name")?.as_str()?, h.field("value")?.str_or("value", "")?)) }
+    out
+}
+
+/// A kept network event, or None for other events and inline data.
+fn seen(raw: str) -> Option<Seen> {
+    try {
+        let root = std.json.Cursor.new(raw)
+        let event = root.field("method")?.as_str()?
+        if !event.starts_with("network.") { return .None }
+        let params = root.field("params")?
+        let request = params.field("request")?
+        let url = request.field("url")?.as_str()?
+        if url.starts_with("data:") { return .None }
+        let status: u64 = 0
+        let headers: Vec<(str, str)> = []
+        if params.opt_field("response")? is .Some(response) {
+            status = response.field("status")?.as_u64()?
+            headers = pairs(response.field("headers")?)?
+        }
+        .Some(Seen {
+            id: request.field("request")?.as_str()?,
+            event,
+            request: bplus.Request { url, method: request.field("method")?.as_str()?, headers: pairs(request.field("headers")?)? },
+            status,
+            headers,
+            error: params.str_or("errorText", "")?,
+            at: params.u64_or("timestamp", 0)?,
+        })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Wait for one of these events about a matching request, among those kept
+/// since `from`.
+priv fn Page.await_traffic(mut p: Page, name: str, pattern: str, from: u64, sent: bool) -> Seen
+    needs { Test } fails { bplus.Error } {
+    let until = std.sys.Clock.now() + p.left()? * 1_000_000
+    let at = from
+    let others: Vec<str> = []
+    loop {
+        for raw in p.bidi.kept_since(at) {
+            at += 1
+            let .Some(s) = seen(raw) else { continue }
+            if (s.event == "network.beforeRequestSent") != sent { continue }
+            if bplus.glob_matches(pattern, s.request.url) { return s }
+            if others.len() < 5 { others.push("${s.request.method} ${s.request.url}") }
+        }
+        if std.sys.Clock.now() >= until {
+            let meanwhile = if others.is_empty() { "there were no requests" } else { "there was ${std.text.join(others, ", ")}" }
+            fail bplus.Error { message: "$name: timeout: nothing matched $pattern, $meanwhile" }
+        }
+        let _ = p.bidi.pump(5)?
+    }
+}
+
+/// Do something and wait for the response it brings:
+///
+///     let saved = page.wait_for_response("**/api/todos") { p => try p.click("text=Save") }?
+///     if saved.status != 201 { ... }
+pub fn Page.wait_for_response(mut p: Page, pattern: str, body: (mut Page) -> Result<(), bplus.Error>) -> Response
+    needs { Test } fails { bplus.Error } {
+    p.track_requests()?
+    let from = p.bidi.kept_count()
+    body(mut p)?
+    let s = p.await_traffic("wait_for_response", pattern, from, false)?
+    let has_body = s.request.method != "GET" && s.request.method != "HEAD"
+    Response {
+        url: s.request.url.clone(),
+        method: s.request.method.clone(),
+        status: s.status,
+        headers: s.headers.clone(),
+        body: if s.error.is_empty() { p.bidi.body_text(s.id, "response") ?? "" } else { "" },
+        request_body: if has_body { p.bidi.body_text(s.id, "request") ?? "" } else { "" },
+        error: s.error.clone(),
+    }
+}
+
+/// Do something and wait for the request it sends, answered or not.
+pub fn Page.wait_for_request(mut p: Page, pattern: str, body: (mut Page) -> Result<(), bplus.Error>) -> bplus.Request
+    needs { Test } fails { bplus.Error } {
+    p.track_requests()?
+    let from = p.bidi.kept_count()
+    body(mut p)?
+    let s = p.await_traffic("wait_for_request", pattern, from, true)?
+    p.with_body(s)
+}
+
+fn Page.with_body(mut p: Page, s: Seen) -> bplus.Request needs { Test } {
+    let r = s.request.clone()
+    if r.method != "GET" && r.method != "HEAD" { r.body = p.bidi.body_text(s.id, "request") ?? "" }
+    r
+}
+
+/// The matching requests since `track_requests`, oldest first.
+pub fn Page.requests(mut p: Page, pattern: str = "**") -> Vec<bplus.Request> needs { Test } fails { bplus.Error } {
+    p.track_requests()?
+    let _ = p.bidi.pump(1)?
+    let out: Vec<bplus.Request> = []
+    for raw in p.bidi.kept_since(0) {
+        let .Some(s) = seen(raw) else { continue }
+        if s.event == "network.beforeRequestSent" && bplus.glob_matches(pattern, s.request.url) { out.push(p.with_body(s)) }
+    }
+    out
+}
+
+/// Wait until this many requests matched since `track_requests`. More are an
+/// error at once.
+pub fn Page.expect_requests(mut p: Page, pattern: str, count: u64) needs { Test } fails { bplus.Error } {
+    if !p.watches_requests { fail bplus.Error { message: "expect_requests: call track_requests() before the page sends any" } }
+    let until = std.sys.Clock.now() + p.left()? * 1_000_000
+    loop {
+        let _ = p.bidi.pump(5)?
+        let got: u64 = 0
+        for raw in p.bidi.kept_since(0) {
+            if seen(raw) is .Some(s) && s.event == "network.beforeRequestSent" && bplus.glob_matches(pattern, s.request.url) { got += 1 }
+        }
+        if got == count { return }
+        if got > count || std.sys.Clock.now() >= until {
+            fail bplus.Error { message: "expect_requests $pattern: timeout: requests expected '$count', got '$got'" }
+        }
+    }
+}
+
+/// Something the page logged, or an error nobody caught.
+pub struct Logged {
+    /// "log", "info", "warn", "error", "debug"...
+    pub level: str,
+    pub text: str,
+    /// An exception, not a console call.
+    pub uncaught: bool = false,
+}
+
+/// What the page has written to the console, with uncaught errors. Counts from
+/// the document that is open when this is first called.
+pub fn Page.console(mut p: Page) -> Vec<Logged> needs { Test } fails { bplus.Error } {
+    if !p.watches_console {
+        p.subscriptions.push(p.bidi.keep_events(["log.entryAdded"], p.user)?)
+        p.watches_console = true
+    }
+    let _ = p.bidi.pump(20)?
+    let out: Vec<Logged> = []
+    for raw in p.bidi.kept_since(0) { if logged(raw) is .Some(entry) { out.push(entry) } }
+    out
+}
+
+priv fn logged(raw: str) -> Option<Logged> {
+    try {
+        let root = std.json.Cursor.new(raw)
+        if root.field("method")?.as_str()? != "log.entryAdded" { return .None }
+        let entry = root.field("params")?
+        let uncaught = entry.str_or("type", "")? == "javascript"
+        let level = if uncaught { entry.str_or("level", "error")? } else { entry.str_or("method", "log")? }
+        .Some(Logged { level, text: entry.str_or("text", "")?, uncaught })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Fail when the page logged an error or did not catch one. Call `console`
+/// first to also count what happens before this.
+pub fn Page.expect_no_errors(mut p: Page) needs { Test } fails { bplus.Error } {
+    for entry in p.console()? {
+        if entry.level == "error" || entry.uncaught { fail bplus.Error { message: "expect_no_errors: the page logged '${entry.text}'" } }
+    }
+}

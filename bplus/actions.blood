@@ -30,7 +30,7 @@ priv fn ready_atom() -> str {
       const query = typeof target === 'function' ? target : () => document.querySelectorAll(target);
       $helpers
       const deadline = performance.now() + ms;
-      let prior, box;
+      let prior, box, nudged;
       function again(reason) {
         if (performance.now() >= deadline) return resolve('timeout: ' + reason);
         setTimeout(check, 16);
@@ -48,6 +48,10 @@ priv fn ready_atom() -> str {
           if (state === 'editable' && !editable(el) &&
               !el.matches('input[type=color],input[type=range]')) return again('not editable');
           if (state === 'pointer') {
+            if (window !== window.parent && el !== nudged) {
+              el.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
+              nudged = el;
+            }
             const {hit, inside} = center(el, r);
             if (!hit || !within(el, hit)) {
               el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
@@ -87,14 +91,16 @@ priv fn remote_result(raw: str) -> str fails { Error } {
 /// Call `function` in the current context with BiDi LocalValue `arguments`
 /// (a JSON array). Runs in the b-plus sandbox, or the page's realm when
 /// `sandbox_name` is empty. Returns the result's RemoteValue as JSON.
-pub fn Client.call_function(mut c: Client, function: str, arguments: str = "[]", sandbox_name: str = "b-plus") -> str
+/// A function that only waits for something can be `watching`: then this fails
+/// with "navigated" when another page comes, for the caller to call it again.
+pub fn Client.call_function(mut c: Client, function: str, arguments: str = "[]", sandbox_name: str = "b-plus", watching: bool = false) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error } {
     let ctx = target(c)?
     let declaration = std.json.encode(function)
     let realm = if sandbox_name.is_empty() { "" } else { ",\"sandbox\":${std.json.encode(sandbox_name)}" }
     let params = "{\"functionDeclaration\":$declaration,\"target\":{\"context\":$ctx$realm},\"arguments\":$arguments,\"awaitPromise\":true}"
-    let raw = c.command("script.callFunction", params)?
+    let raw = run(mut c, "script.callFunction", params, watching)?
     remote_result(raw)?
 }
 
@@ -128,11 +134,23 @@ pub fn Client.wait_for(mut c: Client, query: Query, state: Ready = .Visible, tim
     let atom = ready_atom()
     let name = ready_name(state)
     let function = "(ms, state) => ($atom)(${query.function}, ms, state)"
-    let arguments = "[{\"type\":\"number\",\"value\":$timeout_ms},{\"type\":\"string\",\"value\":\"$name\"}]"
-    let result = c.call_function(function, arguments)?
-    if node_value(result) is .Some(id) { return id }
-    let why = string_value(result)?
-    fail Error { message: "$why for ${query.label}" }
+    let start = std.sys.Clock.now()
+    loop {
+        let elapsed = (std.sys.Clock.now() - start) / 1_000_000
+        let left = if elapsed < timeout_ms { timeout_ms - elapsed } else { 0 }
+        let arguments = "[{\"type\":\"number\",\"value\":$left},{\"type\":\"string\",\"value\":\"$name\"}]"
+        match move try { c.call_function(function, arguments, "b-plus", true)? } {
+            .Ok(result) => {
+                if node_value(result) is .Some(id) { return id }
+                let why = string_value(result)?
+                fail Error { message: "$why for ${query.label}" }
+            },
+            .Err(Error { message }) => {
+                if !page_changed(message) || left <= PAGE_CHANGE_MS { fail Error { message: message.clone() } }
+                std.sys.Clock.sleep(std.time.millis(PAGE_CHANGE_MS.to_i64()))
+            },
+        }
+    }
 }
 
 priv fn call_on(mut c: Client, node: str, function: str, value: str) -> str
@@ -159,13 +177,21 @@ priv fn pointer_actions(mut c: Client, actions: str)
     let _ = c.command("input.performActions", params)?
 }
 
-// click_with's delivery for buttons, counts and modifiers beyond click_node.
-priv fn press_node(mut c: Client, shared_id: str, press: Press)
+// click_with's delivery: to the middle of "node:ID", or to "at:X:Y" in the
+// viewport.
+priv fn press_at(mut c: Client, place: str, press: Press)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { Error } {
-    if press.button == 0 && press.count == 1 && press.modifiers.is_empty() {
-        c.click_node(shared_id)?
+    let plain = press.button == 0 && press.count == 1 && press.modifiers.is_empty() && press.hold_ms == 0 && !press.touch
+    if plain && place.starts_with("node:") {
+        c.click_node(place[5..place.len()])?
         return
+    }
+    let parts = place.split(":")
+    let to = if parts[0] == "at" && parts.len() == 3 {
+        "\"x\":${parts[1]},\"y\":${parts[2]}"
+    } else {
+        "\"x\":0,\"y\":0,\"origin\":${element_origin(place[5..place.len()])}"
     }
     let downs: Vec<str> = []
     let ups: Vec<str> = []
@@ -176,11 +202,17 @@ priv fn press_node(mut c: Client, shared_id: str, press: Press)
     if !downs.is_empty() { send_keys(mut c, std.text.join(downs, ","))? }
     let button = press.button
     let actions: Vec<str> = []
-    actions.push("{\"type\":\"pointerMove\",\"x\":0,\"y\":0,\"duration\":0,\"origin\":${element_origin(shared_id)}}")
+    actions.push("{\"type\":\"pointerMove\",\"duration\":0,$to}")
+    let hold = if press.hold_ms == 0 { "" } else { "{\"type\":\"pause\",\"duration\":${press.hold_ms}}," }
     for _ in 0..press.count {
-        actions.push("{\"type\":\"pointerDown\",\"button\":$button},{\"type\":\"pointerUp\",\"button\":$button}")
+        actions.push("{\"type\":\"pointerDown\",\"button\":$button},$hold{\"type\":\"pointerUp\",\"button\":$button}")
     }
-    pointer_actions(mut c, std.text.join(actions, ","))?
+    if press.touch {
+        let _ = c.command("input.performActions",
+            "{\"context\":${target(c)?},\"actions\":[{\"type\":\"pointer\",\"id\":\"finger\",\"parameters\":{\"pointerType\":\"touch\"},\"actions\":[${std.text.join(actions, ",")}]}]}")?
+    } else {
+        pointer_actions(mut c, std.text.join(actions, ","))?
+    }
     if !ups.is_empty() && !c.prompt_open() { send_keys(mut c, std.text.join(ups, ","))? }
 }
 
@@ -316,6 +348,15 @@ pub fn Client.fill(mut c: Client, css: str, text: str, submit: bool = false)
 pub fn Client.fill_with(mut c: Client, query: Query, text: str, submit: bool = false, timeout_ms: u64 = 5000)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { Error } {
+    if query.framed {
+        let page = c.context()?
+        let outcome = try {
+            let (q, left) = c.into_frames(query, false, timeout_ms)?
+            c.fill_with(q, text, submit, left)?
+        }
+        c.select(page)
+        return outcome?
+    }
     let node = c.wait_for(query, .Editable, timeout_ms)?
     let state = call_on(mut c, node, """
         (el, value) => {
@@ -359,6 +400,15 @@ pub fn Client.hover(mut c: Client, css: str)
 pub fn Client.hover_with(mut c: Client, query: Query, timeout_ms: u64 = 5000)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error } {
+    if query.framed {
+        let page = c.context()?
+        let outcome = try {
+            let (q, left) = c.into_frames(query, true, timeout_ms)?
+            c.hover_with(q, left)?
+        }
+        c.select(page)
+        return outcome?
+    }
     let node = c.wait_for(query, .Pointer, timeout_ms)?
     pointer_actions(mut c, "{\"type\":\"pointerMove\",\"x\":0,\"y\":0,\"duration\":0,\"origin\":${element_origin(node)}}")?
 }
@@ -373,6 +423,7 @@ pub fn Client.drag(mut c: Client, from: str, to: str)
 pub fn Client.drag_with(mut c: Client, from: Query, to: Query)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error } {
+    if from.framed || to.framed { return drag_in_frame(mut c, from, to)? }
     let source = element_origin(c.wait_for(from, .Pointer)?)
     let dest = element_origin(c.wait_for(to, .Visible)?)
     pointer_actions(mut c, """
@@ -382,6 +433,23 @@ pub fn Client.drag_with(mut c: Client, from: Query, to: Query)
         {"type":"pointerMove","x":0,"y":0,"duration":100,"origin":$dest},
         {"type":"pointerUp","button":0}
         """)?
+}
+
+priv fn drag_in_frame(mut c: Client, from: Query, to: Query)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    if !from.framed || !to.framed { fail Error { message: "drag works within one document, not into or out of a frame" } }
+    let page = c.context()?
+    let outcome = try {
+        let dest = c.enter(to, true)?
+        let there = c.context()?
+        c.select(page)
+        let source = c.enter(from, true)?
+        if c.context()? != there { fail Error { message: "drag works within one frame" } }
+        c.drag_with(source, dest)?
+    }
+    c.select(page)
+    outcome?
 }
 
 /// Select options by value or label in a <select>.
@@ -394,6 +462,15 @@ pub fn Client.select_option(mut c: Client, css: str, values: Vec<str>)
 pub fn Client.select_option_with(mut c: Client, query: Query, values: Vec<str>, timeout_ms: u64 = 5000)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error } {
+    if query.framed {
+        let page = c.context()?
+        let outcome = try {
+            let (q, left) = c.into_frames(query, false, timeout_ms)?
+            c.select_option_with(q, values, left)?
+        }
+        c.select(page)
+        return outcome?
+    }
     let node = c.wait_for(query, .Enabled, timeout_ms)?
     let state = call_on(mut c, node, """
         (el, values) => {
@@ -427,6 +504,15 @@ pub fn Client.set_checked(mut c: Client, css: str, checked: bool)
 pub fn Client.set_checked_with(mut c: Client, query: Query, checked: bool, timeout_ms: u64 = 5000)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { Error } {
+    if query.framed {
+        let page = c.context()?
+        let outcome = try {
+            let (q, left) = c.into_frames(query, true, timeout_ms)?
+            c.set_checked_with(q, checked, left)?
+        }
+        c.select(page)
+        return outcome?
+    }
     let node = c.wait_for(query, .Attached, timeout_ms)?
     let want = if checked { "on" } else { "off" }
     let state = checked_state(mut c, node)?
@@ -463,6 +549,38 @@ pub fn Client.set_files(mut c: Client, node: str, files: Vec<str>)
     let list = std.json.encode(files)
     let id = std.json.encode(node)
     let _ = c.command("input.setFiles", "{\"context\":$ctx,\"element\":{\"sharedId\":$id},\"files\":$list}")?
+}
+
+/// Choose files in the <input type=file> a query finds.
+pub fn Client.upload_with(mut c: Client, query: Query, files: Vec<str>, timeout_ms: u64 = 5000)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let page = c.context()?
+    let outcome = try {
+        let node = if query.framed {
+            let (inner, left) = c.into_frames(query, false, timeout_ms)?
+            c.wait_for(inner, .Attached, left)?
+        } else { c.wait_for(query, .Attached, timeout_ms)? }
+        c.set_files(node, files)?
+    }
+    c.select(page)
+    outcome?
+}
+
+/// A base64 PNG of the element a query finds.
+pub fn Client.screenshot_with(mut c: Client, query: Query, timeout_ms: u64 = 5000) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error } {
+    let page = c.context()?
+    let outcome = try {
+        let node = if query.framed {
+            let (inner, left) = c.into_frames(query, false, timeout_ms)?
+            c.wait_for(inner, .Visible, left)?
+        } else { c.wait_for(query, .Visible, timeout_ms)? }
+        c.screenshot(false, node)?
+    }
+    c.select(page)
+    outcome?
 }
 
 priv fn result_data(raw: str) -> str fails { Error } {
@@ -505,12 +623,17 @@ pub fn Client.handle_prompt(mut c: Client, accept: bool, text: str = "", context
     c.prompt = false
 }
 
-pub fn Client.set_viewport(mut c: Client, width: u64, height: u64)
+/// Size the page. `scale_percent` is the device pixel ratio times 100, or 0 to
+/// leave it.
+pub fn Client.set_viewport(mut c: Client, width: u64, height: u64, scale_percent: u64 = 0)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error } {
     let ctx = target(c)?
+    let part = scale_percent % 100
+    let hundredths = if part < 10 { "0$part" } else { "$part" }
+    let ratio = if scale_percent == 0 { "" } else { ",\"devicePixelRatio\":${scale_percent / 100}.$hundredths" }
     let _ = c.command("browsingContext.setViewport",
-        "{\"context\":$ctx,\"viewport\":{\"width\":$width,\"height\":$height}}")?
+        "{\"context\":$ctx,\"viewport\":{\"width\":$width,\"height\":$height}$ratio}")?
 }
 
 /// Move through history: -1 is back, 1 is forward. Does not wait for the load.

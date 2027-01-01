@@ -14,7 +14,7 @@ Commands that take a `<target>` accept:
 - text: `"text=Save changes"`
 - a locator: `"getByRole('button', { name: 'Save' })"`, `getByLabel`, `getByText`,
   `getByPlaceholder`, `getByTestId`, `getByAltText`, `getByTitle`, `locator('...')`,
-  chained with `.first()`, `.last()`, `.nth(1)` or `.filter({ hasText: 'x' })`
+  chained as below
 
 A target must match exactly one element. An action waits until it is actionable.
 A ref stays valid while its element is on the page; take a new `snapshot` when one
@@ -24,6 +24,20 @@ Names and texts in locators match any part of the string, ignoring case:
 `getByRole('button', { name: 'a' })` matches both "Add" and "Clear all". Add
 `exact: true` for the whole string, or pass a regular expression such as
 `name: /^add$/i`. `getByTestId` reads `data-testid`.
+
+Locators chain and narrow:
+
+| | |
+|---|---|
+| `getByRole('listitem').getByRole('button')` | inside the first one |
+| `.first()`, `.last()`, `.nth(1)` | one of several |
+| `.filter({ hasText: 'milk' })`, `hasNotText` | with or without a text |
+| `.filter({ has: getByRole('checkbox', { checked: true }) })`, `hasNot` | with or without an element inside |
+| `.filter({ visible: true })` | shown ones only |
+| `.and(getByTitle('Save'))`, `.or(getByText('Cancel'))` | both, or either |
+| `frameLocator('#payment').getByLabel('Card')`, `locator('#payment').contentFrame()` | inside an iframe |
+
+CSS and locators also find elements in open shadow roots.
 
 The snapshot shows roles and names, not ids or test ids. To see an element's
 attributes, when you need a target for something you only check:
@@ -217,6 +231,7 @@ The command names and snapshots work the same way. Differences:
 - Printed code is Blood (`page.click("#save")?`), not JavaScript.
 - Not available: `attach`, `detach`, `drop`, `run-code`, `generate-locator`,
   `highlight`, media emulation, tracing and video commands, the dashboard and
-  debugger commands, WebMCP and WebKit.
+  debugger commands, WebMCP and WebKit. Tests can emulate media and record, see
+  [testing.md](testing.md).
 - With Firefox, request and response bodies cannot be read, HTML5 drag and drop
   does not work and downloads are not announced.

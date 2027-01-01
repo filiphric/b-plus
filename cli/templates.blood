@@ -20,6 +20,23 @@ priv const CONFIG_TEMPLATE: str = r#"# Settings for `b-plus test`. Everything he
 # viewport = "1280x720"
 # headed = false
 
+# Run a failed test again. One that then passes is reported as flaky.
+# retries = 1
+
+# Record tests: on, retain-on-failure or on-first-retry. Open a recording with
+# b-plus show-trace test-results/traces/<test>.
+# trace = "on-first-retry"
+
+# What the page sees: browser = "firefox", device = "iPhone 15", locale = "sk-SK",
+# timezone = "Europe/Bratislava", color_scheme = "dark". To run the tests once
+# for each of several, give each a project:
+# [[project]]
+# name = "desktop"
+#
+# [[project]]
+# name = "phone"
+# device = "iPhone 15"
+
 # Start your app before the tests. A server that already answers is used as is,
 # and its url is the base_url unless you set one.
 # [web_server]

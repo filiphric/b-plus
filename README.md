@@ -119,8 +119,16 @@ pub fn todos(mut t: e2e.Suite) needs { e2e.Test } {
 - **Isolated and parallel.** Every test gets its own tab, cookies and storage, and
   suites run side by side.
 - **Familiar locators.** `getByRole`, `getByLabel`, `getByTestId`, plain text, CSS or
-  XPath.
-- **Mocked responses.** Answer or block any request with `page.route`.
+  XPath, also inside iframes.
+- **Assertions for more than text.** Attributes, classes, styles, accessibility trees and
+  screenshots.
+- **Control of the network.** Answer, change, delay, hold or block any request, wait for
+  a response, or call your API from the test. Be the other end of a WebSocket.
+- **Chrome and Firefox, desktop and phone.** Run the same tests as several projects, with
+  a device, language, time zone, location or dark mode, and a clock you can move.
+- **Ready for CI.** Retries, shards, JUnit reports and recordings of failed tests.
+- **Tests from clicks.** `b-plus codegen <url>` opens a browser and writes the test as
+  you use it.
 - **Your server, started for you.** Put its command in `e2e/b-plus.toml`.
 - **A screenshot of every failure**, next to what was expected and what was there.
 
@@ -207,7 +215,7 @@ the code. b-plus was created in [T3 Code](https://t3.codes).
 ## License
 
 [MIT](LICENSE). The accessibility scripts in `bplus/aria.blood` and
-`recorder/snapshot.blood` are partly adapted from
+`bplus/snapshot.blood` are partly adapted from
 [Playwright](https://github.com/microsoft/playwright), and those parts stay under
 [Apache 2.0](third_party/playwright/LICENSE) with its
 [notice](third_party/playwright/NOTICE).

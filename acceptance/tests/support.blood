@@ -1,0 +1,20 @@
+namespace tests
+
+/// Open a page with this content that has a real origin, unlike set_content.
+fn show(mut page: e2e.Page, html: str, path: str = "/shown.html") needs { e2e.Test } fails { bplus.Error } {
+    page.route("**$path", "<!doctype html><title>Shown</title>$html", 200, "text/html;charset=utf-8")?
+    page.goto(path)?
+}
+
+/// Whether something failed with this text in its message.
+fn refused(outcome: Result<(), bplus.Error>, part: str) fails { bplus.Error } {
+    match outcome {
+        .Ok(_) => fail bplus.Error { message: "expected a failure about '$part', but it passed" },
+        .Err(e) => e2e.check(e.message.contains(part), "the failure '${e.message}' mentions '$part'")?,
+    }
+}
+
+/// Run statements in the page.
+fn run(mut page: e2e.Page, source: str) needs { e2e.Test } fails { bplus.Error } {
+    let _ = page.eval("(() => { $source })()")?
+}

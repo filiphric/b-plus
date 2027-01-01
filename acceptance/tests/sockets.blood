@@ -1,0 +1,133 @@
+namespace tests
+
+/// A chat that connects again when its connection breaks.
+priv const CHAT: str = r#"
+<input id="text"><button id="send">Send</button><p id="state"></p><pre id="log"></pre>
+<script>
+  const say = text => log.textContent += text + '\n';
+  let socket;
+  const connect = () => {
+    socket = new WebSocket('/chat', ['v2', 'v1']);
+    state.textContent = 'connecting';
+    socket.onopen = () => { state.textContent = 'open ' + socket.protocol; if (globalThis.eager) socket.send('ping'); };
+    socket.addEventListener('message', e => say('got ' + e.data));
+    socket.onerror = () => say('error');
+    socket.onclose = e => { state.textContent = `closed ${e.code} ${e.reason} ${e.wasClean}`; if (e.code === 1006) setTimeout(connect, 50); };
+  };
+  connect();
+  send.onclick = () => socket.send(JSON.stringify({say: text.value}));
+</script>"#
+
+pub fn sockets(mut t: e2e.Suite) needs { e2e.Test } {
+    t.test("stand in for a WebSocket server") { page => try {
+        page.route_websocket("**/chat")?
+        show(mut page, CHAT)?
+        page.expect_text("#state", "open v2")?
+        page.fill("#text", "hello")?
+        page.click("#send")?
+        let sent = page.websocket_message("**/chat")?
+        e2e.equal(sent.text, "{\"say\":\"hello\"}")?
+        page.send_websocket("**/chat", "welcome")?
+        page.expect_contains("#log", "got welcome")?
+        page.close_websocket("**/chat", 4001, "enough")?
+        page.expect_text("#state", "closed 4001 enough true")?
+    } }
+
+    t.test("standing answers and a greeting") { page => try {
+        page.route_websocket_with("**/chat", e2e.SocketMock { greeting: ["hi", "there"], replies: [("*ping*", "pong"), ("*", "what?")] })?
+        show(mut page, CHAT)?
+        page.expect_text("#log", "got hi got there")?
+        page.fill("#text", "ping")?
+        page.click("#send")?
+        page.expect_text("#log", "got hi got there got pong")?
+        page.fill("#text", "tea")?
+        page.click("#send")?
+        page.expect_text("#log", "got hi got there got pong got what?")?
+        page.expect_websocket_sent("**/chat", "*tea*")?
+        run(mut page, "globalThis.eager = true; log.textContent = ''; connect()")?
+        page.expect_text("#log", "got hi got there got pong")?
+        page.set_action_timeout(200)
+        refused(try { page.expect_websocket_sent("**/chat", "*milk*")? }, "got 'ping'")?
+    } }
+
+    t.test("a connection that breaks comes back") { page => try {
+        page.route_websocket("**/chat")?
+        show(mut page, CHAT)?
+        page.expect_text("#state", "open v2")?
+        page.close_websocket("**/chat", 1006)?
+        page.expect_text("#log", "error")?
+        page.expect_text("#state", "open v2")?
+        page.send_websocket("**/chat", "again")?
+        page.expect_text("#log", "error got again")?
+    } }
+
+    t.test("a server that is down") { page => try {
+        page.route_websocket_with("**/chat", e2e.SocketMock { refuse: true })?
+        show(mut page, CHAT)?
+        page.expect_contains("#log", "error error")?
+        // Nothing listens there for real either.
+        page.route_websocket_with("ws://127.0.0.1:9/**", e2e.SocketMock { server: true })?
+        run(mut page, "const s = new WebSocket('ws://127.0.0.1:9/x'); s.onclose = e => document.title = 'other ' + e.code")?
+        page.expect_title("other 1006")?
+    } }
+
+    t.test("a mocked WebSocket looks like a real one") { page => try {
+        page.route_websocket("**/chat")?
+        page.goto("/")?
+        e2e.equal(page.eval("""
+            (async () => {
+              class Mine extends WebSocket { send(text) { super.send('mine ' + text); } }
+              const s = new Mine(location.origin + '/chat'), out = [];
+              try { s.send('early'); } catch (e) { out.push(e.name); }
+              out.push(s instanceof WebSocket, s instanceof Mine, s.readyState === WebSocket.CONNECTING, s.url.startsWith('ws://'), s.binaryType);
+              await new Promise(done => s.onopen = done);
+              try { s.close(1001); } catch (e) { out.push(e.name); }
+              s.send('x');
+              const closed = new Promise(done => s.addEventListener('close', done));
+              s.close(3000, 'bye');
+              out.push(s.readyState === WebSocket.CLOSING);
+              const e = await closed;
+              out.push(e instanceof CloseEvent, e.code, e.reason, s.readyState);
+              return out.join(' ');
+            })()
+            """)?, "InvalidStateError true true true true blob InvalidAccessError true true 3000 bye 3")?
+        e2e.equal(page.websocket_message("**/chat")?.text, "mine x")?
+    } }
+
+    t.test("binary messages, in order") { page => try {
+        page.route_websocket("**/chat")?
+        page.goto("/")?
+        let _ = page.eval("""
+            (() => {
+              const s = globalThis.s = new WebSocket('/chat');
+              s.onopen = () => {
+                s.send(new Blob([new Uint8Array([1, 2])]));
+                s.send(new Uint8Array([0, 3, 255]).subarray(1));
+                s.send('end');
+              };
+              s.onmessage = async e => {
+                const buffer = e.data instanceof Blob ? await e.data.arrayBuffer() : e.data;
+                document.title = e.data.constructor.name + ' ' + new Uint8Array(buffer).join();
+                s.binaryType = 'arraybuffer';
+              };
+            })()
+            """)?
+        e2e.check(page.websocket_message("**/chat")?.bytes == [1, 2], "the blob comes first")?
+        e2e.check(page.websocket_message("**/chat")?.bytes == [3, 255], "then the array")?
+        e2e.equal(page.websocket_message("**/chat")?.text, "end")?
+        page.send_websocket_bytes("**/chat", [7, 200])?
+        page.expect_title("Blob 7,200")?
+        page.send_websocket_bytes("**/chat", [8])?
+        page.expect_title("ArrayBuffer 8")?
+    } }
+
+    t.test("WebSockets in a frame, and with the clock stopped") { page => try {
+        page.install_clock()?
+        page.route_websocket_with("**/chat", e2e.SocketMock { greeting: ["hi"] })?
+        page.route("**/inner.html", "<p></p><script>const s = new WebSocket('/chat'); s.onmessage = e => document.querySelector('p').textContent += e.data</script>", 200, "text/html")?
+        show(mut page, "<iframe src='/inner.html'></iframe>")?
+        page.expect_text("frameLocator('iframe').locator('p')", "hi")?
+        page.send_websocket("**/chat", " there")?
+        page.expect_text("frameLocator('iframe').locator('p')", "hi there")?
+    } }
+}

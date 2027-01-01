@@ -1,0 +1,165 @@
+namespace e2e
+
+// Popups and further tabs of a test. Page methods act on the current one.
+
+/// The test's tabs, oldest first.
+fn Page.tabs(mut p: Page) -> Vec<str> needs { Test } fails { bplus.Error } {
+    let raw = p.bidi.command("browsingContext.getTree", "{\"maxDepth\":0}")?
+    try {
+        let out: Vec<str> = []
+        let list = std.json.Cursor.new(raw).field("result")?.field("contexts")?
+        while list.next_elem()? is .Some(tab) {
+            if tab.field("userContext")?.as_str()? == p.user { out.push(tab.field("context")?.as_str()?) }
+        }
+        out
+    } catch { std.json.Bad { .. } => fail bplus.Error { message: "invalid list of tabs" } }
+}
+
+/// Open a blank tab next to the test's others. Returns its context.
+fn Page.create_tab(mut p: Page) -> str needs { Test } fails { bplus.Error } {
+    let made = p.bidi.command("browsingContext.create", "{\"type\":\"tab\",\"userContext\":${std.json.encode(p.user)}}")?
+    let tab = result_field(made, "context")?
+    size_tab(mut p.bidi, tab, p.options)?
+    tab
+}
+
+/// Give a tab the test's viewport, and leave the current tab as it is.
+priv fn size_tab(mut c: bplus.Client, tab: str, o: Options) needs { Test } fails { bplus.Error } {
+    let before = c.context() ?? tab.clone()
+    c.select(tab)
+    let outcome = try { c.set_viewport(o.width, o.height, o.scale_percent)? }
+    c.select(before)
+    outcome?
+}
+
+pub fn Page.tab_count(mut p: Page) -> u64 needs { Test } fails { bplus.Error } { p.tabs()?.len() }
+
+/// Open another tab with the same cookies and storage, and act on it.
+pub fn Page.new_tab(mut p: Page, url: str = "") needs { Test } fails { bplus.Error } {
+    let tab = p.create_tab()?
+    p.bidi.select(tab)
+    if !url.is_empty() { p.goto(url)? }
+}
+
+/// Act on the tab with this number, 0 being the first one.
+pub fn Page.select_tab(mut p: Page, index: u64) needs { Test } fails { bplus.Error } {
+    let tabs = p.tabs()?
+    if index >= tabs.len() { fail bplus.Error { message: "select_tab $index: there are ${tabs.len()} tabs" } }
+    let tab = tabs[index].clone()
+    p.act(step("select_tab", "$index")) { mut c =>
+        try {
+            c.select(tab)
+            // A tab behind another one draws no frames, and actions wait for some.
+            let _ = c.command("browsingContext.activate", "{\"context\":${std.json.encode(tab)}}")?
+        }
+    }?
+}
+
+/// Close the current tab and act on the one before it.
+pub fn Page.close_tab(mut p: Page) needs { Test } fails { bplus.Error } {
+    let tabs = p.tabs()?
+    if tabs.len() < 2 { fail bplus.Error { message: "close_tab: this is the last tab, the test closes it" } }
+    let current = p.bidi.context()?
+    let at: u64 = 0
+    for i in 0..tabs.len() { if tabs[i] == current { at = i } }
+    let _ = p.bidi.command("browsingContext.close", "{\"context\":${std.json.encode(current)}}")?
+    let next = if at == 0 { 0u64 } else { at - 1 }
+    p.select_tab(next)?
+}
+
+/// Do something that opens a tab or window, and act on that one from then on:
+///
+///     page.wait_for_popup { p => try p.click("text=Open the report") }?
+///     page.expect_title("Report")?
+///     page.close_tab()?
+pub fn Page.wait_for_popup(mut p: Page, body: (mut Page) -> Result<(), bplus.Error>) needs { Test } fails { bplus.Error } {
+    let before = p.tabs()?
+    body(mut p)?
+    let until = std.sys.Clock.now() + p.left()? * 1_000_000
+    loop {
+        for tab in p.tabs()? {
+            if before.contains(tab) { continue }
+            size_tab(mut p.bidi, tab, p.options)?
+            p.bidi.select(tab)
+            return p.await_load("wait_for_popup", until)?
+        }
+        if std.sys.Clock.now() >= until { fail bplus.Error { message: "wait_for_popup: timeout: no tab opened" } }
+        let _ = p.bidi.pump(5)?
+    }
+}
+
+/// Wait for the document of a new tab. It starts blank, and stays so when the
+/// opener writes into it, so a blank one only gets a moment.
+priv fn Page.await_load(mut p: Page, name: str, until: u64) needs { Test } fails { bplus.Error } {
+    let settled = std.sys.Clock.now() + 300_000_000
+    loop {
+        let state = p.bidi.evaluate_string("document.readyState + ' ' + location.href") ?? ""
+        let now = std.sys.Clock.now()
+        if state.starts_with("complete ") && (!state.ends_with(" about:blank") || now >= settled) { return }
+        if now >= until { fail bplus.Error { message: "$name: timeout: the page did not finish loading" } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// A file the page gave out.
+pub struct Download {
+    /// The name the page suggests.
+    pub name: str,
+    /// Where it is now, in the run's output directory.
+    pub path: str,
+    pub url: str,
+}
+
+/// Do something that starts a download, and wait for the whole file.
+pub fn Page.wait_for_download(mut p: Page, body: (mut Page) -> Result<(), bplus.Error>) -> Download
+    needs { Test } fails { bplus.Error } {
+    let wanted = std.path.join(std.path.join(p.options.output, "downloads"), "${slug(p.suite)}-${slug(p.title)}")
+    // A file of an earlier run would make the browser pick another name.
+    if !p.downloads {
+        p.downloads = true
+        std.sys.Fs.remove_tree(wanted) ?? ()
+    }
+    std.sys.Fs.make_dir_all(wanted) ?? fail bplus.Error { message: "wait_for_download: cannot create $wanted" }
+    let dir = std.sys.Fs.resolve(wanted) ?? wanted.clone()
+    let _ = p.bidi.command("browser.setDownloadBehavior",
+        "{\"downloadBehavior\":{\"type\":\"allowed\",\"destinationFolder\":${std.json.encode(dir)}},\"userContexts\":[${std.json.encode(p.user)}]}")?
+    p.subscriptions.push(p.bidi.keep_events(["browsingContext.downloadWillBegin", "browsingContext.downloadEnd"], p.user)?)
+    let from = p.bidi.kept_count()
+    body(mut p)?
+    let until = std.sys.Clock.now() + p.left()? * 1_000_000
+    let name: str = ""
+    let at = from
+    loop {
+        for raw in p.bidi.kept_since(at) {
+            at += 1
+            let .Some(e) = download_event(raw) else { continue }
+            if !e.ended {
+                name = e.name.clone()
+                continue
+            }
+            if e.status != "complete" { fail bplus.Error { message: "wait_for_download: the download was ${e.status}" } }
+            let path = if e.path.is_empty() { std.path.join(dir, name) } else { e.path.clone() }
+            return Download { name: if name.is_empty() { (std.path.file_name(path) ?? "").clone() } else { name }, path, url: e.url.clone() }
+        }
+        if std.sys.Clock.now() >= until { fail bplus.Error { message: "wait_for_download: timeout: no download ${if name.is_empty() { "started" } else { "finished" }}" } }
+        let _ = p.bidi.pump(5)?
+    }
+}
+
+priv struct DownloadEvent { ended: bool, name: str, url: str, status: str, path: str }
+
+priv fn download_event(raw: str) -> Option<DownloadEvent> {
+    try {
+        let root = std.json.Cursor.new(raw)
+        let event = root.field("method")?.as_str()?
+        if !event.starts_with("browsingContext.download") { return .None }
+        let params = root.field("params")?
+        .Some(DownloadEvent {
+            ended: event == "browsingContext.downloadEnd",
+            name: params.str_or("suggestedFilename", "")?,
+            url: params.str_or("url", "")?,
+            status: params.str_or("status", "")?,
+            path: params.opt_str("filepath")? ?? "",
+        })
+    } catch { std.json.Bad { .. } => .None }
+}

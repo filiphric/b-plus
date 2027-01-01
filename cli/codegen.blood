@@ -1,0 +1,291 @@
+namespace bpcli
+
+// `b-plus codegen`: what a person does in the browser, as a test. A script in
+// every page reports clicks and typing, and Script turns them into code.
+
+/// (name, report) => listens to the page. `name` finds the target for an
+/// element, `report` sends one action as JSON.
+priv fn listen_body() -> str {
+    r#"
+  if (globalThis.__bplusCodegen) return;
+  globalThis.__bplusCodegen = true;
+  const interactive = 'button,a[href],summary,input,select,textarea,[contenteditable=""],[contenteditable=true],' +
+    ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'option', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'treeitem', 'combobox']
+      .map(r => '[role=' + r + ']').join(',');
+  const at = e => { const el = e.composedPath()[0]; return el?.nodeType === 1 ? el : el?.parentElement; };
+  const meant = el => el.closest(interactive) || el;
+  const isText = el => el.isContentEditable || el.tagName === 'TEXTAREA' ||
+    (el.tagName === 'INPUT' && !/^(button|checkbox|file|hidden|image|radio|reset|submit)$/.test(el.type));
+  const isBox = el => el.tagName === 'INPUT' && /^(checkbox|radio)$/.test(el.type);
+  const target = el => { try { return name(el); } catch { return el.localName; } };
+  const say = (kind, where, text = '', modifiers = []) => report(JSON.stringify({kind, target: where, text, modifiers}));
+  // Typing is one fill, and the click into the field that came before is part of it.
+  let typed = null, entered = null, keyed = -1000;
+  const flush = () => {
+    if (!typed) return;
+    const {el, where} = typed;
+    typed = null;
+    say('fill', where, el.isContentEditable ? el.innerText : el.value);
+  };
+  const settle = () => {
+    flush();
+    if (entered) say('click', entered.where);
+    entered = null;
+  };
+  const on = (type, fn) => addEventListener(type, e => { if (e.isTrusted && at(e)) fn(e, at(e)); }, true);
+  // With Alt held a click checks the element instead of pressing it. A click
+  // event comes after the box has changed, so its state is from before.
+  let was = false;
+  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+    on(type, (e, el) => {
+      if (!e.altKey) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (type === 'pointerdown') was = el.checked === true;
+      if (type !== 'click') return;
+      settle();
+      const where = target(el), text = (el.textContent || '').trim().replace(/\s+/g, ' ');
+      if (isBox(el)) return say('expect_checked', where, String(was));
+      if (el.tagName === 'SELECT' || (isText(el) && !el.isContentEditable)) return say('expect_value', where, el.value);
+      // A target that has the text in it says all there is to say.
+      if (!text || text.length > 200 || where.includes(text.replace(/'/g, "\\'"))) return say('expect_visible', where);
+      say('expect_text', where, text);
+    });
+  }
+  on('click', (e, hit) => {
+    if (e.altKey || e.button !== 0 || e.detail > 1) return;
+    const el = meant(hit), label = hit.closest('label');
+    // The browser goes on to click what the label is for.
+    if (label?.control && label.control !== el && !label.contains(hit.closest('a[href],button'))) return;
+    if (isBox(el) || el.tagName === 'SELECT' || el.tagName === 'OPTION') return;
+    // Enter in a form clicks its button.
+    if (e.detail === 0 && performance.now() - keyed < 500) return;
+    if (isText(el)) {
+      if (typed?.el !== el) { settle(); entered = {el, where: target(el)}; }
+      return;
+    }
+    settle();
+    const held = [e.shiftKey && 'Shift', (e.ctrlKey || e.metaKey) && 'ControlOrMeta'].filter(Boolean);
+    say('click', target(el), '', held);
+  });
+  on('dblclick', (e, hit) => { if (!e.altKey && !isText(meant(hit))) say('dblclick', target(meant(hit))); });
+  on('contextmenu', (e, hit) => { settle(); say('right_click', target(meant(hit))); });
+  on('input', (e, hit) => {
+    const el = hit.isContentEditable ? hit.closest('[contenteditable=""],[contenteditable=true]') || hit : hit;
+    if (!isText(el) || typed?.el === el) return;
+    if (entered?.el === el) { typed = {el, where: entered.where}; entered = null; return; }
+    settle();
+    typed = {el, where: target(el)};
+  });
+  on('change', (e, el) => {
+    if (isText(el)) return flush();
+    settle();
+    if (isBox(el)) say(el.checked ? 'check' : 'uncheck', target(el));
+    else if (el.tagName === 'SELECT') say('select_option', target(el), (el.selectedOptions[0]?.label || el.value).trim());
+    else if (el.type === 'file' && el.files.length) say('upload', target(el), el.files[0].name);
+  });
+  on('keydown', (e, el) => {
+    if (e.isComposing || e.repeat || /^(Shift|Control|Alt|AltGraph|Meta|CapsLock|Dead|Process|Unidentified|Fn.*)$/.test(e.key)) return;
+    const chord = e.ctrlKey || e.metaKey, text = isText(el);
+    if (e.key.length === 1 && !chord && (text || e.key === ' ')) return;
+    if (text && !chord && (/^(Backspace|Delete|Arrow.*|Home|End|Page.*)$/.test(e.key) || (e.key === 'Enter' && el.tagName !== 'INPUT'))) return;
+    // Keys in a list choose from it.
+    if (el.tagName === 'SELECT' && !chord && !/^(Tab|Escape)$/.test(e.key)) return;
+    // What editing comes to is in the fill.
+    if (text && chord && /^([acvxyz]|Arrow.*|Backspace|Delete)$/i.test(e.key)) return;
+    settle();
+    keyed = performance.now();
+    const held = [chord && 'ControlOrMeta', e.altKey && 'Alt', e.shiftKey && (chord || e.key.length > 1) && 'Shift'].filter(Boolean);
+    say('press', '', [...held, e.key.length === 1 && chord ? e.key.toLowerCase() : e.key].join('+'));
+  });
+  on('focusout', flush);
+  addEventListener('pagehide', flush, true);
+"#
+}
+
+/// The preload script: a function of the channel that reports.
+fn listen_atom() -> str {
+    "report => {\n  const name = ${bplus.naming_function()};\n${listen_body()}\n}"
+}
+
+/// What the browser says while a person uses it.
+pub struct Watch { pub script: Script, parents: Map<str, str> }
+
+/// The tab a frame is in, and what goes before a target inside that frame.
+/// The documents around it know it best by CSS.
+priv fn Watch.place(w: Watch, mut page: bplus.Client, context: str) -> (str, str) needs { Driving } {
+    let around = ""
+    let at = context.clone()
+    while w.parents.get_cloned(at) is .Some(parent) {
+        page.select(parent)
+        let css = try { frame_css(mut page, at)? } catch { bplus.Error { .. } => "iframe", std.json.Bad { .. } => "iframe" }
+        around = "frameLocator(${js_quoted(css)}).$around"
+        at = parent
+    }
+    (at, around)
+}
+
+priv fn frame_css(mut page: bplus.Client, context: str) -> str needs { Driving } fails { bplus.Error, std.json.Bad } {
+    let finder = bplus.css_finder()
+    let found = page.call_function("""
+        () => {
+          $finder
+          const out = [];
+          const walk = root => {
+            for (const e of root.querySelectorAll('*')) {
+              if (/^I?FRAME$$/.test(e.tagName) && e.contentWindow) out.push([cssFor(e), e.contentWindow]);
+              if (e.shadowRoot) walk(e.shadowRoot);
+            }
+          };
+          walk(document);
+          return out;
+        }
+        """)?
+    let items = std.json.Cursor.new(found).field("value")?
+    while items.next_elem()? is .Some(item) {
+        let pair = item.field("value")?
+        if pair.index(1)?.field("value")?.field("context")?.as_str()? == context { return pair.index(0)?.field("value")?.as_str()? }
+    }
+    "iframe"
+}
+
+priv fn Watch.take(mut w: Watch, mut page: bplus.Client, raw: str, now: u64) needs { Driving } fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let params = root.field("params")?
+    match root.field("method")?.as_str()? {
+        "script.message" => {
+            if params.field("channel")?.as_str()? != CHANNEL { return }
+            let act = std.json.decode<Act>(params.field("data")?.field("value")?.as_str()?)?
+            let (tab, frames) = w.place(mut page, params.field("source")?.field("context")?.as_str()?)
+            w.script.act(now, tab, act, frames)
+        },
+        "browsingContext.contextCreated" => {
+            let context = params.field("context")?.as_str()?
+            let parent = optional_text(params, "parent")?
+            if !parent.is_empty() {
+                let _ = w.parents.insert(context, parent)
+                return
+            }
+            w.script.opened(now, context, !optional_text(params, "originalOpener")?.is_empty())
+        },
+        "browsingContext.contextDestroyed" => w.script.closed(now, params.field("context")?.as_str()?),
+        "browsingContext.navigationStarted" => w.script.loading(now, params.field("context")?.as_str()?, params.field("url")?.as_str()?),
+        "browsingContext.userPromptClosed" => w.script.answered(now, params.field("accepted")?.as_bool()?, params.str_or("userText", "")?),
+        "browsingContext.downloadWillBegin" => w.script.downloading(),
+        _ => {},
+    }
+}
+
+/// A field that can be missing or null.
+priv fn optional_text(c: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    let .Some(field) = c.opt_field(name)? else { return "" }
+    if field.kind()? == .Str { field.as_str()? } else { "" }
+}
+
+priv const CHANNEL: str = "b-plus-codegen"
+
+fn start_listening(mut page: bplus.Client) needs { Driving } fails { bplus.Error } {
+    page.event_limit = 100_000
+    let _ = page.command("session.subscribe", r#"{"events":["script.message","browsingContext.contextCreated","browsingContext.contextDestroyed","browsingContext.navigationStarted","browsingContext.userPromptClosed"]}"#)?
+    let _ = supported(mut page, "session.subscribe", r#"{"events":["browsingContext.downloadWillBegin"]}"#)
+    let code = std.json.encode(listen_atom())
+    let _ = page.command("script.addPreloadScript",
+        "{\"functionDeclaration\":$code,\"arguments\":[{\"type\":\"channel\",\"value\":{\"channel\":\"$CHANNEL\"}}],\"sandbox\":\"$CHANNEL\"}")?
+}
+
+/// Handle what has happened since the last time.
+pub fn Watch.turn(mut w: Watch, mut page: bplus.Client) needs { Driving } fails { bplus.Error } {
+    let _ = page.pump(50)?
+    for raw in page.take_events() { w.take(mut page, raw, std.sys.Clock.now() / 1_000_000) ?? () }
+}
+
+pub fn Watch.new(mut page: bplus.Client, base_url: str) -> Watch needs { Driving } fails { bplus.Error, Failure } {
+    let w = Watch { script: Script { base_url: base_url.clone() }, parents: [] }
+    let tabs = contexts(mut page)?
+    if tabs.is_empty() { fail Failure { message: "the browser opened no tab" } }
+    w.script.start(tabs[0].0)
+    page.select(tabs[0].0)
+    w
+}
+
+/// The code so far. It also goes to the terminal as it comes.
+struct Sheet { text: str = "" }
+
+fn Sheet.add(mut sheet: Sheet, line: str) needs { std.sys.Stdio } {
+    say(line)
+    sheet.text.push("$line\n")
+}
+
+/// Write what the person does until they close the browser or press Ctrl+C.
+priv fn follow(mut page: bplus.Client, config: Config, url: str, base_url: str, mut sheet: Sheet, watcher: std.sys.SignalWatcher)
+    needs { Driving, std.sys.Signals, std.sys.Stdio } fails { bplus.Error, Failure } {
+    if config.browser == "firefox" {
+        let _ = page.command("session.new", r#"{"capabilities":{"alwaysMatch":{"unhandledPromptBehavior":{"default":"ignore"}}}}"#)?
+    }
+    let w = Watch.new(mut page, base_url)?
+    start_listening(mut page)?
+    // The person sees how the page loads, and can go on without it.
+    page.post("browsingContext.navigate", "{\"context\":${std.json.encode(page.context()?)},\"url\":${std.json.encode(url)}}")?
+    loop {
+        // This fails when the browser is gone, which is how it usually ends.
+        let alive = try { w.turn(mut page)? }
+        if alive is .Err(_) || w.script.over() || interrupted(watcher) { break }
+        for line in w.script.ready(std.sys.Clock.now() / 1_000_000) { sheet.add("        $line") }
+    }
+    for line in w.script.end() { sheet.add("        $line") }
+}
+
+fn write_down(config: Config, url: str, base_url: str, mut sheet: Sheet)
+    needs { Driving, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { Failure } {
+    let watcher = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "cannot watch for signals: ${io_reason(kind)}" },
+    }
+    defer std.sys.Signals.close(move watcher) ?? ()
+    let browser = launch(config)?
+    let attached = try { bplus.Client.attach(browser.ws_url)? }
+    match move attached {
+        .Ok(page) => {
+            let problem = try {
+                follow(mut page, config, url, base_url, mut sheet, watcher)?
+                ""
+            } catch {
+                bplus.Error { message } => message,
+                Failure { message } => message,
+            }
+            end_session(move page, move browser)
+            if !problem.is_empty() { fail Failure { message: problem } }
+        },
+        .Err(failed) => {
+            quit(move browser)
+            fail Failure { message: "cannot connect to the browser: ${failed.message}" }
+        },
+    }
+}
+
+/// `codegen [url]`: open a browser and write a test from what the person does.
+pub fn run_codegen(inv: Invocation) -> u8
+    needs { Driving, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { Failure } {
+    let output = if inv.value("output") is .Some(path) { resolve_path(inv.cwd, path) } else { "" }
+    if !output.is_empty() && exists(output) { fail Failure { message: "${shown_path(inv.cwd, output)} exists already" } }
+    // It works without a project too. Then there is no base_url to leave out.
+    let settings = try { find_project(inv.cwd, "")?.settings } catch { Failure { .. } => Settings {} }
+    let base = if settings.base_url.is_empty() { settings.server_url.clone() } else { settings.base_url.clone() }
+    if base.ends_with("/") { base = std.text.splitn("$base\n", "/\n", 2)[0].clone() }
+    let url = if inv.args.is_empty() { base.clone() } else if inv.arg(0).starts_with("/") { "$base${inv.arg(0)}" } else { inv.arg(0) }
+    if url.is_empty() || url.starts_with("/") { fail Failure { message: "which page? b-plus codegen http://localhost:3000" } }
+    url = normalize_url(url)
+    let config = session_config(inv, "codegen-${std.sys.Process.pid()}")?
+    config.headed = true
+    if config.browser == "chrome" { let _ = ensure_browser()? }
+    let sheet = Sheet {}
+    std.sys.Stdio.eprintln("Use the browser. What you click and type becomes the test below.")
+    std.sys.Stdio.eprintln("Alt+click something to check it. Close the browser when you are done.\n")
+    sheet.add("namespace tests\n\npub fn ${suite_name(output)}(mut t: e2e.Suite) needs { e2e.Test } {\n    t.test(\"recorded\") { page => try {")
+    write_down(config, url, base, mut sheet)?
+    sheet.add("    } }\n}")
+    if !output.is_empty() {
+        let _ = write_text(output, sheet.text)?
+        std.sys.Stdio.eprintln("\nWrote ${shown_path(inv.cwd, output)}")
+    }
+    0
+}

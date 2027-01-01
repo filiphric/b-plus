@@ -29,11 +29,28 @@ pub struct Settings {
     pub width: u64 = 1280,
     pub height: u64 = 720,
     pub headed: bool = false,
+    /// The [[project]] these settings are for, or "".
+    pub name: str = "",
+    /// "chrome" or "firefox".
+    pub browser: str = "chrome",
+    /// Device pixel ratio times 100, or 0 for the browser's own.
+    pub scale_percent: u64 = 0,
+    /// What the browser tells the page, as the runner's --emulate takes it.
+    pub emulate: Vec<(str, str)> = [],
+    /// A file of `save_state` every test starts with.
+    pub storage_state: str = "",
+    /// When to record single tests, and film them: a mode or "".
+    pub trace: str = "",
+    pub video: str = "",
+    /// Where to write the results as JUnit XML, or "".
+    pub junit: str = "",
+    pub grep: Vec<str> = [],
+    pub grep_invert: Vec<str> = [],
 }
 
-priv fn bad(message: str) -> Failure { Failure { message: "$CONFIG: $message" } }
+fn bad(message: str) -> Failure { Failure { message: "$CONFIG: $message" } }
 
-priv fn text_setting(value: toml.Value, key: str) -> str fails { Failure } {
+fn text_setting(value: toml.Value, key: str) -> str fails { Failure } {
     match value {
         .Str { v } => v.clone(),
         _ => fail bad("$key must be a string"),
@@ -51,7 +68,7 @@ priv fn count_setting(value: toml.Value, key: str) -> u64 fails { Failure } {
 }
 
 /// A count that may be none.
-priv fn whole_setting(value: toml.Value, key: str) -> u64 fails { Failure } {
+fn whole_setting(value: toml.Value, key: str) -> u64 fails { Failure } {
     match value {
         .Int { v } => {
             if v < 0 { fail bad("$key cannot be negative") }
@@ -61,40 +78,36 @@ priv fn whole_setting(value: toml.Value, key: str) -> u64 fails { Failure } {
     }
 }
 
-priv fn flag_setting(value: toml.Value, key: str) -> bool fails { Failure } {
+fn flag_setting(value: toml.Value, key: str) -> bool fails { Failure } {
     match value {
         .Bool { v } => v,
         _ => fail bad("$key must be true or false"),
     }
 }
 
-priv fn entries(value: toml.Value, key: str) -> Vec<toml.Entry> fails { Failure } {
+fn entries(value: toml.Value, key: str) -> Vec<toml.Entry> fails { Failure } {
     match value {
         .Table { entries } => entries.clone(),
         _ => fail bad("$key must be a table"),
     }
 }
 
-/// Read b-plus.toml. Unknown keys are errors, so typos do not pass silently.
-pub fn parse_settings(text: str) -> Settings fails { Failure } {
+/// Read b-plus.toml: the settings for all tests, and those of each [[project]].
+/// Unknown keys are errors, so typos do not pass silently.
+pub fn parse_config(text: str) -> (Settings, Vec<Settings>) fails { Failure } {
     let root = try { toml.parse(text)? } catch {
         toml.Error { line, msg, .. } => fail Failure { message: "$CONFIG:$line: $msg" },
     }
     let out = Settings {}
-    for entry in entries(root, "the file")? {
+    let projects: Option<toml.Value> = .None
+    for entry in device_first(entries(root, "the file")?) {
         let key = entry.key.clone()
         match key {
-            "base_url" => { out.base_url = text_setting(entry.value, key)? },
             "workers" => { out.workers = count_setting(entry.value, key)? },
             "timeout" => { out.timeout_s = count_setting(entry.value, key)? },
             "action_timeout" => { out.action_timeout_s = count_setting(entry.value, key)? },
-            "retries" => { out.retries = whole_setting(entry.value, key)? },
-            "headed" => { out.headed = flag_setting(entry.value, key)? },
-            "viewport" => {
-                let (width, height) = viewport(text_setting(entry.value, key)?)?
-                out.width = width
-                out.height = height
-            },
+            "junit" => { out.junit = text_setting(entry.value, key)? },
+            "project" => { projects = .Some(entry.value.clone()) },
             "web_server" => {
                 for sub in entries(entry.value, key)? {
                     let name = "web_server.${sub.key}"
@@ -110,10 +123,11 @@ pub fn parse_settings(text: str) -> Settings fails { Failure } {
                     fail bad("web_server needs both command and url")
                 }
             },
-            _ => fail bad("unknown setting $key"),
+            _ => if !look_setting(mut out, entry)? { fail bad("unknown setting $key") },
         }
     }
-    out
+    let each = if projects is .Some(value) { project_settings(out, value)? } else { Vec<Settings>.new() }
+    (out, each)
 }
 
 /// Where a project is and what its b-plus.toml says.
@@ -121,6 +135,8 @@ pub struct Project {
     /// The directory holding the configuration, absolute.
     pub root: str,
     pub settings: Settings,
+    /// The settings of each [[project]], in the order of the file.
+    pub projects: Vec<Settings> = [],
 }
 
 /// The configuration named with --config, or the nearest b-plus.toml at or
@@ -147,7 +163,8 @@ priv fn find_config(cwd: str, explicit: str) -> str needs { std.sys.Fs } fails {
 pub fn find_project(cwd: str, explicit: str) -> Project needs { std.sys.Fs } fails { Failure } {
     let path = find_config(cwd, explicit)?
     let text = read_text(path)?
-    Project { root: (std.path.parent(path) ?? cwd).clone(), settings: parse_settings(text)? }
+    let (settings, projects) = parse_config(text)?
+    Project { root: (std.path.parent(path) ?? cwd).clone(), settings, projects }
 }
 
 priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
@@ -464,7 +481,7 @@ pub fn discover(root: str) -> Vec<SuiteFn> needs { std.sys.Fs } fails { Failure 
 pub fn runner_source(suites: Vec<SuiteFn>) -> str {
     let out = "namespace runner\n\n// Written by `b-plus test`: every suite function of the tests package.\npub fn main() -> u8 needs { e2e.Test } {\n    e2e.run { t =>\n"
     for suite in suites {
-        out.push("        t.suite(${std.json.encode(suite.name)})\n        ${suite.call}(mut t)\n")
+        out.push("        if t.suite(${std.json.encode(suite.name)}) { ${suite.call}(mut t) }\n")
     }
     out.push("    }\n}\n")
     out

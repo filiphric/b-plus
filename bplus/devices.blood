@@ -1,0 +1,36 @@
+namespace bplus
+
+/// A phone or tablet: its screen in CSS pixels, the device pixel ratio times
+/// 100, and the user agent of its browser.
+pub struct Device { pub name: str, pub width: u64, pub height: u64, pub scale_percent: u64, pub user_agent: str }
+
+priv const SAFARI_17: str = "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+
+priv const CHROME_MOBILE: str = "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36"
+
+pub fn devices() -> Vec<Device> {
+    let iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) $SAFARI_17"
+    let ipad = "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) $SAFARI_17"
+    let pixel = "Mozilla/5.0 (Linux; Android 14; Pixel 8) $CHROME_MOBILE"
+    let galaxy = "Mozilla/5.0 (Linux; Android 14; SM-S921U) $CHROME_MOBILE"
+    [
+        Device { name: "iPhone SE", width: 375, height: 667, scale_percent: 200, user_agent: iphone.clone() },
+        Device { name: "iPhone 15", width: 393, height: 852, scale_percent: 300, user_agent: iphone.clone() },
+        Device { name: "iPhone 15 Pro Max", width: 430, height: 932, scale_percent: 300, user_agent: iphone.clone() },
+        Device { name: "iPad Mini", width: 768, height: 1024, scale_percent: 200, user_agent: ipad.clone() },
+        Device { name: "iPad Pro 11", width: 834, height: 1194, scale_percent: 200, user_agent: ipad },
+        Device { name: "Pixel 8", width: 412, height: 915, scale_percent: 263, user_agent: pixel },
+        Device { name: "Galaxy S24", width: 360, height: 780, scale_percent: 300, user_agent: galaxy },
+    ]
+}
+
+/// The device with this name, ignoring case. The error lists the known ones.
+pub fn device(name: str) -> Device fails { Error } {
+    let wanted = std.text.ascii_lower_str(name)
+    let names: Vec<str> = []
+    for d in devices() {
+        if std.text.ascii_lower_str(d.name) == wanted { return d.clone() }
+        names.push(d.name.clone())
+    }
+    fail Error { message: "unknown device \"$name\", use ${std.text.join(names, ", ")}" }
+}

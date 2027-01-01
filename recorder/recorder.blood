@@ -21,6 +21,10 @@ pub struct Info {
     pub browser_version: str = "",
     pub base_url: str = "",
     pub tests: Vec<trace.Planned> = [],
+    /// The size of the page, when the caller has just set it: a new tab can
+    /// take a moment to have it. 0 asks the page.
+    pub width: u64 = 0,
+    pub height: u64 = 0,
 }
 
 /// Writes a trace directory: an event log plus pictures of the page around
@@ -41,6 +45,7 @@ pub struct Recorder {
     priv last_data: str = "",
     priv last_file: str = "",
     priv url: str = "",
+    priv subscription: str = "",
 }
 
 /// Start a trace in `dir`, which must not hold one yet. The client needs a
@@ -49,7 +54,7 @@ pub fn Recorder.open(mut page: bplus.Client, dir: str, move info: Info) -> Recor
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
     fails { bplus.Error } {
     let context = current_context(mut page)?
-    let _ = page.subscribe([
+    let subscription = page.subscribe([
         "log.entryAdded", "network.responseCompleted", "network.fetchError",
         "browsingContext.load", "browsingContext.navigationStarted",
         "browsingContext.historyUpdated", "browsingContext.fragmentNavigated",
@@ -61,6 +66,7 @@ pub fn Recorder.open(mut page: bplus.Client, dir: str, move info: Info) -> Recor
         base_url: info.base_url.clone(),
         start_ns: std.sys.Clock.now(),
         started_ms: std.time.wall_ns().to_u64() / 1_000_000,
+        subscription,
     }
     let view = observe(mut page, r.context, "\"\"", 0, false)
     try {
@@ -77,8 +83,8 @@ pub fn Recorder.open(mut page: bplus.Client, dir: str, move info: Info) -> Recor
         browser: move info.browser,
         browser_version: move info.browser_version,
         base_url: move info.base_url,
-        width: view.w,
-        height: view.h,
+        width: if info.width > 0 { info.width } else { view.w },
+        height: if info.height > 0 { info.height } else { view.h },
         tests: move info.tests,
     })?
     r
@@ -107,6 +113,14 @@ pub fn Recorder.finish(mut r: Recorder, error: Option<str> = .None)
     write(r, trace.Event.End { at: now(r), error: error.clone() })?
 }
 
+/// Finish, and leave the client as it was before open().
+pub fn Recorder.detach(mut r: Recorder, mut page: bplus.Client)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { bplus.Error } {
+    r.finish()?
+    page.unsubscribe(r.subscription)?
+}
+
 /// Run one command and record it: `rec.step(mut page, s) { mut p => try p.click(css) }`.
 /// A failure is recorded and raised again.
 pub fn Recorder.step(mut r: Recorder, mut page: bplus.Client, s: Step, body: (mut bplus.Client) -> Result<(), bplus.Error>)
@@ -114,6 +128,8 @@ pub fn Recorder.step(mut r: Recorder, mut page: bplus.Client, s: Step, body: (mu
     fails { bplus.Error } {
     r.steps += 1
     let id = r.steps
+    // The test may have gone to another tab since the last step.
+    r.context = std.json.encode(page.context()?)
     write(r, trace.Event.StepStart {
         at: now(r), id, kind: s.kind, name: s.name.clone(), message: s.message.clone(), target: s.target.clone(),
     })?
@@ -128,6 +144,7 @@ pub fn Recorder.step(mut r: Recorder, mut page: bplus.Client, s: Step, body: (mu
     }
     let outcome = body(mut page)
     let error: Option<str> = if outcome is .Err(e) { .Some(e.message.clone()) } else { .None }
+    r.context = std.json.encode(page.context()?)
     // Input can take a moment to show, and hover styles change no DOM. Only an
     // assertion, which sends no input, can share the previous picture.
     let after: Option<trace.Snapshot> = .None
@@ -210,7 +227,7 @@ priv fn picture(r: Recorder, move view: View) -> trace.Snapshot {
 priv fn capture_state(r: Recorder, mut page: bplus.Client, s: Step, side: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
     fails { bplus.Error } {
-    let tree = snapshot_function("")
+    let tree = bplus.snapshot_function("")
     let query = find(s)
     let atom = """
     () => {

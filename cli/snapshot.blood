@@ -1,5 +1,8 @@
 namespace bpcli
 
+// What `snapshot`, `find` and the output after an action make of the page's
+// accessibility snapshot, which bplus/snapshot.blood takes.
+
 /// Which lines of a snapshot match the find query.
 pub fn find_atom() -> str {
     r#"
